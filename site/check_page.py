@@ -7,7 +7,7 @@ has no alt; the page has a script, an event handler attribute or an embedded fra
 or an emoji; a PowerShell script holds anything but ASCII; a colour pair of style.css drops below WCAG 2.2 AA in the
 light or the dark theme (text 4.5, focus ring and button edge 3.0); a share tag (og:, twitter:) points outside the
 page's Pages address or to a missing file, has an image without alt text, or says a title or description other than
-the page's own.
+the page's own; a page of REQUIRED is missing or no other page links it.
 
 Two kinds of folder. site/ itself (it holds build_page.py): the source, every conditional block in place, and each
 media/<name> resolved where build_page.py takes it from. A folder build_page.py wrote: what goes live. --final is for
@@ -56,6 +56,9 @@ CONDITION = re.compile(r"^\s*(?:if|end if)\b")
 # is the social card's too); social-card.html is the source of social-card.png and social_card.py draws it;
 # build_page.py builds the folder pages.yml publishes.
 UNLINKED_OK = {"OFL.txt", "wakeshot-lockup-light.svg", "social-card.html", "social_card.py", "build_page.py"}
+# Pages that must be there and linked in both kinds of folder: the Store listing names privacy.html as its privacy
+# policy (Store Policies 10.5.1), so a lost file or footer link would break a live listing, not only this page.
+REQUIRED = ("privacy.html",)
 
 # The colour pairs style.css must keep, by custom property name: (front, back, least WCAG ratio). "hero" is the page
 # under the hero's two see-through glows, bottom layer first: a pair must hold on the bare page, under each glow alone
@@ -490,6 +493,12 @@ def main(argv):
                 ratios += [f"{rel} {row}" for row in table]
         if path.suffix == ".svg":
             check_svg(root, path, errors)
+
+    for name in REQUIRED:
+        if not (root / name).is_file():
+            errors.append(f"{name} is missing")
+        elif (root / name).resolve() not in used:
+            errors.append(f"{name} is not linked from any page")
 
     unused = [p.relative_to(root).as_posix() for p in files
               if p not in used and p.name not in ("index.html", Path(__file__).name) and p.name not in UNLINKED_OK]

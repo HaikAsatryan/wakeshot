@@ -5658,6 +5658,22 @@ Checked 2026-11-05 from 11:20 on the test laptop, in a build folder of its own, 
   unread at start, the lid closed in the window, a hold after it with Wakeshot's battery Do nothing over the user's
   own AC Do nothing, then an unplug under the floor) is too long for the mixes. **Verified** (runs).
 
+### `windows` features for the Store build
+
+Checked 2026-11-21 by `p9-store-contracts`: reads of the `windows` 0.62.2 source in the local cargo registry, then
+builds with `--locked`.
+
+- **Package identity calls are under `Win32_Storage_Packaging_Appx`.** `Storage/Packaging/mod.rs` declares `pub mod
+  Appx;` under that feature (it pulls in `Win32_Storage_Packaging`); `GetCurrentPackageFamilyName` and
+  `GetPackagesByPackageFamily` are in `Appx/mod.rs` with no other `cfg`. `GetPackagesByPackageFamily` returns a
+  `WIN32_ERROR`, not a `Result`, and links to `kernel32.dll`.
+- **`RegisterApplicationRestart` is under `Win32_System_Recovery`.** `System/mod.rs` declares `pub mod Recovery;`
+  under that feature. The call returns `windows_core::Result<()>`; the flags are `REGISTER_APPLICATION_RESTART_FLAGS`
+  constants `RESTART_NO_CRASH` 1, `RESTART_NO_HANG` 2, `RESTART_NO_PATCH` 4, `RESTART_NO_REBOOT` 8.
+- **Both features leave `Cargo.lock` as it was.** With both in `crates/wakeshot-windows/Cargo.toml`, `cargo clippy`
+  and `cargo build --release` of `wakeshot-core` and `wakeshot-windows` with `--locked` passed on x64 and ARM64. No
+  code calls these APIs yet, so an import of each was not compiled: not verified until the cards that call them.
+
 ## Rivals and launch
 
 ### Competitors
@@ -5876,6 +5892,79 @@ Checked 2026-11-04 for `pages.yml`:
   Which Ubuntu `ubuntu-latest` maps to: **not checked**; Python 3 is on both. The page scripts need 3.8.
 - **Headless Edge at phone width**: `--window-size=390,...` did not narrow the page (the shot was cut on the right); a
   390 px iframe in a wider window did. **Seen**; the cause is not verified.
+
+### Privacy policy page: the Store's rule and what the code does (2026-11-21)
+
+For `site/privacy.html` (`docs/tasks/p9-privacy-page.md`).
+
+- **Store Policies 10.5.1** (Learn, "Microsoft Store Policies version 7.20", ms.date 2026-09-14, read 2026-11-21): a
+  product that accesses, collects or transmits Personal Information must have a privacy policy, its URL entered in
+  Partner Center. It "must inform users of the Personal Information accessed, collected or transmitted by your
+  product, how that information is used, stored and secured, and indicate the types of parties to whom it is
+  disclosed. It must describe the controls that users have over the use and sharing of their information and how they
+  may access their information". "Desktop Bridge and Win32 products" must always have one. "7.20" is the policies'
+  version, not a section. **Read.**
+- **Store Policies 10.2.8**: "You are required to use supported methods and must obtain user consent to change any
+  user's Windows settings"; 10.2.7: the product must "clearly communicate and enable a user's ability to cleanly
+  uninstall". **Read** (same page).
+- **Automatic off does not stop the reads**: the watch thread keeps reading agent files and posting snapshots whatever
+  Automatic says; only the core drops the holds (`watch/thread.rs` `publish`, `core.rs` `ConfigChanged`, read
+  2026-11-21). So the privacy page says Automatic off stops the holds, not the reads. **Read in the code.**
+- **Reads from Windows** behind the page's list: `GetLastInputInfo` (`app/tray_mode.rs`), `GetSystemPowerStatus`
+  (`power/system.rs`, `power/hibernate.rs`), the process list in `process.rs`; the log's start header reads the PC's
+  maker, family, model and firmware from the BIOS registry key, and no computer name or serial
+  (`diagnostics.rs`, `machine_facts`, `pc_text`). **Read in the code** (grep, 2026-11-21).
+- **Network**: the only network code is Velopack's `GithubSource` in `crates/wakeshot-tray/src/velo.rs` (the GitHub
+  build's updater); no other crate names an HTTP client (grep of `crates/` and the `Cargo.toml` files, 2026-11-21).
+  That the Store build makes no network calls follows from the Phase 9 design (no Velopack in the Store exe, a CI
+  check that its tree has none); **not verified** on a built Store exe yet.
+
+### Store listing fields, screenshots and trailers for an MSIX app (2026-11-21)
+
+For `packaging/store/` (`docs/tasks/p9-store-listing.md`). All read on Learn on 2026-11-21; this supersedes the
+listing limits in `research/launch.md` section 3, "Listing needs", where they differ.
+
+- **Listing text** ("Add and edit Store listing info for MSIX app", ms.date 2025-06-05, updated 2026-08-24):
+  description required, "up to 10,000 characters of plain text"; what's new 1,500, and "If this is the first time
+  you're submitting your app, leave this field blank"; up to 20 features of at most 200 characters, no own bullets;
+  short description 1,000, "keep your short description under 270 characters", and without one the Store shows the
+  description's first paragraph (up to 500 characters); short title 50, sort and voice title 255; additional system
+  requirements up to 11 items each for minimum and recommended hardware, 200 characters each. Its FAQ: "Do not include
+  HTML, code snippets, or URLs in the description field". The least for the step: a description and one screenshot.
+  **Read.**
+- **Listing languages** (same page): "You can also create Store listings in additional languages which aren't
+  supported by your packages", through **Add/remove languages** > **Manage additional languages**. So Armenian and
+  Russian listings work with an `en-us` package; this settles the "not verified" in the phase file's M4 step 8.
+  **Read.**
+- **Keywords** ("Add additional information for MSIX app", ms.date 2022-10-30, updated 2026-08-24): "up to 7 keywords
+  with a maximum of 40 characters each, and can use no more than 21 separate words across all keywords" (the older
+  30-character figure in search results is out of date); copyright and trademark info 200 characters; additional
+  license terms blank for the Standard Application License Terms, or a URL, or up to 10,000 characters; Developed by
+  255. **Read.**
+- **Store Policies 7.20** (ms.date 2026-09-14): 10.1.3, search terms at most seven, relevant, no pricing terms, "Not
+  use other product titles unless those products are also published by you", so agent names stay out of the keywords;
+  10.7, "The text of your product's description must be localized in each language that you declare", and limits of
+  localization must be stated, so the Armenian and Russian descriptions say the app is in English; 10.1.1, metadata
+  must not mislead "as to its actual features, functionality, or relationship to other products". Nothing in the
+  policies names a web address in a trailer; 10.1 covers trailers among the metadata that must "accurately and clearly
+  reflect the source, functionality, and features". **Read.**
+- **Screenshots** ("App screenshots, images, and trailers for MSIX app", ms.date 2025-01-24, updated 2026-08-24):
+  PNG, desktop 1366 x 768 or larger, 4K supported, up to 50 MB, up to 10 desktop screenshots, at least four suggested;
+  "Keep critical visuals and text in the top two-thirds", "Don't add additional logos, icons, or marketing messages";
+  captions up to 200 characters; each listing language needs its own upload of the images. **Read.**
+- **Trailers** (same page): up to 15; MP4 or MOV, 1920 x 1080, at most 2 GB, "60 seconds or less" recommended; a
+  1920 x 1080 PNG thumbnail; a title of up to 255 characters; shown at the top of the listing "as long as you include a
+  16:9 Super hero art image" (1920 x 1080 or 3840 x 2160 PNG, no text, "Avoid showing your app's UI"). So the MSIX form
+  does take a trailer. **Read.**
+- **Support info** ("Support info for MSIX app", updated 2026-04-21): the privacy policy is a URL or pasted text;
+  website "must point to a page on your own website"; support contact is a URL or an email address. Category, privacy
+  and support are on the Properties page ("Enter app properties for MSIX app", updated 2026-03-06). **Read.**
+- **Categories** ("Categories and subcategories for MSIX app", updated 2026-05-27): the table names "Utilities +
+  tools" (subcategories Backup + manage, File managers) and "Developer tools"; one optional secondary category from the
+  same list. How the form writes the name ("&" or "+"): **not seen**. **Read.**
+- **`powercfg` and the lid action**: on the test laptop `powercfg /q SCHEME_CURRENT SUB_BUTTONS LIDACTION` prints only
+  the scheme line, while `/qh` prints the setting (it is hidden); `powercfg /aliases` lists `SUB_BUTTONS`,
+  `SUB_SLEEP` and `STANDBYIDLE` but not `LIDACTION`, which `/qh` still takes. **Tested** (read only, 2026-11-21).
 
 ## Brand and media
 

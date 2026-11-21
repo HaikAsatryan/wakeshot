@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Wakeshot privacy policy</title>
+  <meta name="description" content="What Wakeshot reads, changes, stores and sends: it works on your PC only, keeps its files and log there, and sends nothing about you. No account, no telemetry.">
+  <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="stylesheet" href="style.css">
+  <link rel="preload" href="fonts/InstrumentSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
+</head>
+<body>
+  <!-- Every claim here comes from the README, docs/product.md, docs/architecture.md (sections 6 to 8) or the code
+       (docs/research.md, "Privacy policy page"). Change this page in the same change as anything that reads, stores
+       or sends data: Store Policies 10.5.1 asks that it stays up to date. -->
+  <header class="hero">
+    <div class="wrap">
+      <p class="brand"><img class="logo" src="wakeshot.svg" width="75" height="75" alt="">Wakeshot</p>
+      <h1>Privacy policy</h1>
+      <p class="lead">Wakeshot works on your PC only. It collects nothing about you, and it sends nothing about you anywhere.</p>
+      <p class="fine">Last updated 21 November 2026. For Wakeshot from GitHub and from the Microsoft Store. <a href="./">Back to the Wakeshot page</a>.</p>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="in-short">
+      <h2>In short</h2>
+      <ul class="ticks">
+        <li>No account, no telemetry, no analytics and no ads.</li>
+        <li>What Wakeshot reads and keeps stays in files on your PC, under your Windows user.</li>
+        <li>Its only network calls are the GitHub build's update checks and downloads, to GitHub. The Microsoft Store build makes none.</li>
+      </ul>
+    </section>
+
+    <section id="reads">
+      <h2>What Wakeshot reads</h2>
+      <ul class="ticks">
+        <li><strong>Your AI agents' own files</strong>, to know when an agent is at work: Claude Code (<code>.claude</code>), Codex CLI (<code>.codex</code>), Copilot CLI (<code>.copilot</code>) and OpenCode (its database in <code>.local\share\opencode</code>), all in your user profile folder, or the folder an agent's own setting names. It takes only what says whether a session works, waits or has ended. It never stores or logs your prompts or chat text. It never opens Claude Code's <code>.key</code> files. OpenCode's database it opens read only, and never the tables with OpenCode's login.</li>
+        <li><strong>Its own files</strong>, and the hold files that you or your scripts write for it (below).</li>
+        <li><strong>From Windows:</strong> the settings of your power plan, whether the PC runs on battery and its charge, whether the lid is closed, whether your session is locked, how long since your last input, and the list of running programs, to see whether the program behind a session or a hold still runs. For the first lines of its log: your PC's maker and model, its processor and the Windows version.</li>
+      </ul>
+      <p>Wakeshot never changes an agent's own files or settings.</p>
+    </section>
+
+    <section id="changes">
+      <h2>What Wakeshot changes</h2>
+      <p>When nothing holds the PC awake, Wakeshot changes nothing. While something holds it (an agent at work, <code>wakeshot run</code>, a hold file, or Keep awake from the menu):</p>
+      <ul class="ticks">
+        <li>It asks Windows to keep the system running (a power request), and the screen on only if you turn on Keep screen on.</li>
+        <li>It sets three settings of your active power plan: the lid close action to Do nothing, plugged in and on battery, and sleep on battery to Never.</li>
+        <li>If you close the lid during a hold, it locks the PC.</li>
+        <li>After work that ended with the lid closed, it sets the screen and sleep timeouts to 1 minute where yours are longer, so that Windows puts the laptop to sleep. They go back when you open the lid or use the PC.</li>
+      </ul>
+      <p>Before any change it saves your own values, and it puts them back when the work ends, at Quit, at sign-out, at its next start and when you uninstall it. Change one of them yourself and your change wins. <strong>Restore my power settings</strong> in the menu puts them back at once. Wakeshot never needs admin rights and changes no other setting.</p>
+      <p>The GitHub build also writes a few values in your user's registry: to start at sign-in, to put your settings back at the next sign-in while they are changed, and the name and icon of its notices. It adds its folder to your user <code>Path</code> for the <code>wakeshot</code> command. Uninstall removes them all.</p>
+    </section>
+
+    <section id="stores">
+      <h2>What Wakeshot stores</h2>
+      <ul class="ticks">
+        <li>Its settings (Automatic on or off), the hold files, what it is doing right now, your saved power values (only while they are changed) and its log.</li>
+        <li>The GitHub build keeps them in <code>%LocalAppData%\Wakeshot</code>. The Microsoft Store build keeps the same files in folders of its own under your user profile.</li>
+        <li>The log is plain English, one line per event: a hold starts or ends and what it was (such as "Claude Code"), each setting written or put back with the old and the new value, each notice. It never holds your prompts, chat text, full command lines or the paths of your projects; for <code>wakeshot run</code> it keeps only the program's name. It is rolled over at 1 MB, older files go after 30 days, and all of them together stay under 8 MB.</li>
+        <li>The files sit in your user profile, where Windows' own file permissions protect them. Wakeshot puts no passwords or tokens in them.</li>
+      </ul>
+    </section>
+
+    <section id="sends">
+      <h2>What Wakeshot sends</h2>
+      <ul class="ticks">
+        <li>Nothing about you, to anyone: no telemetry, no crash reports of its own, no usage numbers.</li>
+        <li>The GitHub build checks GitHub Releases for a new version 5 minutes after it starts, then every 12 hours, and downloads it from GitHub. These calls carry no account, no token and nothing Wakeshot read or stored. Like any web request, they show GitHub your IP address, which GitHub's own privacy statement covers.</li>
+        <li>The Microsoft Store build has no updater of its own and makes no network calls. The Microsoft Store downloads and updates it, under Microsoft's own privacy statement.</li>
+      </ul>
+    </section>
+
+    <section id="diagnostics">
+      <h2>Bug reports</h2>
+      <ul class="ticks">
+        <li>Only when you run <code>wakeshot diagnostics</code>, Wakeshot saves one text file on your Desktop, or in a folder you name. Nothing is sent.</li>
+        <li>The file holds your PC's maker, model and firmware version, the processor, the Windows version, your power plan values, whether Wakeshot runs, and Wakeshot's own files and logs. Before it is saved, your user name and profile folder are replaced, and anything that looks like a token is taken out.</li>
+        <li>It is plain text, so you can read it first. It leaves your PC only if you attach it to a bug report yourself. Bug reports on GitHub are public.</li>
+      </ul>
+    </section>
+
+    <section id="choices">
+      <h2>Your choices</h2>
+      <ul class="ticks">
+        <li>See what Wakeshot keeps: <strong>Open log</strong> in the menu, the <code>wakeshot status</code> command, or the folder above.</li>
+        <li>Turn <strong>Automatic</strong> off in the menu, and no agent, command or hold file keeps the PC awake.</li>
+        <li>Quit or uninstall Wakeshot at any time, from its menu or from Settings &gt; Apps. Uninstall puts your power settings back. The GitHub build's uninstall then deletes its folder; if the settings could not be put back, it keeps the saved values and the log.</li>
+      </ul>
+    </section>
+
+    <section id="site">
+      <h2>This website</h2>
+      <p>This page and the main page have no scripts and no trackers, and load nothing from other sites. GitHub Pages, which hosts them, logs each visitor's IP address for security, as GitHub's own docs say.</p>
+    </section>
+
+    <section id="contact">
+      <h2>Changes and contact</h2>
+      <p>When what Wakeshot does with data changes, this page changes with it and gets a new date. Its full history is <a href="https://github.com/HaikAsatryan/wakeshot/commits/main/site/privacy.html">on GitHub</a>.</p>
+      <p>Wakeshot is made by Haik Asatryan. Questions go to <a href="https://github.com/HaikAsatryan/wakeshot/issues">GitHub issues</a>. For a security problem, or anything you do not want to post in public, use the <a href="https://github.com/HaikAsatryan/wakeshot/security/advisories/new">private report</a>.</p>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <ul>
+        <li><a href="./">Wakeshot</a></li>
+        <li><a href="https://github.com/HaikAsatryan/wakeshot">Source on GitHub</a></li>
+        <li><a href="https://github.com/HaikAsatryan/wakeshot/releases">Releases</a></li>
+        <li><a href="https://github.com/HaikAsatryan/wakeshot/issues">Report a problem</a></li>
+        <li><a href="https://github.com/HaikAsatryan/wakeshot/blob/main/LICENSE">MIT license</a></li>
+      </ul>
+      <p>Made by Haik Asatryan. Free, with no ads and no telemetry.</p>
+    </div>
+  </footer>
+</body>
+</html>
