@@ -4212,6 +4212,52 @@ The URLs, quotes and the rest are in `docs/research/distribution.md`, section 7.
   Individual account can add one is not verified); certification takes up to three business days; the age rating is
   a free questionnaire.
 
+### The install command's Store path: winget codes, the Store page, the badge (2026-11-21)
+
+Read and seen 2026-11-21 for `p9-install-store-path`. Nothing was installed: the script's tests fake winget and the
+release.
+
+- **winget's codes** (`doc/windows/package-manager/winget/returnCodes.md` in microsoft/winget-cli, ms.date
+  2026-05-13): "not found" is `0x8A150014` `APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND`, "No packages found". The
+  others the script names: `0x8A15001B` and `0x8A15001C` (the Store client, or the app, blocked by policy),
+  `0x8A15003A` "Operation is blocked by Group Policy", `0x8A150012` "The source name does not exist", `0x8A15002B` "No
+  applicable update found", `0x8A150061` "Found at least one version of the package installed."
+- **Where winget returns them** (winget-cli source, master, read the same day): `install` of a package it finds
+  installed turns into an upgrade unless `--no-upgrade` is given (then `0x8A150061`), and an upgrade with nothing
+  newer ends with `0x8A15002B` (`UpdateFlow.cpp`, `SelectSinglePackageVersionForInstallOrUpgrade`; the `msstore`
+  update in `MSStoreInstallerHandler.cpp` ends the same way). The Store policy checks give `0x8A15001B` and
+  `0x8A15001C` (`EnsureStorePolicySatisfiedImpl`). A `--source` name that is not configured gives `0x8A150012`
+  (`WorkflowBase.cpp`, `OpenNamedSource`); winget's own end-to-end test `GroupPolicy.cs` expects that code from
+  `source list msstore` while the policy keeps the Store source off. A policy that blocks winget, a command or an
+  argument gives `0x8A15003A` (`Core.cpp`). That `install --source msstore` with the Store source turned off by
+  policy gives `0x8A150012` is read from the code, not tested.
+- **Not settled:** whether winget ties an installed Store build to its `msstore` entry ("Microsoft Store build" above
+  saw no tie in `list` and `upgrade`). Without a tie, `install` asks the Store to install it again; what the Store
+  answers for an app that is already installed is not verified. The script opens the app on `0`, `0x8A15002B` and
+  `0x8A150061` alike.
+- **Exit codes in PowerShell.** `$LASTEXITCODE` holds winget's HRESULT as a signed 32-bit number; `'0x{0:X8}' -f`
+  on `-1978335212` gives `0x8A150014` (seen in pwsh 7.7). A `winget.cmd` stub that runs `exit /b -1978335212` gives
+  the same `$LASTEXITCODE` in Windows PowerShell 5.1 and PowerShell 7.7 (the test's cases pass in both).
+- **`$PSNativeCommandUseErrorActionPreference = $true`** with `$ErrorActionPreference = 'Stop'`, in pwsh 7.7: a
+  non-zero exit throws `Program "winget.cmd" ended with non-zero exit code: -1978335212 (0x8A150014).` (seen when
+  the script's own `$false` was taken out). So the script sets it to `$false` in its own scope.
+- **A text file named `winget.exe` on PATH**: `Get-Command -CommandType Application` finds it and `&` throws, in
+  both shells (seen in the test).
+- **The Windows build.** `CurrentBuildNumber` under `HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion` equals
+  `CurrentBuild` and `[Environment]::OSVersion.Version.Build` in both shells (26300 on the test laptop).
+- **apps.microsoft.com answers** (curl and Python `urllib`, a non-browser User-Agent): a live product
+  (`9N0DX20HK701`) answers 301 to the lower-case address, 302 to one with `?hl=...&gl=...`, then 200. Wakeshot's
+  `9P150C6R0511` (not live) and a made-up id answer the same redirects, then 302 to
+  `/404/product?errorCode=ProductNotFound&...` and 410. HEAD gets 403. After about ten requests in a minute every
+  request got 403, curl and Python alike; some minutes later both got 200 again (the exact wait not measured).
+- **The Store badge** (https://apps.microsoft.com/badge, read 2026-11-21): a web component (a script) or a static
+  image and link, both served by Microsoft; its guidelines say "Use the generated code directly. Do not stretch,
+  recolor, or modify the badge graphics". The full guidelines PDF it links was not read. The page has no scripts and
+  loads nothing from other sites, so it shows a plain "Get it from Microsoft Store" link instead.
+- **Not verified:** that `Get-Process` shows the `WindowsApps` path of a packaged full-trust process to an unpackaged
+  Medium shell (the script's "it runs" check for the Store build relies on it), and that a start through `explorer.exe
+  shell:AppsFolder\<family>!App` counts as the first launch that turns on the startup task.
+
 ### Velopack checks for Wakeshot
 
 Checked 2026-11-03 between 21:50 and 22:15 on the test laptop. A throwaway
