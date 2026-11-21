@@ -37,7 +37,8 @@ never names the real plan, so no step can change it unless a hook writes the wro
 
 Run it unelevated (Medium), as users run Wakeshot: an elevated run installs with a token no user has. -AllowElevated
 is for a CI runner, where every process is elevated. It refuses while a Wakeshot tray runs, Wakeshot is installed, a
-journal exists, or a "Wakeshot test e2e" plan is active.
+journal exists (the GitHub build's, or any file in the Store build's %USERPROFILE%\.wakeshot), or a "Wakeshot test
+e2e" plan is active.
 
 Where the terminal opens elevated (the test laptop's does), a .cmd opened with explorer.exe runs at Medium
 (research.md, "Medium launches through Explorer and console stop events"); the second example is such a .cmd. Write
@@ -89,6 +90,9 @@ $UpdateExe = Join-Path $Root 'Update.exe'
 $Packages = Join-Path $Root 'packages'
 $DataDir = Join-Path $LocalAppData 'Wakeshot'
 $Journal = Join-Path $DataDir 'journal.json'
+# The Store build's journal folder (store.rs, DataDir and RealPlaces): it holds only journal files, and only while
+# that build may own power settings.
+$StoreJournalDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.wakeshot'
 $HookLog = Join-Path $DataDir 'logs\wakeshot.log'
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Wakeshot.lnk'
 $VeloTemp = Join-Path ([IO.Path]::GetTempPath()) "velopack_$PackId"
@@ -623,6 +627,21 @@ if ($traces) {
 }
 if (Test-Path -LiteralPath $Journal) {
     Say "e2e: refused: $Journal exists, so Wakeshot may own power settings now. Run ``wakeshot restore`` first."
+    exit 2
+}
+# Any file, as power_check reads it: a corrupt journal or a temp file of a journal write counts too; a dry run's
+# subfolder does not.
+$storeJournals = @()
+if (Test-Path -LiteralPath $StoreJournalDir) {
+    try {
+        $storeJournals = @(Get-ChildItem -LiteralPath $StoreJournalDir -File -Force -ErrorAction Stop)
+    } catch {
+        Say "e2e: refused: $StoreJournalDir cannot be read ($($_.Exception.Message)), so a Store journal may be there."
+        exit 2
+    }
+}
+if ($storeJournals) {
+    Say "e2e: refused: $($storeJournals[0].FullName) exists, so the Store build of Wakeshot may own power settings now. Open it, or run ``wakeshot restore`` from it, first."
     exit 2
 }
 $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'wakeshot*' })

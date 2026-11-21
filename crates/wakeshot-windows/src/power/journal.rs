@@ -421,31 +421,19 @@ impl<G: GuardControl> FileNet<G> {
         }
     }
 
-    /// In the Store layout the journal has a folder of its own, outside the package, that should exist only while
-    /// settings are overridden: so it goes with the journal, when nothing else is in it. Never the data folder, and
-    /// never a folder with anything in it (`remove_dir` deletes only an empty one). A failure is only logged: the
-    /// journal itself is gone, and the next save makes the folder again if it is missing.
+    /// [`remove_empty_journal_folder`], logged. A failure is only logged: the journal itself is gone, and the next
+    /// save makes the folder again if it is missing.
     fn remove_journal_folder(&self) {
-        let folder = self.dir.journal_dir();
-        if folder == self.dir.root() {
-            return;
-        }
-        match std::fs::remove_dir(folder) {
-            Ok(()) => self.note(Level::Info, "journal folder deleted"),
-            Err(e) => match e.raw_os_error().map(|code| code as u32) {
-                Some(code)
-                    if code == ERROR_FILE_NOT_FOUND.0
-                        || code == ERROR_PATH_NOT_FOUND.0
-                        || code == ERROR_DIR_NOT_EMPTY.0 => {}
-                _ => {
-                    let e = io_error("RemoveDirectoryW", &e);
-                    let text = format!(
-                        "journal folder not deleted: {} failed with {}",
-                        e.call, e.code
-                    );
-                    self.note(Level::Warn, &text);
-                }
-            },
+        match remove_empty_journal_folder(&self.dir) {
+            Ok(true) => self.note(Level::Info, "journal folder deleted"),
+            Ok(false) => {}
+            Err(e) => {
+                let text = format!(
+                    "journal folder not deleted: {} failed with {}",
+                    e.call, e.code
+                );
+                self.note(Level::Warn, &text);
+            }
         }
     }
 
@@ -643,16 +631,49 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
     }
 }
 
-/// Renames `journal.json.corrupt` to `journal.json.corrupt.seen`, replacing an older one, once the tray has shown the
-/// notice for it. `true`: there was one.
-pub fn mark_corrupt_seen(dir: &DataDir) -> Result<bool, WinError> {
-    let renamed = std::fs::rename(
-        dir.file(DataFile::JournalCorrupt),
-        dir.file(DataFile::JournalCorruptSeen),
-    );
-    match renamed.map_err(|e| io_error("MoveFileExW", &e)) {
+/// In the Store layout the journal has a folder of its own, outside the package, that should exist only while a
+/// journal file is in it: so it goes when it is empty. Never the data folder, and never a folder with anything in it
+/// (`remove_dir` deletes only an empty one). `true`: it was deleted; `false`: one folder for all, already gone, or
+/// not empty.
+fn remove_empty_journal_folder(dir: &DataDir) -> Result<bool, WinError> {
+    let folder = dir.journal_dir();
+    if folder == dir.root() {
+        return Ok(false);
+    }
+    match std::fs::remove_dir(folder) {
         Ok(()) => Ok(true),
-        Err(e) if e.code == ERROR_FILE_NOT_FOUND.0 || e.code == ERROR_PATH_NOT_FOUND.0 => Ok(false),
+        Err(e) => match e.raw_os_error().map(|code| code as u32) {
+            Some(code)
+                if code == ERROR_FILE_NOT_FOUND.0
+                    || code == ERROR_PATH_NOT_FOUND.0
+                    || code == ERROR_DIR_NOT_EMPTY.0 =>
+            {
+                Ok(false)
+            }
+            _ => Err(io_error("RemoveDirectoryW", &e)),
+        },
+    }
+}
+
+/// Renames `journal.json.corrupt` to `journal.json.corrupt.seen`, replacing an older one, once the tray has shown the
+/// notice for it. `true`: there was one. In the Store layout the `.seen` file goes to the data folder, so the journal
+/// folder in the profile holds only journal files and goes when it is empty.
+pub fn mark_corrupt_seen(dir: &DataDir) -> Result<bool, WinError> {
+    let corrupt = dir.file(DataFile::JournalCorrupt);
+    let renamed = std::fs::rename(&corrupt, dir.file(DataFile::JournalCorruptSeen));
+    match renamed.map_err(|e| io_error("MoveFileExW", &e)) {
+        Ok(()) => {
+            // A folder that stays (a failed delete) goes at the next journal clean-up, so the error is dropped here.
+            let _ = remove_empty_journal_folder(dir);
+            Ok(true)
+        }
+        // A missing target folder is an error, not "none": the corrupt file is still there to report.
+        Err(e)
+            if (e.code == ERROR_FILE_NOT_FOUND.0 || e.code == ERROR_PATH_NOT_FOUND.0)
+                && !corrupt.exists() =>
+        {
+            Ok(false)
+        }
         Err(e) => Err(e),
     }
 }
@@ -1313,6 +1334,51 @@ mod tests {
         assert_eq!(
             fs::read(data.file(DataFile::JournalCorruptSeen)).unwrap(),
             b"two"
+        );
+    }
+
+    /// The Store layout: the `.seen` file goes to the data folder, and the journal folder goes when that leaves it
+    /// empty; it stays while a journal is in it.
+    #[test]
+    fn corrupt_seen_leaves_the_store_journal_folder() {
+        let dir = TempDir::new("seen-split");
+        let root = dir.0.join("LocalState");
+        let folder = dir.0.join(".wakeshot");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let data = DataDir::split(root.clone(), folder.clone());
+        fs::write(data.file(DataFile::JournalCorrupt), b"one").unwrap();
+        assert_eq!(mark_corrupt_seen(&data), Ok(true));
+        assert_eq!(names_in(&root), ["journal.json.corrupt.seen"]);
+        assert_eq!(
+            fs::read(root.join("journal.json.corrupt.seen")).unwrap(),
+            b"one"
+        );
+        assert!(!folder.exists(), "the empty journal folder goes");
+        assert_eq!(
+            mark_corrupt_seen(&data),
+            Ok(false),
+            "no folder, nothing to report"
+        );
+
+        // A journal of a new hold keeps the folder.
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(data.file(DataFile::JournalCorrupt), b"two").unwrap();
+        fs::write(data.file(DataFile::Journal), b"{}").unwrap();
+        assert_eq!(mark_corrupt_seen(&data), Ok(true));
+        assert_eq!(names_in(&folder), ["journal.json"]);
+        assert_eq!(
+            fs::read(root.join("journal.json.corrupt.seen")).unwrap(),
+            b"two"
+        );
+
+        // A data folder that is gone: the corrupt file is still reported, as an error, never as "none".
+        fs::write(data.file(DataFile::JournalCorrupt), b"three").unwrap();
+        let gone = DataDir::split(dir.0.join("gone"), folder.clone());
+        let err = mark_corrupt_seen(&gone).unwrap_err();
+        assert_eq!(
+            (err.call, err.code),
+            ("MoveFileExW", ERROR_PATH_NOT_FOUND.0)
         );
     }
 

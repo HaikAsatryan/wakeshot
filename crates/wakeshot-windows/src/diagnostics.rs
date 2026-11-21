@@ -712,8 +712,8 @@ struct Collected {
     log: bool,
 }
 
-/// Wakeshot's files in `dir`, found by name only: the data folder's own files (the journal files from the journal's
-/// folder, which the Store build keeps apart), `holds\*.json`, `agents\<agent>\*.json`
+/// Wakeshot's files in `dir`, found by name only: the data folder's own files (`journal.json` and its `.corrupt` from
+/// the journal's folder, which the Store build keeps apart), `holds\*.json`, `agents\<agent>\*.json`
 /// and the log files, in that order. A link, a junction or a folder in their place is left out, so a planted link
 /// cannot pull another app's file in.
 fn collected(dir: &DataDir) -> Vec<Collected> {

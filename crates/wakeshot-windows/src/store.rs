@@ -58,10 +58,12 @@ pub enum DataFile {
 }
 
 /// The data folder and the journal's folder. The GitHub build keeps both in `%LocalAppData%\Wakeshot`. The Store
-/// build keeps its data in its package's LocalState and the journal files in `%USERPROFILE%\.wakeshot`, a real folder
-/// outside the package, which exists only while settings are overridden: Windows deletes LocalState at removal and at
-/// a Store reset, and the journal must outlive both so a guard or a reinstall can still restore. `--dry-run` uses a
-/// `dry-run` folder under each; tests use any folders.
+/// build keeps its data in its package's LocalState and `journal.json` and `journal.json.corrupt` in
+/// `%USERPROFILE%\.wakeshot`, a real folder outside the package, which exists only while one of them does: Windows
+/// deletes LocalState at removal and at a Store reset, and the journal must outlive both so a guard or a reinstall can
+/// still restore. `journal.json.corrupt.seen` only records a notice shown, so it stays in the data folder, which a
+/// removal deletes; after a reset the notice shows once more. `--dry-run` uses a `dry-run` folder under each; tests use
+/// any folders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataDir {
     root: PathBuf,
@@ -108,7 +110,7 @@ impl DataDir {
         &self.root
     }
 
-    /// The folder of `journal.json` and its `.corrupt` and `.corrupt.seen` files; [`DataDir::root`] unless split.
+    /// The folder of `journal.json` and `journal.json.corrupt`; [`DataDir::root`] unless split.
     pub fn journal_dir(&self) -> &Path {
         &self.journal
     }
@@ -119,7 +121,7 @@ impl DataDir {
             DataFile::State => self.root.join("state.json"),
             DataFile::Journal => self.journal.join("journal.json"),
             DataFile::JournalCorrupt => self.journal.join("journal.json.corrupt"),
-            DataFile::JournalCorruptSeen => self.journal.join("journal.json.corrupt.seen"),
+            DataFile::JournalCorruptSeen => self.root.join("journal.json.corrupt.seen"),
             DataFile::RestoreRequest => self.root.join("restore-request.json"),
             DataFile::KeepAwake => self.holds().join("keep-awake.json"),
         }
@@ -879,7 +881,8 @@ pub enum RealSign {
     UninstallKey { key: String },
     /// The Run value, and no switch value that says off: Windows starts it at the next sign-in.
     StartsAtLogin { command: String },
-    /// `journal.json` in the real data folder: a real Wakeshot may own power values now.
+    /// `journal.json` in the GitHub build's data folder, or any file in the Store build's journal folder, which holds
+    /// only journal files: a real Wakeshot may own power values now.
     Journal { path: PathBuf },
     /// The RunOnce value: restore mode runs at the next sign-in.
     RunOnce { command: String },
@@ -898,6 +901,8 @@ pub struct RealPlaces {
     /// Under `HKCU`.
     pub uninstall_key: String,
     pub data_dir: DataDir,
+    /// The Store build's journal folder, `%USERPROFILE%\.wakeshot`.
+    pub store_journal_dir: PathBuf,
     /// The Run value `Wakeshot`, its switch value and the RunOnce value `WakeshotRestore`.
     pub auto: AutoStart,
 }
@@ -915,6 +920,7 @@ impl RealPlaces {
                 r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{PACK_ID}"
             ),
             data_dir: DataDir::at(local.join("Wakeshot")),
+            store_journal_dir: profile()?.join(JOURNAL_FOLDER),
             auto: AutoStart::real(),
         })
     }
@@ -968,6 +974,17 @@ impl RealPlaces {
             Ok(true) => signs.push(RealSign::Journal { path: journal }),
             Ok(false) => {}
             Err(e) => signs.push(unread(format!("the journal {}", journal.display()), e)),
+        }
+        // Any file: the Store build writes only journal files there, and a temp file of a journal write counts too.
+        match files_in(&self.store_journal_dir) {
+            Ok(files) => signs.extend(files.into_iter().map(|path| RealSign::Journal { path })),
+            Err(e) => signs.push(unread(
+                format!(
+                    "the Store journal folder {}",
+                    self.store_journal_dir.display()
+                ),
+                e,
+            )),
         }
         match self.auto.get(StartKey::RunOnce, RUN_ONCE_NAME) {
             Ok(Some(command)) => signs.push(RealSign::RunOnce { command }),
@@ -1037,6 +1054,29 @@ fn reg_key_exists(path: &str) -> Result<bool, WinError> {
         ERROR_ACCESS_DENIED => Ok(true),
         other => missing_is_none::<()>(win32("RegOpenKeyExW", other)).map(|_| false),
     }
+}
+
+/// The files directly in `folder`, sorted, without its subfolders (a dry run's `dry-run` folder); none when it does not
+/// exist. A folder this user may not list is an error, not a "none".
+#[cfg(any(test, feature = "test-support"))]
+fn files_in(folder: &Path) -> Result<Vec<PathBuf>, WinError> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_error("FindFirstFileW", &e)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error("FindNextFileW", &e))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| io_error("FindNextFileW", &e))?;
+        if !kind.is_dir() {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// A file or folder; one this user may not read is an error, not a "no".
@@ -1504,9 +1544,10 @@ mod tests {
                 DataFile::JournalCorrupt,
                 r"C:\home\.wakeshot\journal.json.corrupt",
             ),
+            // Only a record of a notice shown, so with the state removal deletes.
             (
                 DataFile::JournalCorruptSeen,
-                r"C:\home\.wakeshot\journal.json.corrupt.seen",
+                r"C:\ls\journal.json.corrupt.seen",
             ),
             (DataFile::RestoreRequest, r"C:\ls\restore-request.json"),
             (DataFile::KeepAwake, r"C:\ls\holds\keep-awake.json"),
@@ -2033,6 +2074,7 @@ mod tests {
                 install_dir: dir.0.join(PACK_ID),
                 uninstall_key: format!(r"{}\Uninstall\{PACK_ID}", key.path()),
                 data_dir: DataDir::at(dir.0.join("Wakeshot")),
+                store_journal_dir: dir.0.join(".wakeshot"),
                 auto: AutoStart::at(key.path()),
             };
             Self {
@@ -2093,6 +2135,7 @@ mod tests {
         );
         // Not `DataDir::real`, which a debug build moves with `WAKESHOT_DATA_DIR`.
         assert_eq!(real.data_dir.root(), local.join("Wakeshot"));
+        assert_eq!(real.store_journal_dir, profile().unwrap().join(".wakeshot"));
         assert_eq!(real.auto, AutoStart::real());
     }
 
@@ -2223,6 +2266,9 @@ mod tests {
             .unwrap();
         fs::create_dir_all(places.data_dir.root()).unwrap();
         fs::write(places.data_dir.file(DataFile::Journal), b"{}").unwrap();
+        fs::create_dir_all(&places.store_journal_dir).unwrap();
+        let store_journal = places.store_journal_dir.join("journal.json");
+        fs::write(&store_journal, b"{}").unwrap();
         places
             .auto
             .set(StartKey::RunOnce, "WakeshotRestore", RESTORE_COMMAND)
@@ -2245,8 +2291,51 @@ mod tests {
                 RealSign::Journal {
                     path: places.data_dir.file(DataFile::Journal)
                 },
+                RealSign::Journal {
+                    path: store_journal
+                },
                 RealSign::RunOnce {
                     command: RESTORE_COMMAND.to_owned()
+                },
+            ]
+        );
+    }
+
+    /// The Store build's journal folder: any file in it is a sign, a corrupt journal or a temp file too; the folder
+    /// alone, or with only a dry run's folder in it, is not.
+    #[test]
+    fn real_signs_a_store_journal() {
+        let rig = RealRig::new("store::real_signs_a_store_journal");
+        let places = &rig.places;
+        let folder = &places.store_journal_dir;
+        assert_eq!(places.signs(), NONE, "no folder");
+        fs::create_dir_all(folder.join(r"dry-run")).unwrap();
+        fs::write(folder.join(r"dry-run\journal.json"), b"{}").unwrap();
+        assert_eq!(places.signs(), NONE, "a dry run's journal is no sign");
+        for name in [
+            "journal.json",
+            "journal.json.corrupt",
+            "journal.json.123.0.0123456789abcdef.tmp",
+        ] {
+            let path = folder.join(name);
+            fs::write(&path, b"{}").unwrap();
+            assert_eq!(
+                places.signs(),
+                [RealSign::Journal { path: path.clone() }],
+                "{name}"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+        fs::write(folder.join("journal.json"), b"{}").unwrap();
+        fs::write(folder.join("journal.json.corrupt"), b"x").unwrap();
+        assert_eq!(
+            places.signs(),
+            [
+                RealSign::Journal {
+                    path: folder.join("journal.json")
+                },
+                RealSign::Journal {
+                    path: folder.join("journal.json.corrupt")
                 },
             ]
         );
