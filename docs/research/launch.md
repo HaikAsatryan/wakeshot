@@ -439,7 +439,7 @@ and winget-cli #4347. One read-only command ran on the test laptop: `winget show
 | Account free | Yes. "With the new onboarding experience, there are **no registration fees** for either account type" (https://learn.microsoft.com/en-us/windows/apps/publish/partner-center/open-a-developer-account, updated 2026-10-29). Individual accounts verify a government ID and a selfie. Armenia was on the last published country list (2025-10-01); today's pages give no list (not verified for 2026) | Same |
 | Signing free | **No, not today.** Every PE file must be signed by a Trusted Root CA; Microsoft does not sign EXE installers. Azure Artifact Signing: "Individual developers must be located in the United States or Canada", organizations only in listed countries without Armenia (https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart, updated 2026-10-08), and $9.99 a month. SignPath Foundation is free but declines projects without users (`distribution.md` section 3); whether the Store accepts its certificate (publisher "SignPath Foundation") is not verified, and no rule asks the signer to match the account name. Certum Open Source costs about EUR 25 to 69 a year (shop.certum.eu, reported by the helper; checkout price not verified) | Yes: the Store signs |
 | Submission without hands | Mostly. The first submission is by hand ("You cannot use the Microsoft Store submission API to create an app in Partner Center", https://learn.microsoft.com/en-us/windows/apps/publish/store-submission-api). After that the MSI/EXE submission API or `msstore` CLI (GitHub Action `microsoft/microsoft-store-apppublisher` v1.4, 2026-07-21; CLI v0.4.4, 2026-11-02) can set the new package URLs and submit, with four repo secrets (`AZURE_AD_TENANT_ID`, `AZURE_AD_APPLICATION_CLIENT_ID`, `AZURE_AD_APPLICATION_SECRET`, `SELLER_ID`; the secret lasts at most 24 months). Every version goes through certification, "typically ... up to three business days", and a submit "fails ... if an active submission exists" | Yes, the same tools |
-| Uninstall restores | Very likely yes (the uninstall runs Velopack's hook through the ARP entry); not tested | **No.** No code runs at uninstall, and power plan values written through the power API stay (not tested) |
+| Uninstall restores | Very likely yes (the uninstall runs Velopack's hook through the ARP entry); not tested | **Yes** (tested 2026-11-21, after this table was written): removal sends the tray `WM_QUERYENDSESSION`, `WM_ENDSESSION` and `WM_CLOSE`, and a child with Explorer as its parent survives removal and can still write power settings (`docs/research.md`, "MSIX: removal and update while the app runs") |
 
 ### winget and the Store side by side
 
@@ -482,12 +482,16 @@ and winget-cli #4347. One read-only command ran on the test laptop: `winget show
 ### Recommendation
 
 **No Store at launch. Revisit once a free signing certificate is in hand (SignPath Foundation after Wakeshot has
-users), then on the EXE path only, never MSIX.** Reasons, in order:
+users), then on the EXE path only, never MSIX.** Superseded on 2026-11-21: Haik chose a Store build on the MSIX path,
+after a test showed that MSIX removal lets the tray restore (`docs/product.md`, "Distribution"). Point 3 still holds
+for that build. The launch-time reasons, in order:
 
 1. Signing is not free today, and an unsigned EXE is never accepted (10.2.9). This fails the "Signing free"
    condition outright.
-2. MSIX would be free and automated but fails "uninstall must still restore", and would also drop Velopack and change
-   how Wakeshot starts at login and puts itself on the Path.
+2. MSIX would be free and automated, but it would drop Velopack and change how Wakeshot starts at login and puts
+   itself on the Path. This section also said MSIX fails "uninstall must still restore". A test on 2026-11-21 showed
+   it does not: removal sends the tray `WM_QUERYENDSESSION`, `WM_ENDSESSION` and `WM_CLOSE`, and the tray restores on
+   them (`docs/research.md`, "MSIX: removal and update while the app runs").
 3. Even when signing is free, a Store EXE listing adds a second, slower copy of every version that winget can match
    (#4347). Before going in, a test must show that `winget upgrade --all` on a PC with both entries keeps the newest
    build.

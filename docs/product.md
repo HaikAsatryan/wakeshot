@@ -277,9 +277,9 @@ after a closed-lid work end). The README says so.
   page.
 - README: long and detailed is fine, but never boring. The top says what it does (the PC stays awake while an AI
   agent or another long job works, then sleeps as usual with the user's settings back; keep awake on demand comes
-  with it, so nobody needs a second tool), then the video, then install, super simple, winget first. Then what holds
-  the PC awake, as a list that grows: every supported AI agent, A to Z, none first (the focus is not Claude Code
-  alone), each tested live, plus any command, hold files and Keep awake. The agents left out ("No guessing") are named
+  with it, so nobody needs a second tool), then the video, then install, super simple: the install command first,
+  then the Setup, then winget. Then what holds the PC awake, as a list that grows: every supported AI agent, A to
+  Z, none first (the focus is not Claude Code alone), each tested live, plus any command, hold files and Keep awake. The agents left out ("No guessing") are named
   in Limits, each with its one-line reason; v1 adds no hooks, so the README has no hook lines. Lightweight is enough:
   one measured line deep in the details, no tech or size numbers near the top. A small side by side table against the
   2 or 3 most popular keep-awake options only (many thousands of stars or users), few rows, low on the page. Details
@@ -294,13 +294,30 @@ after a closed-lid work end). The README says so.
 - Velopack: per-user install without admin, auto-update from GitHub Releases, applied only when nothing holds and no
   setting is overridden. The install, update and uninstall hooks restore power settings from the journal. A
   `winget upgrade` during `wakeshot run` still kills the wrapper; the README says so.
-- winget first. scoop later if cheap. Microsoft Store as well, if adding it and signing are free and the submission
-  runs in the release flow without hands; uninstall must still restore (MSIX has no uninstall hook, so a hold active
-  during uninstall would leave the lid set to Do nothing). winget, the Store and the app's own updates must never
-  fight over one install.
+- winget first. scoop later if cheap. Microsoft Store as well (Haik, 2026-11-21: go): it is free, and the Store signs
+  the MSIX, so a Store install meets no SmartScreen or Smart App Control block. A free Individual Partner Center
+  account. The submission runs in the release flow without hands if the account can use the msstore CLI (it needs an
+  Entra tenant; not verified for an Individual account), else a manual upload per release. Uninstall must still
+  restore. MSIX has no uninstall hook, but removal sends the app's windows `WM_QUERYENDSESSION`, `WM_ENDSESSION` and
+  `WM_CLOSE` and waits about 30 s before it ends the app, so the tray's own restore can run (a test package,
+  2026-11-21; `research.md`, "MSIX: removal and update while the app runs"). winget, the Store and the app's own
+  updates must never fight over one install.
+- The Store build (Haik, 2026-11-21): the next release is 1.0.0 for both builds, since Store versions cannot start
+  with 0. A privacy policy page on the site says Wakeshot collects and sends nothing (the Store requires one). No
+  Velopack updater: the Store updates it, and an update waits while a hold runs. No RunOnce backup: the tray restores
+  when it starts at sign-in. Once the package is removed, the guard exits after its restore.
+- The install paths know about each other (Haik, 2026-11-21): once the Store build is out, the install command
+  installs it through winget's `msstore` source and falls back to the GitHub Setup. The two builds see each other at
+  start, only one tray runs, and the Store build offers to remove the GitHub build. winget lists two packages
+  (`HaikAsatryan.Wakeshot` and the Store ID): winget-pkgs cannot point at the Store, and one shared package would need
+  an MSIX signed with our own certificate (`research.md`, "Microsoft Store build: rules, account, updates").
+- An install command, `irm <url>/install.ps1 | iex`, is one of the paths: a file PowerShell downloads carries no
+  download mark, so SmartScreen does not stop Setup (Haik, 2026-11-21; the mark checked 2026-11-19). It runs Setup
+  only when its SHA-256 matches the release's `SHA256SUMS.txt`, and installs nothing from an elevated shell. Over an
+  existing install it warns that Setup ends Keep awake and any `wakeshot run`, then goes on (Haik, 2026-11-21).
 - Signing: v1 ships unsigned. Apply to SignPath Foundation once the project has users; signed builds then show
-  "SignPath Foundation" as publisher. No paid certificate (such as Certum Open Source): free paths only for signing
-  and distribution.
+  "SignPath Foundation" as publisher. Not a cent of cost: no paid certificate (such as Certum Open Source) and no
+  paid service, for signing or distribution (Haik, 2026-11-21).
 
 ### Detailed rules
 

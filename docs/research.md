@@ -135,7 +135,7 @@ wait-for-exit mode. Its logs, user SID masked, are not kept either.
     `PROCESS_QUERY_INFORMATION`, `PROCESS_VM_READ` and `READ_CONTROL`: access denied (`0x80070005`). So ask for
     exactly `QUERY_LIMITED_INFORMATION | SYNCHRONIZE`: one extra right fails the whole open.
   - On that handle: `GetProcessTimes` creation time equals `procStart` for every session; `QueryFullProcessImageNameW`
-    gives `C:\Users\haika\.local\bin\claude.exe`; `GetExitCodeProcess` gives `STILL_ACTIVE`.
+    gives `%USERPROFILE%\.local\bin\claude.exe`; `GetExitCodeProcess` gives `STILL_ACTIVE`.
   - Wait on the handle: a 1 s `WaitForSingleObject` times out while the session runs. Clean exit of a High test
     session (its stdin closed): the Medium wait signaled 0.4 s after the driver stopped, exit code 0. Hard kill
     (`Stop-Process -Force` on the High `claude.exe`): signaled 24 ms after, exit code `0xFFFFFFFF`.
@@ -1516,7 +1516,7 @@ Checked 2026-11-03.
 Checked 2026-11-03 between 21:20 and 21:55. Reads only: Claude Code's binary and
 Windows zone data; no setting, zone or clock changed.
 
-- **Claude Code's own cron code.** Read in `C:\Users\haika\.local\bin\claude.exe` (2.1.317, 338,187,936 bytes) by a
+- **Claude Code's own cron code.** Read in `%USERPROFILE%\.local\bin\claude.exe` (2.1.317, 338,187,936 bytes) by a
   byte search for `recurringFrac` (bundled code near offset 292,466,000): field parser `F`, parser `d5`, search
   `FYt`, next fire `Zkn` (recurring) and `W7o` (one-shot); `wRt` calls `Zkn` from `lastFiredAt ?? createdAt` or
   `W7o` from `createdAt`. Built-in constants `jJ`: `recurringFrac` 0.5, `recurringCapMs` 1,800,000, `oneShotMaxMs`
@@ -1574,7 +1574,7 @@ Windows zone data; no setting, zone or clock changed.
 ### Claude Code transcripts: cron carry, resume restore and notifications
 
 Checked 2026-11-03. Claude Code 2.1.317's own code was read in
-`C:\Users\haika\.local\bin\claude.exe` (read only, a byte search for the strings named; the short names are this
+`%USERPROFILE%\.local\bin\claude.exe` (read only, a byte search for the strings named; the short names are this
 build's minified ones). The live checks use `crates/wakeshot-core/tests/fixtures/claude/live/`.
 
 - **The carry line can hold more than the live one showed.** The builder `OZn` (with `Tdn`) writes
@@ -1618,7 +1618,7 @@ build's minified ones). The live checks use `crates/wakeshot-core/tests/fixtures
 
 ### Claude Code task stops, Monitor timeouts and fire lines
 
-Checked 2026-11-04. Read in Claude Code 2.1.317's bundled code (`C:\Users\haika\.local\bin\claude.exe`, read only, a
+Checked 2026-11-04. Read in Claude Code 2.1.317's bundled code (`%USERPROFILE%\.local\bin\claude.exe`, read only, a
 byte search with context; minified names from that build only). None of it was run live here.
 
 - **`TaskStop`** (aliases `KillShell`, `KillBash`) takes `task_id`, else `shell_id`, and returns `{message, task_id,
@@ -1646,7 +1646,7 @@ byte search with context; minified names from that build only). None of it was r
 
 ### Claude Code's UI stop notice in the transcript
 
-Checked 2026-11-04. Read in Claude Code 2.1.317's bundled code (`C:\Users\haika\.local\bin\claude.exe`, read only, a
+Checked 2026-11-04. Read in Claude Code 2.1.317's bundled code (`%USERPROFILE%\.local\bin\claude.exe`, read only, a
 byte search with context; minified names and byte offsets from that build only). Not run live here.
 
 - **The UI stop queues its notice through the logged enqueue.** The stop path (`ILe`, near offset 302,206,558) calls
@@ -4023,6 +4023,128 @@ Checked 2026-11-03. Details, sources and marks: `docs/research/distribution.md`.
   repos. 6 h per job, 20 concurrent jobs. Read on docs.github.com.
 - **scoop**: Extras needs about 100 stars or 50 forks, so only an own bucket at launch. A Scoop uninstall does not run
   the Velopack hook. Read in ScoopInstaller repos.
+- **A script download carries no download mark.** `Invoke-WebRequest` in PowerShell 7.7 and Windows PowerShell 5.1,
+  `curl.exe` and `Start-BitsTransfer` each saved a release asset with only the `:$DATA` stream, no
+  `Zone.Identifier` (tested on the test laptop, 2026-11-19). With "Brand screen session: what Windows shows" (a
+  Setup.exe without the stream starts at once), an install script skips SmartScreen.
+- **The install script, `site/install.ps1`** (2026-11-21). GitHub Pages serves a `.ps1` as
+  `application/octet-stream` with no charset (`curl -sI` on two github.io sites). `irm` returns the script text for
+  that type in Windows PowerShell 5.1 and PowerShell 7, but 5.1 garbles non-ASCII text (seen against a local server).
+  So the script stays ASCII, and `site/check_page.py` fails any `.ps1` line that is not. Velopack 1.2.161 source
+  (read 2026-11-21): since a silent Setup.exe never starts the app, the script starts the tray itself; Setup exits 0
+  even when the install hook fails, so exit 0 does not show that the hook ran. `Invoke-WebRequest
+  -MaximumRedirection 0` on a 302 throws in PowerShell 7 but returns the 302 in 5.1 (seen 2026-11-21), so the script
+  resolves the latest tag once with a HEAD request to `releases/latest`, reads the final URL, then downloads both files
+  from `releases/download/<tag>/`. A real run against GitHub, 2026-11-21, after `SHA256SUMS.txt` was uploaded to
+  v0.1.0 by hand: in both shells, with the admin check off and `Start-Process` shadowed, it picked x64, resolved 0.1.0,
+  and the checksum matched (the Setup's SHA-256 equals GitHub's asset digest `296f0d25...baf17`); it stopped before
+  Setup and left no temp folder.
+- **Signing does not skip SmartScreen at first.** EV certificates lost their instant reputation; a new certificate,
+  EV or not, starts at zero and builds reputation with downloads; an unsigned file's reputation is per hash, so each
+  release starts over (Microsoft Learn, "Code signing options" and "SmartScreen reputation", read 2026-11-19).
+- **Smart App Control** blocks an app the cloud cannot predict unless it has a valid signature, with no per-app
+  bypass, and recent updates let users turn it on without a clean install (Microsoft Support, "What is Smart App
+  Control", read 2026-11-19). Not tested with Wakeshot.
+- **Paid signing, for the record** (2026-11-20; Haik ruled out any cost on 2026-11-21): Certum Open Source in the
+  cloud EUR 49 on its shop page, period not stated, needs a public project that names the subscriber; Azure Artifact
+  Signing takes individuals only in the US and Canada, organizations in a list without Armenia (Learn quickstart,
+  updated 2026-11-17); code signing certificates last at most 460 days since 2026-03-01 (CA/B Forum ballot CSC-31).
+
+### MSIX: removal and update while the app runs (2026-11-21)
+
+Tested on the test laptop (Windows 11 26H2, build 26300.9974), 2026-11-21 00:14 to 00:40 local, with a throwaway
+signed full-trust MSIX (`WakeshotMsixTest`) shaped like the tray: three hidden top-level windows (one plain, two
+`WS_EX_TOOLWINDOW`), a windowless child started with Explorer as parent (like the guard) and a plain child. A second
+run at 00:54 tested power writes on a throwaway plan copy. All seen in logs; the test app's design, the manifest,
+the commands and the numbers per test are in `docs/research/distribution.md`, section 6.
+
+- **Removal asks first.** Remove-AppxPackage (Medium and elevated), `PackageManager.RemovePackageAsync` and Settings >
+  Installed apps > Uninstall all did the same: 0.03 to 0.3 s after the start, `WM_QUERYENDSESSION` with
+  `ENDSESSION_CLOSEAPP` to every top-level window, then window by window `WM_ENDSESSION` (TRUE, `CLOSEAPP`) and
+  `WM_CLOSE`. Answering FALSE changed nothing. Windowless processes got no message.
+- **About 30 s, then the kill.** At about 30 s after the first message every package process still running stopped
+  (cause not verified); at 33 to 34 s each was ended with exit code 1. A 5 s handler finished; a 45 s one was cut off.
+- **Removal reports success** once the processes it ends are gone: about 0.5 s after a clean exit, about 34 s when it
+  had to kill. No `ERROR_PACKAGES_IN_USE` was seen.
+- **The Explorer-parented child was never ended**, by removal or update, though it has package identity
+  (`GetCurrentPackageFullName` returns the package); it ran on from the removed package and saw the main process end.
+  Removal moved its in-use exe to `C:\Program Files\WindowsApps\Deleted\` (owner SYSTEM), where it stayed after the
+  child ended; when Windows clears that folder is not verified. A plain child was ended with the rest.
+- **Update.** A plain Add-AppxPackage of a newer version fails with 0x80073D02 and sends nothing;
+  `-ForceApplicationShutdown` sends the same messages with the same 30 + 3 s kill, and the app comes back only if it
+  called `RegisterApplicationRestart` (the new version then started 0.47 s after the old one exited, parent
+  `sihost.exe`, with the registered argument); `-DeferRegistrationWhenPackagesAreInUse` returns at once, sends
+  nothing, and the next launch from Start runs the new version (37 s after the app quit it was still not
+  registered). Which one the Store uses: not verified ("Microsoft Store build" below).
+- **Writes.** With no write virtualization settings in the manifest, HKCU (a RunOnce value) and new files under
+  `%LOCALAPPDATA%` went to the package's private copies (`Packages\<family>\SystemAppData\Helium\User.dat`,
+  `LocalCache\Local`), invisible outside and deleted at removal. A file under the user profile outside AppData was
+  real and stayed. `schtasks /Create /SC ONLOGON` was denied at Medium, packaged or not; `/SC ONCE` made a real task
+  that stayed after removal.
+- **Power writes are real, also after removal.** On a throwaway copy of Balanced, never active: the packaged main
+  process at Medium wrote the lid action on AC and DC with `PowerWriteACValueIndex` and `PowerWriteDCValueIndex`
+  (rc 0), and an unpackaged elevated `powercfg /qh` read the new values. 8 s after a Medium Remove-AppxPackage, the
+  surviving Explorer-parented child wrote it again (rc 0, read back the same way). Balanced kept its values. So
+  power writes are not virtualized, and a guard that outlives removal could still restore (inference). The plan copy
+  has the same security descriptor as Balanced: Users may read and write, AppContainers only read.
+- **Not tested:** writes to the active plan, `PowerSetActiveScheme`, the sleep timers, HKCU writes from the child
+  after removal, and a child left running long after removal.
+
+### Microsoft Store build: rules, account, updates (2026-11-21)
+
+Microsoft docs and a few read-only commands on the test laptop, 2026-11-21; nothing was signed in to or submitted.
+The URLs, quotes and the rest are in `docs/research/distribution.md`, section 7. The earlier facts on the EXE path
+(signing, winget-cli #4347) are in "Launch facts" and `docs/research/launch.md`, section 3.
+
+- **Free on MSIX only.** No registration fee for either account type in the new sign-up flow, which starts at
+  storedeveloper.microsoft.com (Learn, "Open a developer account", ms.date 2026-10-29). The Store signs MSIX packages
+  itself (Learn, certification process); the EXE path needs paid signing (Store Policies 7.20, 10.2.9).
+- **Account.** An Individual account takes a personal Microsoft account and a government ID and selfie check, and
+  cannot become a Company account later (same page). Whether the new flow accepts Armenia: not verified; the old
+  country list, removed from the docs on 2026-04-17, had it. Armenia is a Store consumer market (Learn, market
+  selection).
+- **Policies.** No Store policy names power, sleep or battery. The ones that touch Wakeshot (Store Policies 7.20):
+  10.2.8 supported methods and user consent to change Windows settings (the documented `PowerWrite*` API is a
+  supported method; whether a hold an agent starts counts as consent is a reviewer's call, not verified), 10.2.7 a
+  clean uninstall, 10.4.2 a graceful shutdown, 10.5.1 a privacy policy URL for every Win32 or Desktop Bridge product
+  even if it collects nothing, 10.6 capabilities that fit the product.
+- **State that outlives the app needs a game-only capability.** Turning write virtualization off needs the restricted
+  capability `unvirtualizedResources`, which the docs reserve for "certain types of desktop PC games that are
+  published by Microsoft and our partners" (Learn, capability declarations). So a Store build cannot keep a RunOnce
+  restore entry or new state files under AppData past removal, and asking for the capability will likely be refused
+  (inference; no case found). Ways around it in the docs, not tested: change existing files under AppData, write
+  elsewhere in the profile (matches the test above), restore at the next sign-in from the startup task.
+  `runFullTrust` is needed and the docs set no limit on who gets it.
+- **Store updates of a running app.** Not documented whether the Store forces shutdown or defers. The manifest can
+  say `uap17:UpdateWhileInUse` = `defer` (Windows 11 24H2, build 26100, or later): updates wait for the next start
+  and forced shutdown requests are ignored, except for required OS updates and reboots (Learn, element page). Not
+  tested with the Store. The app can also install its own Store update through `StoreContext`, so it could wait until
+  no hold is active (design idea).
+- **Start at sign-in.** A `windows.startupTask` with `Enabled="true"` needs no consent call, but starts the app at
+  sign-in only after the user has launched it once or turned it on in Settings > Apps > Startup; the user's off switch
+  wins (Learn, `StartupTask` class).
+- **The `wakeshot` command.** An app execution alias works for a console full-trust exe: App Installer declares
+  `winget.exe` that way (its manifest, read on the test laptop). The alias must end in `.exe` (Learn, element page).
+- **winget and the Store stay two packages.** The `msstore` source lists Store apps by a 12-character product ID; the
+  community repo has no `msstore` installer type (winget-pkgs policies, installer schema 1.12.0). One shared identity
+  would need a public, trusted-signed MSIX with the Store family name, which we cannot sign. On the test laptop
+  (winget 1.29.380) Store installs were not tied to their `msstore` entry in `winget list` and `upgrade` (seen; not
+  a documented rule).
+- **Side by side with the GitHub build.** Microsoft's guide leaves running both to the developer and recommends the
+  unpackaged app hand over to the Store app, which moves the data and runs the old uninstaller (Learn, transition
+  guide). Both Wakeshot builds would start at sign-in and write the same power settings, so each must find and stop
+  the other (inference). Velopack cannot update the read-only package folder, so the Store build turns its updater
+  off (inference).
+- **Version rule.** The fourth part of an MSIX version is reserved for the Store and must be 0, and the first part
+  cannot be 0 (Learn, app package requirements). `0.1.0` needs a new scheme or a mapping for the Store.
+- **Clean uninstall against the guard.** The test above showed the Explorer-parented guard keeps running after
+  removal. That does not fit policy 10.2.7; the guard should notice the removal and exit after its restore
+  (inference, design point).
+- **Other needs.** `Identity Name`, `Publisher` and `PublisherDisplayName` come from Partner Center, so it fixes the
+  package family name; x64 and ARM64 go in one `.msixbundle`; the first submission is by hand, later ones can go
+  through the `msstore` CLI from GitHub Actions (free products only; needs a Microsoft Entra tenant, and whether an
+  Individual account can add one is not verified); certification takes up to three business days; the age rating is
+  a free questionnaire.
 
 ### Velopack checks for Wakeshot
 
@@ -4058,7 +4180,7 @@ runs were elevated (High), as agents here are; see "Elevation" at the end.
   `velopack.HaikAsatryan.Wakeshot`. Updates rewrite it in place; uninstall removes it. **Verified** (test; `.lnk` read
   with `WScript.Shell`).
 - **3. `current` keeps its path.** Before and after each update (local `FileSource`, delta and full):
-  `C:\Users\haika\AppData\Local\HaikAsatryan.Wakeshot\current`. The folder itself is new each time (Velopack backs up
+  `%LOCALAPPDATA%\HaikAsatryan.Wakeshot\current`. The folder itself is new each time (Velopack backs up
   the old one and moves a new one in; its creation time changes). So the Run value and the Path entry can point at
   `current\wakeshot-tray.exe` and `current`. **Verified** (test; update log "Replacing current dir").
 - **4. `wait_exit_then_apply_updates(asset, true, true, [])`.** It starts `Update.exe apply --package <nupkg> --waitPid

@@ -1,8 +1,9 @@
-# Distribution facts: installer, updates, winget, signing, CI, scoop
+# Distribution facts: installer, updates, winget, signing, CI, scoop, MSIX, the Store
 
-Checked 2026-11-03. Each fact has a source and a mark:
+Sections 1 to 5 checked 2026-11-03, sections 6 and 7 on 2026-11-21. Each fact has a source and a mark:
 
-- **verified**: seen in source code, official docs, a real manifest, or tested on the test laptop.
+- **verified**: seen in source code, official docs, a real manifest, or tested on the test laptop. Sections 6 and 7
+  say which: "seen in test" or "read in <URL>".
 - **reported**: from a third party (issue, blog). Not checked by us.
 - **not verified**: a guess or unclear. Says what would settle it.
 
@@ -273,9 +274,655 @@ Verified: docs.github.com (runners reference, limits, Actions billing), read 202
   self-update inside Scoop's folder. Scoop manifests can run a `pre_uninstall` script (for example a `wakeshot
   restore` command). Whether Scoop refuses to uninstall while the app runs: not verified.
 
+## 6. MSIX test package (2026-11-21)
+
+Two live tests on the test laptop, 2026-11-21: removal and update of a running packaged app (00:14 to 00:40 local),
+then power writes from it (00:54). Everything in this section was seen in test, in the logs of the app, the watcher
+and the deploy script, unless it is marked otherwise. Times inside one test come from one clock
+(`GetSystemTimePreciseAsFileTime`). The short version is in `docs/research.md`, "MSIX: removal and update while the
+app runs (2026-11-21)".
+
+### Machine and tools
+
+- Windows 11 Pro 26H2, build 26300.9974.
+- Windows SDK 10.0.26100.0, x64 tools in `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\`:
+  `makeappx.exe` 10.0.26100.9457 and `signtool.exe` 4.00 (WinBuild.160101.0800). `makepri.exe` is there too; no
+  `resources.pri` was needed and makeappx gave no warning about it.
+- The test app is Rust with `windows` 0.62.2, built with the repo's `.cargo/config.toml` (static CRT), so the package
+  needs no VC runtime.
+
+### The test app
+
+One GUI-subsystem exe, `msixtest.exe`, takes its role from the first argument. What it does, so it can be rebuilt:
+
+- **Main (no argument), shaped like the tray.** One thread with three hidden top-level windows, each its own class:
+  `loop` (no extended style), `tray` and `menu` (both `WS_EX_TOOLWINDOW`), all `WS_OVERLAPPED` at size 0. A notify
+  icon on `tray` and a 250 ms timer on `loop`. If the config asks, it first calls
+  `RegisterApplicationRestart(L"--restarted", 0)`. Then it starts two windowless children with `CREATE_NO_WINDOW`: one
+  with `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` set to Explorer (the process of `GetShellWindow`, opened with
+  `PROCESS_CREATE_PROCESS`), like the guard, and a plain one. It exits with 119 after `WM_QUIT`.
+- **Window procedure.** Logs every message with its name, window, wParam and lParam, and decodes the end-session
+  lParam (`ENDSESSION_CLOSEAPP` 0x1, `ENDSESSION_CRITICAL`, `ENDSESSION_LOGOFF`). `WM_QUERYENDSESSION`: run a stand-in
+  restore (a 50 ms sleep, once per process), then answer TRUE or FALSE as configured. `WM_ENDSESSION` with TRUE: the
+  restore, and quit if configured. `WM_CLOSE` on `tray` or `menu` is posted on to `loop`; on `loop` it restores and
+  quits (removes the icon, destroys the windows, `PostQuitMessage`), as the tray's Quit does. The first shutdown-type
+  message can sleep a set time first, to measure how long Windows waits.
+- **Children** (`--child <kind> --parent <pid>`). They wait on the parent's process handle; when it ends, they log its
+  exit code, run the stand-in restore and exit with 102. A 20 minute cap ends a leftover (exit 101). With `child_stay`
+  they skip the wait and only keep the heartbeat, to see whether Windows ends them; in the power test build,
+  `child_stay` logged the parent's exit and stayed alive.
+- **Every process** logs at start its parent pid (Toolhelp snapshot), integrity level (token label),
+  `GetCurrentPackageFullName`, `IsProcessInJob`, exe path and arguments, then a heartbeat line every 100 ms from its
+  own thread. The heartbeat shows when a process stops running before it is ended.
+- **Watcher** (`--watch`, started unpackaged by the runner). Every 20 ms it reads the pid files the others write,
+  opens each process with `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION`, and logs the exit code and the kernel
+  exit time (`GetProcessTimes`) when it ends. A stop file ends it.
+- **Remover** (`--remove <PackageFullName>`, unpackaged). `PackageManager::new()?.RemovePackageAsync(&HSTRING)`
+  (`windows` feature `Management_Deployment`), polls `Status()`, logs `ErrorCode`, then `GetResults()` for `ErrorText`
+  and `ExtendedErrorCode`. It worked from an unpackaged Medium process.
+- **Probes by command file.** The `loop` timer reads a command file, runs each line, deletes the file and writes a
+  done file. `runonce` writes and reads back a value under HKCU `...\CurrentVersion\RunOnce`; `localappdata` writes a
+  new file under `%LOCALAPPDATA%\WakeshotMsixTest\` and logs its `GetFinalPathNameByHandleW`; `realfile` writes a file
+  in the test folder; `schtask` runs `schtasks /Create /SC ONLOGON`, then `/Change /DISABLE` and `/Query`;
+  `schtask-once` does the same with `/SC ONCE /ST 23:59`. The power test build added `power <plan guid> <value>`
+  (writes the lid action, 0 to 3, on DC and AC with `PowerWriteDCValueIndex` and `PowerWriteACValueIndex`, and reads
+  both before and after) and `powerread <plan guid>`, and the Explorer-parented child polled its own command file.
+  The power probe refuses the built-in plans (Balanced `381b4222-...` and three others) and the active plan
+  (`PowerGetActiveScheme`). Lid action: subgroup `4f971e89-eebd-4455-a8de-9e59040e7347`, setting
+  `5ca83367-6e45-459f-a27b-476b1d01c936`.
+- **Files.** Logs, pid files, the config, the command files and the probe file live in
+  `%USERPROFILE%\wakeshot-msix-test\`, outside AppData on purpose: a packaged app's new files under AppData go to a
+  private copy that removal deletes.
+- **Config**, a `key=value` file read at start: `delay_ms` (the sleep on the first shutdown-type message),
+  `query_answer`, `exit_on_endsession`, `children`, `child_stay`, `ignore_close` (`WM_CLOSE` does nothing) and
+  `register_restart`; the power test build added `plain_child=0` to skip the plain child.
+
+### How a test ran
+
+- An elevated PowerShell runner cleared the logs, wrote the config, started the watcher, launched the app as a user
+  would (`explorer.exe shell:AppsFolder\<family>!App`), waited for the three pid files, sent probe commands if any,
+  then started the removal or update and waited until the watcher had seen every process end.
+- Medium removals and updates ran as a `.cmd` started through `explorer.exe`, which calls Windows PowerShell 5.1 with
+  `Remove-AppxPackage` or `Add-AppxPackage` and logs the time just before the call, the integrity level
+  (`whoami /groups`) and the result or HRESULT. The elevated removal ran the same script directly.
+- Tests: Remove-AppxPackage at Medium and elevated; `RemovePackageAsync` at Medium; Settings > Apps > Installed apps >
+  Uninstall, driven by UI Automation ("Quirks and errors"); Add-AppxPackage of 1.0.1.0 at Medium, plain, with
+  `-ForceApplicationShutdown` and with `-DeferRegistrationWhenPackagesAreInUse`. Variants: a handler sleep of 0, 0.5,
+  5, 30 and 45 s, FALSE to `WM_QUERYENDSESSION`, `WM_CLOSE` ignored, children that stay, `RegisterApplicationRestart`.
+
+### What removal does to a running packaged full-trust app
+
+- Remove-AppxPackage (Medium or elevated), `RemovePackageAsync` (Medium) and Uninstall in Settings behave the same.
+- The first `WM_QUERYENDSESSION` came 0.03 s after the `RemovePackageAsync` call and 0.10 to 0.29 s after the log
+  line just before Remove-AppxPackage (raw logs read again 2026-11-21). lParam `ENDSESSION_CLOSEAPP` (0x1), sent to
+  every top-level window; order seen: menu, tray, loop. Then, per window in the same order: `WM_ENDSESSION` (wParam
+  TRUE, lParam `ENDSESSION_CLOSEAPP`), then `WM_CLOSE`. If the app quits on the first `WM_CLOSE`, the rest is not
+  sent.
+- Answering FALSE to `WM_QUERYENDSESSION` changes nothing: `WM_ENDSESSION` still comes with wParam TRUE, then
+  `WM_CLOSE`, and removal goes on.
+- The app has about 30 s from the first `WM_QUERYENDSESSION`. At about 30 s every package process still running stops
+  (its heartbeat stops; frozen, cause not verified), and at about 33 to 34 s it is ended with exit code 1. A handler
+  that sleeps 5 s is waited for; one that sleeps 45 s is cut off. A 30 s handler finished just in time: the app quit
+  cleanly 30.06 s after the first message, while the plain child, frozen by then, was ended at 33.2 s (raw logs read
+  again 2026-11-21).
+- Windowless processes get no message at all; they are ended at the same 30 + 3 s mark.
+- A child started with Explorer as parent still has the package identity (`GetCurrentPackageFullName` returns the
+  package), but removal does not end it. It keeps running from the removed package, and removal still reports success.
+  It saw the tray end (clean exit 119, or killed with 1), ran its stand-in restore and kept writing to a real file
+  outside AppData after the removal. Its power writes after removal work too ("Power writes from a packaged app"
+  below). How Windows picks the processes to end (job or process tree) is not verified; Explorer itself is in a job on
+  this machine, so `IsProcessInJob` does not tell the two children apart.
+- While that child runs, removal moves the in-use exe to
+  `C:\Program Files\WindowsApps\Deleted\<PackageFullName><GUID>\` (owner SYSTEM) instead of deleting it; the install
+  folder is gone. It was still there after the child ended. Other packages' entries there were days old, so Windows
+  clears that folder later; when is not verified.
+- Removal returns success once the processes it ends are gone: about 0.5 s after a clean exit, about 34 s if it had
+  to kill. No `ERROR_PACKAGES_IN_USE` was seen.
+- Not read: the MSIX team post "Remove is not uninstall" (devblogs.microsoft.com/insidemsix, 2026-08-04), said to
+  describe the same ask-then-terminate order.
+
+### What an update does to a running app
+
+- `Add-AppxPackage -Path <newer>.msix` with no flags while the app runs fails after about 5 s with 0x80073D02
+  ("Unable to install because the following apps need to be closed"). The app gets no message.
+- With `-ForceApplicationShutdown`: the same sequence as removal (`WM_QUERYENDSESSION` with `ENDSESSION_CLOSEAPP` to
+  all windows, `WM_ENDSESSION`, `WM_CLOSE`), the same 30 + 3 s kill of what is left, and the Explorer-parented child
+  survives on the old version. Without `RegisterApplicationRestart` (Wakeshot today) the app is not started again.
+- With `RegisterApplicationRestart(L"--restarted", 0)` called at start, and the app running 65 s first: after the
+  forced update the new version started 0.47 s after the old one exited, parent `sihost.exe`, arguments `--restarted`.
+  The 65 s is on purpose: "the system will only restart the application if it has been running for a minimum of 60
+  seconds", and for an app being updated "the last opportunity to call this function is while processing the
+  WM_QUERYENDSESSION message" (read in
+  https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-registerapplicationrestart, updated
+  2025-07-01, 2026-11-21).
+- With `-DeferRegistrationWhenPackagesAreInUse`: returns OK in 0.3 s, the app gets no message and keeps running on
+  the old version. After the app quit, the new version was still not registered 37 s later (`Get-AppxPackage
+  -AllUsers` listed both). The next launch from Start ran the new version.
+- Which of these the Store uses: not verified (section 7, "Store updates of a running app").
+
+### What a packaged app's writes do
+
+Default manifest: no `desktop6:RegistryWriteVirtualization` or `desktop6:FileSystemWriteVirtualization`.
+
+| Write from inside the packaged app | Seen from outside while installed | After removal |
+| --- | --- | --- |
+| HKCU `...\CurrentVersion\RunOnce` value | No: it goes to the package's private hive (`%LOCALAPPDATA%\Packages\<family>\SystemAppData\Helium\User.dat`) | Gone with that folder |
+| New file under `%LOCALAPPDATA%\WakeshotMsixTest\` | No: redirected to `%LOCALAPPDATA%\Packages\<family>\LocalCache\Local\WakeshotMsixTest\` (`GetFinalPathNameByHandleW` inside shows the LocalCache path) | Gone |
+| File under `%USERPROFILE%\wakeshot-msix-test\` (profile, not AppData) | Yes, real path | Stays |
+| Scheduled task, `/SC ONLOGON` | Create fails: Access is denied. The same command from an unpackaged Medium process fails the same way, so it is not packaging | n/a |
+| Scheduled task, `/SC ONCE /ST 23:59`, then `/DISABLE` | Yes, a real task, author and run-as the user | Stays |
+| Lid action on a power plan copy (`PowerWrite*ValueIndex`) | Yes: an unpackaged `powercfg /qh` reads the new value | Stays (next part) |
+
+So for Wakeshot in MSIX, the RunOnce restore entry and new state files under `%LOCALAPPDATA%\HaikAsatryan.Wakeshot`
+would land in the private copies and vanish at removal, unless the manifest turns write virtualization off, which
+needs a capability meant for games (section 7, "Capabilities").
+
+### Power writes from a packaged app (00:54)
+
+Two questions: can a packaged full-trust app at Medium write power settings, and can the Explorer-parented child still
+write them after the package is removed? Both yes, on a throwaway copy of Balanced that was never made active.
+
+Setup:
+
+- No other keep-awake app ran (process list, and `powercfg /requests` showed no SYSTEM request). The installed
+  Wakeshot was holding (lid action 0 on AC and DC); a plain `taskkill /PID` on the tray quit it, and tray and guard
+  were gone in under 20 s.
+- Real values after the quit (`powercfg /qh`): active plan Balanced `381b4222-...`, lid action 1 and 1, sleep after
+  2700 s on AC and 18000 s on battery.
+- The lid action is a hidden setting on this laptop: `powercfg /q` prints nothing for it, `powercfg /qh` does.
+- `powercfg /duplicatescheme` from the elevated shell made the copy. Its security descriptor is the same as
+  Balanced's (and as `ActionCreate` and `ActionDefault`):
+  `O:BAG:SYD:P(A;CI;KRKW;;;BU)(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CI;KA;;;CO)(A;CI;KR;;;AC)(A;CI;KR;;;S-1-15-3-1024-1502825166-1963708345-2616377461-2562897074-4192028372-3968301570-1997628692-1435953622)`.
+  So Users may read and write, AppContainers (AC and one capability SID) only read. A full-trust packaged app is not
+  an AppContainer, so the Users entry applies to it (inference, not checked in its token). Since both plans have the
+  same descriptor, the result on the copy should hold for Balanced; Balanced itself was not written.
+- The test app build is the one in "The test app" (`power`, `powerread`, the child's own command file,
+  `child_stay=1`, `plain_child=0`).
+
+What happened:
+
+| Step | Who | Seen |
+| --- | --- | --- |
+| Launch through `explorer.exe shell:AppsFolder\WakeshotMsixTest_ct5hw8sg3sqqm!App` | main and child | Both Medium (0x2000), both with identity `WakeshotMsixTest_1.0.0.0_x64__ct5hw8sg3sqqm`, parent Explorer |
+| Write 2 on the copy | packaged main | Read before AC 1, DC 1 (rc 0). `PowerWriteDCValueIndex` rc 0, `PowerWriteACValueIndex` rc 0. Read after AC 2, DC 2 |
+| Read back | unpackaged elevated `powercfg /qh <copy> <sub> <setting>` | AC 0x2, DC 0x2. Balanced still 1 and 1, still active |
+| `Remove-AppxPackage` at Medium (Windows PowerShell 5.1 through Explorer) | | Returned OK in 0.5 s. Main exited clean with 119. Child kept running. `Get-AppxPackage -AllUsers` empty |
+| Write 0 on the copy, 8 s after removal | surviving child | Still Medium, and `GetCurrentPackageFullName` still returned the package. Read before AC 2, DC 2 (rc 0). Both writes rc 0. Read after AC 0, DC 0 |
+| Read back | unpackaged elevated `powercfg /qh` | AC 0x0, DC 0x0. Balanced still 1 and 1, still active |
+
+Not tested: writes to the active plan, `PowerSetActiveScheme`, other settings (sleep timers), and a child left running
+for long after removal.
+
+Cleanup: the child ended by PID; the copy deleted (`powercfg /delete`, exit 0) after checking it was not active;
+Balanced active with lid 1 and 1 and sleep 2700 and 18000, the same as before; the certificate removed from both
+stores by thumbprint; test folders gone; no scheduled task; Wakeshot started again through Explorer, tray and guard
+at Medium. Left behind: the moved exe in `WindowsApps\Deleted`, owned by SYSTEM, left for Windows to clear.
+
+### Minimal working AppxManifest.xml
+
+Packed, signed, installed with `Add-AppxPackage -Path`, launched from `shell:AppsFolder`, ran at Medium with package
+identity. The update test used the same file with `Version="1.0.1.0"`.
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap10 rescap">
+  <Identity Name="WakeshotMsixTest" Publisher="CN=WakeshotMsixTest" Version="1.0.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Wakeshot MSIX Test</DisplayName>
+    <PublisherDisplayName>Wakeshot MSIX Test</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="msixtest.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
+      <uap:VisualElements DisplayName="Wakeshot MSIX Test" Description="Wakeshot MSIX removal test"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
+```
+
+Logos: plain PNGs of 50 x 50 (StoreLogo), 150 x 150 and 44 x 44, made with System.Drawing. Fine for a sideload test;
+the Store wants more (section 7, "Other things that could block a Store build").
+
+### Commands that worked
+
+`$sdk` = `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64`.
+
+```powershell
+# Self-signed code-signing cert; its subject must equal the manifest Publisher.
+$cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=WakeshotMsixTest' -KeyUsage DigitalSignature `
+  -FriendlyName 'WakeshotMsixTest signing' -CertStoreLocation 'Cert:\CurrentUser\My' `
+  -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}') -NotAfter (Get-Date).AddDays(2)
+Export-Certificate -Cert $cert -FilePath WakeshotMsixTest.cer
+Import-Certificate -FilePath WakeshotMsixTest.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople   # elevated
+
+# Pack and sign (the layout folder holds AppxManifest.xml, the exe and Assets\).
+& "$sdk\makeappx.exe" pack /d <layout> /p WakeshotMsixTest_1.0.0.0.msix /o
+& "$sdk\signtool.exe" sign /fd SHA256 /sha1 <thumbprint> /s My WakeshotMsixTest_1.0.0.0.msix
+
+# Install, launch as a user would, remove.
+Add-AppxPackage -Path WakeshotMsixTest_1.0.0.0.msix
+Start-Process explorer.exe 'shell:AppsFolder\WakeshotMsixTest_ct5hw8sg3sqqm!App'
+Remove-AppxPackage -Package WakeshotMsixTest_1.0.0.0_x64__ct5hw8sg3sqqm
+
+# Update flavours.
+Add-AppxPackage -Path WakeshotMsixTest_1.0.1.0.msix                                         # fails if running
+Add-AppxPackage -Path WakeshotMsixTest_1.0.1.0.msix -ForceApplicationShutdown               # closes the app
+Add-AppxPackage -Path WakeshotMsixTest_1.0.1.0.msix -DeferRegistrationWhenPackagesAreInUse  # waits for next launch
+
+# Cleanup: the certificate out of both stores by thumbprint, with its private key.
+Get-ChildItem Cert:\LocalMachine\TrustedPeople | Where-Object Thumbprint -eq $thumb | Remove-Item
+Get-ChildItem Cert:\CurrentUser\My | Where-Object Thumbprint -eq $thumb | Remove-Item -DeleteKey
+```
+
+- The package family name came out as `WakeshotMsixTest_ct5hw8sg3sqqm`; the suffix is a hash of the Publisher.
+- `Get-AppxPackage` showed `SignatureKind : Developer` for the self-signed install.
+
+### Quirks and errors
+
+- Run `Remove-AppxPackage` and `Add-AppxPackage` in Windows PowerShell 5.1 (`powershell.exe`), where the Appx module
+  is native. In PowerShell 7, `Add-AppxPackage` also worked from the elevated shell.
+- To run something unelevated from an elevated shell: `Start-Process explorer.exe "<path>.cmd"`. Explorer runs the
+  `.cmd` at Medium (`whoami /groups` shows Medium); a console window pops up.
+- PowerShell P/Invoke: passing `$null` to a `string` parameter sends an empty string, not NULL, so
+  `FindWindowW('Class', $null)` finds nothing. Pass the real title or `[NullString]::Value`.
+- `schtasks /Create ... /SC ONLOGON` fails with Access is denied at Medium, packaged or not.
+- Settings > Apps > Installed apps can be driven by UI Automation without the mouse (Windows PowerShell 5.1,
+  `UIAutomationClient`; open the page with `Start-Process ms-settings:appsfeatures`): the search box has AutomationId
+  `SystemSettings_StorageSense_AppSizesListFilter_DisplayStringValue` (ValuePattern, set it to the display name); the
+  app row's group has AutomationId `<PackageFullName>_ListItem`, and its parent ListItem holds the button with
+  AutomationId `AppOptionsButton` ("More options", Invoke); then the MenuItem "Uninstall" (Invoke), then the Button
+  "Uninstall" (Invoke).
+
+## 7. Microsoft Store (2026-11-21)
+
+Docs read 2026-11-21, plus read-only commands on the test laptop where marked; nothing was signed in to or submitted.
+The short version is in `docs/research.md`, "Microsoft Store build: rules, account, updates (2026-11-21)". The
+earlier research on the EXE path (signing, listing sizes, winget-cli #4347) is in `docs/research/launch.md`,
+section 3.
+
+Short answer for Wakeshot (inference from the facts below): a free Store build of a full-trust app is allowed and
+costs nothing, but two things Wakeshot's crash safety leans on today, a RunOnce entry in the real HKCU and state files
+that outlive the app, need `unvirtualizedResources`, which the docs reserve for games by Microsoft and partners. So a
+Store build has to work without them (state outside AppData or in existing files, restore at the next start instead
+of RunOnce), or ask and expect a likely refusal.
+
+### Store policies (version 7.20)
+
+Read in https://learn.microsoft.com/en-us/windows/apps/publish/store-policies, 2026-11-21: document version 7.20,
+published September 15, 2026, effective October 22, 2026.
+
+- No section names power settings, the lid action or sleep timers; the page has no hit for "power", "sleep" or
+  "battery". The closest:
+  - 10.2 Security: the product "must not jeopardize or compromise user security, or the security or functionality of
+    the device", and "You will not disable any platform safety or comfort features".
+  - 10.2.2: no changing the product "through any form of dynamic inclusion of code".
+  - 10.2.7: the product "must clearly communicate and enable a user's ability to cleanly uninstall and remove your
+    product from their device".
+  - 10.2.8: "You are required to use supported methods and must obtain user consent to change any user's Windows
+    settings, preferences, settings UI, or modify the user's Windows experience in any way. Unsupported methods
+    include but are not limited to use of accessibility APIs or undocumented or unsupported APIs in unsupported ways."
+    Wakeshot's power writes use the documented `PowerWrite*ValueIndex` API. Whether a hold an agent starts (not a
+    click) counts as user consent is a reviewer's call; the docs do not say. Our reading, not verified: the first-run
+    choice to keep a closed laptop working is the consent to show.
+  - 10.4.2: products "must shut down gracefully and not close unexpectedly".
+  - 10.5.1: a privacy policy URL is needed if the product handles Personal Information "or if otherwise required by
+    law", and "Product types that inherently have access to Personal Information must always have privacy policies.
+    These include, but are not limited to, Desktop Bridge and Win32 products." So a full-trust MSIX needs a privacy
+    policy URL even though Wakeshot sends nothing.
+  - 10.6: declared capabilities "must legitimately relate to the functions of your product".
+  - 10.14: "Company accounts must be used for organizations, businesses, and any person acting in relation to their
+    trade or profession. Individual accounts are usually appropriate for a single developer working on their own."
+  - 11.11: an IARC questionnaire during submission gives the age rating; it is free.
+  - 10.2.9: the other Store path (an .exe or .msi by download URL) needs every PE file signed with a certificate from
+    a CA in the Microsoft Trusted Root Program. That costs money, so MSIX, signed by the Store, is the only free path.
+
+### Partner Center account
+
+- No registration fee for either account type in the new onboarding flow, which must start at
+  https://storedeveloper.microsoft.com ("This is the only supported entry point for the new flow. Other paths (e.g.
+  direct via Partner Center, Xbox, or Visual Studio) will show the legacy flow"). Read in
+  https://learn.microsoft.com/en-us/windows/apps/publish/partner-center/open-a-developer-account (ms.date
+  2026-10-29), 2026-11-21.
+- Individual account: a personal Microsoft account (MSA) only, not Entra ID; identity check with "a government-issued
+  ID and selfie", captured on a phone. Individual is for "Independent developers whose distribution of apps through
+  the Store is not in relation to their business, trade, or profession", hobby or personal projects; Company also
+  covers freelancers whose apps relate to their trade. Individual cannot be changed to Company later; that needs a new
+  account. Same page. Wakeshot is a free personal MIT project, so Individual fits on its face; which type fits is the
+  account holder's call (not a legal opinion).
+- Armenia: the current docs list no registration countries. The page "Account types, locations, and fees" was removed
+  on 2026-04-17 (commit `1bae4b69`, "Remove account types fees", in `MicrosoftDocs/windows-dev-docs`; its URL now
+  redirects to the page above). Its last version (ms.date 2024-01-15) said "You can register for your developer
+  account and submit apps if you live or operate a business in a country or region listed below. Individual accounts
+  are free worldwide", and listed "Armenia | 99 USD" (the Company fee then). Read in
+  https://github.com/MicrosoftDocs/windows-dev-docs/blob/1bae4b69f55c63494989706b0b38df1d6b671b73%5E/hub/apps/publish/partner-center/account-types-locations-and-fees.md
+  (fetched with `gh api` at the parent of that commit), 2026-11-21. `launch.md` section 3 dates the last published
+  list 2025-10-01; the two dates were not reconciled. Whether the new flow accepts Armenia today: not verified (the
+  site shows no text without script; only the sign-up form will tell).
+- Armenia is a Store consumer market, so users there can get the app. Read in
+  https://github.com/MicrosoftDocs/windows-dev-docs/blob/main/hub/apps/publish/publish-your-app/msix/market-selection.md
+  (ms.date 2024-11-04), 2026-11-21.
+- A free app needs no payout or tax profile in the docs read; not checked further.
+
+### Certification and publishing options
+
+- "This process can take up to three business days. After your submission passes certification, on average,
+  customers will be able to see the app's listing within 15 minutes". Steps: preprocessing, security scan, technical
+  compliance (Windows App Certification Kit), content compliance (a person). One figure for all submissions; the page
+  does not split first submission and updates. Read in
+  https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-certification-process (ms.date
+  2022-10-30, updated 2026-08-24), 2026-11-21. Run the kit locally first.
+- Store signing: "The Microsoft Store automatically signs all MSIX/AppX packages with a Microsoft certificate ... You
+  don't need to provide your own code signing certificate for Store distribution". Same page. Spot checks continue
+  after publishing.
+- Publishing: as soon as certified (default), a manual "Publish now", or a date at least 24 hours ahead. Restricted
+  capabilities are justified on the same page ("For each capability, tell us why your app needs to declare the
+  capability and how it is used"), which warns "there are some restricted capabilities which will very rarely be
+  approved". Notes for certification is a separate free-text field for testers (no length limit given). Read in
+  https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/manage-submission-options (ms.date
+  2022-10-30, updated 2026-08-17), 2026-11-21.
+
+### Publishing from GitHub Actions (msstore CLI, submission API)
+
+- The first publication is by hand in Partner Center (reserve the name, first submission with the age rating
+  questionnaire). The `msstore` CLI "can't create an app"; its update operations are "currently supported for free
+  products only"; it signs in with Entra ID credentials, "don't use your MSA". Read in
+  https://learn.microsoft.com/en-us/windows/apps/publish/msstore-dev-cli/overview (ms.date 2026-10-01), 2026-11-21.
+- GitHub Actions needs a Microsoft Entra tenant tied to the Partner Center account, an app registration in it added in
+  Partner Center (Account settings > User management > Microsoft Entra applications) with the Manager role, and four
+  repo secrets: `AZURE_AD_TENANT_ID`, `AZURE_AD_APPLICATION_CLIENT_ID`, `AZURE_AD_APPLICATION_SECRET`, `SELLER_ID`.
+  The steps: `microsoft/microsoft-store-apppublisher@v1.1`, then `msstore reconfigure --tenantId ... --sellerId ...
+  --clientId ... --clientSecret ...` and `msstore publish <path>.msix -id <Store product ID>`. Read in
+  https://learn.microsoft.com/en-us/windows/apps/publish/msstore-dev-cli/github-actions (ms.date 2026-08-30),
+  2026-11-21. The client secret expires and needs renewing; that page gives no expiry (`launch.md` section 3: at most
+  24 months). `launch.md` also lists the action at v1.4 (2026-07-21); the docs example pins v1.1.
+- A new Entra tenant can be created from Partner Center "at no additional charge". Read in
+  https://learn.microsoft.com/en-us/windows/apps/publish/partner-center/associate-existing-azure-ad-tenant-with-partner-center-account
+  (updated 2026-08-24) and https://learn.microsoft.com/en-us/uwp/monetize/create-and-manage-submissions-using-windows-store-services
+  (ms.date 2024-07-22, updated 2026-03-09), 2026-11-21.
+- Individual account plus Entra tenant: no doc says an Individual (MSA) account can or cannot tie a tenant and add an
+  Entra app; the docs speak of "your organization's Partner Center account". Not verified; the Account settings >
+  Tenants page after sign-up will show it. If it is not allowed, updates stay manual uploads in Partner Center (still
+  free).
+- Submission API: the access token lasts 60 minutes; the API "cannot be used with apps or add-ons that use mandatory
+  app updates" (409 error); a submission made by the API must only be changed by the API. Submission API page above.
+  So updates must not be marked mandatory if CI publishes.
+
+### Capabilities: `runFullTrust` and `unvirtualizedResources`
+
+- Restricted capabilities need approval only for the Store, not for sideloading. At upload, Partner Center detects
+  them and asks on the Submission options page how the product uses each one; testers review that in certification,
+  which "may add some additional time". Approval is generally not repeated on updates unless new capabilities are
+  added. A refusal fails certification with feedback; you may resubmit without the capability. Read in
+  https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/app-capability-declarations (ms.date 2026-10-02,
+  updated 2026-11-12), 2026-11-21.
+- `runFullTrust`: "a Medium IL app needs to declare the runFullTrust restricted capability." Its table row sets no
+  limit on who may get it (unlike `allowElevation`, "subject to approval under strict criteria"), and no doc ties it
+  to the account type. Same page. Full-trust desktop apps are common in the Store, so approval for a normal app is
+  expected (not verified for Wakeshot). Old forum threads (2018 to 2021, not Microsoft) say a one-line note that it is
+  a packaged Win32 app was enough, and that Partner Center sometimes stopped asking; reported.
+- `unvirtualizedResources`, from the same table: "This capability is designed for certain types of desktop PC games
+  that are published by Microsoft and our partners. It's also needed for apps packaged with external location ... It
+  is not intended to be used for other scenarios, because it could compromise the system's ability to uninstall
+  cleanly." So asking for it for Wakeshot will likely be refused (inference from that text; no approval or refusal
+  case for a non-game app was found, search not exhaustive). Ask on the Submission options page, or ask support in
+  advance.
+- `desktop6:RegistryWriteVirtualization` "is currently intended to be used only by certain types of desktop PC games
+  that are published by Microsoft and our partners. It requires the unvirtualizedResources restricted capability."
+  Value `enabled` (default) or `disabled`, a child of `<Properties>`, namespace
+  `http://schemas.microsoft.com/appx/manifest/desktop/windows10/6`, Windows 10 1903 or later. Read in
+  https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-desktop6-registrywritevirtualization
+  (ms.date 2026-06-05), 2026-11-21. `FileSystemWriteVirtualization` is its twin (its own page not read).
+- The syntax, from the flexible virtualization page. Windows 11 adds per-folder and per-key exclusions, still behind
+  the same capability, and there the per-path form wins over the old all-or-nothing one. Only folders under
+  `%USERPROFILE%\AppData` and keys under HKCU can be excluded. Read in
+  https://learn.microsoft.com/en-us/windows/msix/desktop/flexible-virtualization (ms.date 2021-10-20, updated
+  2026-01-28), 2026-11-21:
+
+  ```xml
+  <Package ... xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    xmlns:virtualization="http://schemas.microsoft.com/appx/manifest/virtualization/windows10"
+    IgnorableNamespaces="rescap desktop6 virtualization">
+    <Properties>
+      <desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>
+      <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
+      <virtualization:FileSystemWriteVirtualization>
+        <virtualization:ExcludedDirectories>
+          <virtualization:ExcludedDirectory>$(KnownFolder:LocalAppData)\Fabrikam\Widgets</virtualization:ExcludedDirectory>
+        </virtualization:ExcludedDirectories>
+      </virtualization:FileSystemWriteVirtualization>
+      <virtualization:RegistryWriteVirtualization>
+        <virtualization:ExcludedKeys>
+          <virtualization:ExcludedKey>HKEY_CURRENT_USER\Software\Fabrikam\Widgets</virtualization:ExcludedKey>
+        </virtualization:ExcludedKeys>
+      </virtualization:RegistryWriteVirtualization>
+    </Properties>
+    <Capabilities><rescap:Capability Name="unvirtualizedResources"/></Capabilities>
+  </Package>
+  ```
+
+- Ways around the capability in the docs (design options, not tested):
+  - "Modifications to existing files under the user's AppData folder is allowed"; only new files and folders are
+    redirected. Read in https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes
+    (ms.date 2026-09-30), 2026-11-21. Whether a new file inside an existing real folder (one the GitHub build made,
+    say) is redirected is not clear; the page's table lists only the top folders (`Local`, `Roaming`, ...). Not
+    verified.
+  - "Apart from AppData, the app can write to any location where the user has write access, including other parts of
+    %userprofile%". Flexible virtualization page. Matches section 6.
+  - HKCU: "All writes under HKCU are copied on write to a private per-user, per-app location ... All writes are kept
+    during package upgrade, and deleted only when the app is removed entirely." Behind-the-scenes page. No per-key
+    escape without the capability, so a RunOnce restore entry cannot work from the packaged app. The startup task
+    (below) could do the restore at the next sign-in instead (design idea, not tested).
+- `uap10:RuntimeBehavior="win32App"` exists next to `packagedClassicApp`; the docs say the virtualization sections
+  apply "only to virtualized apps" but not plainly which runtime behaviors are virtualized. Read in
+  https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-application and the
+  behind-the-scenes page, 2026-11-21. Not verified; since `unvirtualizedResources` is "also needed for apps packaged
+  with external location", which use `win32App`, it is unlikely to be an escape (inference).
+
+### Store updates of a running app
+
+- Default MSIX rule: "Do not service a package while it's in use." A servicing request on a busy package fails with
+  ERROR_PACKAGES_IN_USE (0x80073D02) unless the caller forces shutdown (processes are asked to close and "may be
+  forcibly terminated via TerminateProcess()") or defers registration (finished "on the application's next
+  activation"). Read in https://devblogs.microsoft.com/insidemsix/msix-servicing-while-in-use/ (an MSIX team post,
+  2026-09-01), 2026-11-21. Matches section 6.
+- Which of these the Store uses for its automatic updates: not documented. That post, the `StoreContext` pages and
+  the Partner Center pages do not say. Not verified.
+- `uap17:UpdateWhileInUse` in `<Properties>`, value `defer` (or `allow`): "Specifies whether the OS should close the
+  app for app updates, or if the update should be deferred until the next time the app is restarted by the user or a
+  system reboot. The OS will still force-close the app for required OS updates and system reboots." With `defer`,
+  `ForceTargetAppShutdown` and `ForceApplicationShutdown` "will be ignored". Namespace
+  `http://schemas.microsoft.com/appx/manifest/uap/windows10/17`, Windows 11 24H2 (build 26100) or later. Read in
+  https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-uap17-updatewhileinuse
+  (ms.date 2026-06-05), 2026-11-21. So with `defer` even a forcing Store would not close a holding Wakeshot on 24H2
+  and later (inference; not tested with the Store). On older Windows 11 the element must sit in `IgnorableNamespaces`
+  and does nothing (inference).
+- Restart after a Store update: no doc found says the Store restarts the app. Section 6 saw a restart after a forced
+  `Add-AppxPackage` with `RegisterApplicationRestart`. Not verified for the Store.
+- `StoreContext` update APIs (Windows 10 1607 and later): `GetAppAndOptionalStorePackageUpdatesAsync`, then
+  `RequestDownloadAndInstallStorePackageUpdatesAsync` (asks the user) or, from 1803,
+  `TrySilentDownloadAndInstallStorePackageUpdatesAsync` (no UI; works only if "Update apps automatically" is on and
+  the network is not metered). The sample says "Under normal circumstances, app will terminate here" after the install
+  call. A "mandatory" flag can be set per submission in Partner Center but "is not enforced by Microsoft". Read in
+  https://learn.microsoft.com/en-us/windows/uwp/packaging/self-install-package-updates (ms.date 2018-04-04, updated
+  2025-06-10) and https://learn.microsoft.com/en-us/windows/msix/store-developer-package-update (ms.date 2020-01-24),
+  2026-11-21. So Wakeshot could check for an update itself and install it only when no hold is active (design idea).
+  How a Rust full-trust app calls these (`IInitializeWithWindow` for the dialog) is not checked.
+
+### Start at sign-in and the `wakeshot` command
+
+- `windows.startupTask`: for packaged desktop apps, `Enabled="true"` in the manifest means no `RequestEnableAsync`
+  call is needed and no consent dialog is shown. But "to enable startup functionality, the user must either launch the
+  app at least once, or they must enable startup functionality for the app on the Startup page in Settings. Once
+  enabled, the user is in control and can change the enabled state ... via the Startup page in Settings or the
+  Startup tab in Task Manager." `RequestEnableAsync` "will not override" a user's disable. States: Disabled,
+  DisabledByUser, DisabledByPolicy, Enabled. A packaged desktop app may have several startup tasks; `DisplayName` is
+  the name in Task Manager. Read in https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.startuptask
+  (ms.date 2017-02-08, updated 2021-05-18), 2026-11-21. The manifest, after that page:
+
+  ```xml
+  <uap5:Extension Category="windows.startupTask" Executable="wakeshot-tray.exe" EntryPoint="Windows.FullTrustApplication">
+    <uap5:StartupTask TaskId="WakeshotStartup" Enabled="true" DisplayName="Wakeshot" />
+  </uap5:Extension>
+  ```
+
+  So a first Store install does not start Wakeshot at sign-in until the user opens it once (the Store's Open button
+  counts as a launch; inference). Whether arguments can be passed to the startup exe is not stated there.
+- An app execution alias works for a console-subsystem full-trust exe. Seen on the test laptop, 2026-11-21: App
+  Installer `1.29.380.0` declares `winget.exe` (PE subsystem 3, console) as its own `<Application Id="winget"
+  Executable="winget.exe" EntryPoint="Windows.FullTrustApplication">` with `AppListEntry="none"` and:
+
+  ```xml
+  <uap3:Extension Category="windows.appExecutionAlias">
+    <uap3:AppExecutionAlias>
+      <desktop:ExecutionAlias Alias="winget.exe"/>
+    </uap3:AppExecutionAlias>
+  </uap3:Extension>
+  ```
+
+  `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` is a reparse point (more in `docs/research.md`, "`wakeshot run`:
+  finding, quoting and stopping the child"). No `Subsystem` attribute is used; the PE header decides. The
+  `desktop4:Subsystem="console"` attribute in the docs is for UWP console apps.
+- Alias limits: `Alias` must end in `.exe`, 1 to 256 characters; up to 100 aliases per `uap3:AppExecutionAlias`. Read
+  in https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-desktop-executionalias and
+  https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-uap3-appexecutionalias (both
+  ms.date 2026-06-05), 2026-11-21. Not in these docs, known from use and not verified here: the user can turn each
+  alias off in Settings > Apps > Advanced app settings > App execution aliases, and the alias folder must be on `PATH`
+  (it is by default).
+
+### winget and the Store
+
+- Default sources: `msstore` ("The Microsoft Store catalog", `https://storeedgefd.dsx.mp.microsoft.com/v9.0`),
+  `winget` (the community repo), `winget-font`. Read in
+  https://learn.microsoft.com/en-us/windows/package-manager/winget/source (ms.date 2026-07-19), 2026-11-21.
+- IDs in the `msstore` source are the 12-character Store product ID. Seen on the test laptop, winget 1.29.380,
+  2026-11-21: `winget search "Windows Terminal" --source msstore` gives `9N0DX20HK701`; PowerToys (a Store Win32 app)
+  gives `XP89DCGQ3K6VLD`; the version shows `Unknown`. `winget show --id 9N0DX20HK701 --source msstore` prints
+  `Installer Type: msstore`, `Store Product Id: 9N0DX20HK701` and the Store agreements.
+- The community repo cannot point at the Store: its allowed installer types are MSIX, APPX, MSI, exe-based and fonts
+  (read in https://github.com/microsoft/winget-pkgs/blob/master/doc/Policies.md, 2026-11-21), and the installer
+  schema enum is `msix, msi, appx, exe, zip, inno, nullsoft, wix, burn, pwa, portable, font`, no `msstore` (read in
+  https://github.com/microsoft/winget-cli/blob/master/schemas/JSON/manifests/v1.12.0/manifest.installer.1.12.0.json,
+  2026-11-21). A code search in winget-pkgs for `InstallerType: msstore` and `MSStoreProductIdentifier`: 0 hits.
+- winget ties an install to a community entry by "Package Correlation" on `AppsAndFeaturesEntries` data, including
+  `PackageFamilyName`. Read in https://github.com/microsoft/winget-pkgs/blob/master/doc/Authoring.md, 2026-11-21.
+- Seen on the test laptop, 2026-11-21: Windows Terminal is installed from the Store (`Get-AppxPackage` SignatureKind
+  `Store`, family `Microsoft.WindowsTerminal_8wekyb3d8bbwe`). `winget list` shows it as `Microsoft.WindowsTerminal`,
+  source `winget`, because the community manifest is `InstallerType: msix` with the same `PackageFamilyName` (a
+  GitHub-hosted msixbundle signed by Microsoft). `winget list --id 9N0DX20HK701` finds nothing. Store apps with no
+  community entry (Lenovo Vantage, AMD Radeon Software) show as `MSIX\<PackageFullName>` with no source, and
+  `winget list --source msstore` and `winget upgrade --source msstore` found no installed package at all. So on this
+  winget version a Store install is not tied to its `msstore` entry in `list` and `upgrade`. Why: not found in the
+  docs (the `list` and `upgrade` pages say nothing about the Store). Not verified as a rule. Compare winget-cli #4347
+  (`launch.md` section 3), where an ambiguous query in `upgrade` or `uninstall` went to the `msstore` match; the two
+  were not tested together.
+- For Wakeshot: one winget identity for both builds would need a community manifest of type `msix` with the Store
+  package's family name and a public, trusted-signed MSIX. We cannot sign one (no certificate), and the docs offer no
+  download of the Store-signed package for redistribution ("If you are distributing your MSIX package outside the
+  Microsoft Store ... you will need to sign the package yourself"; read in
+  https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-package-requirements, 2026-11-21).
+  So the community entry `HaikAsatryan.Wakeshot` (the Velopack Setup.exe) and the Store entry (its product ID) stay
+  two winget packages. Not tested: what `winget upgrade` does when both are on one PC.
+
+### An install command for the Store build
+
+For an `irm <url>/install.ps1 | iex` script:
+
+- `winget install --id <StoreId> --source msstore --exact --accept-package-agreements --accept-source-agreements`.
+  Needs winget: "WinGet will not be available until you have logged into Windows as a user for the first time";
+  Windows Sandbox "does not include WinGet, nor the Microsoft Store app"; Windows 10 1809 or later. Read in
+  https://learn.microsoft.com/en-us/windows/package-manager/winget/ (ms.date 2026-07-19), 2026-11-21.
+- The Store web installer: a small stub exe "securely generated by the Microsoft Store online service" that installs
+  "by using the same API as the Store application", for "Free packaged MSIX content", turned on by the badge from
+  https://apps.microsoft.com/badge with Launch mode Direct. `RemoveWindowsStore` and `RequirePrivateStoreOnly`
+  disable the Store app, but "This policy doesn't block installation or updates of apps available on the Store";
+  blocking `get.microsoft.com` blocks the web installer. Read in
+  https://learn.microsoft.com/en-us/windows/apps/distribute-through-store/how-to-use-store-web-installer-for-distribution
+  (ms.date 2026-09-14), 2026-11-21. The download URL pattern for a script is not on that page (not verified).
+- Open the Store page: `ms-windows-store://pdp/?ProductId=<StoreId>` or
+  `https://apps.microsoft.com/store/detail/<StoreId>`. Same page.
+- When the Store is blocked, winget returns `0x8A15001B` "The Microsoft Store client is blocked by policy" or
+  `0x8A15001C` "The Microsoft Store app is blocked by policy". Read in
+  https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-manager/winget/returnCodes.md, 2026-11-21.
+  The policy "Enable Windows Package Manager Microsoft Store Source" turns the `msstore` source off ("If you disable
+  this setting the Microsoft Store source for the Windows Package Manager will not be available"). Read in
+  https://github.com/microsoft/winget-cli/blob/master/doc/admx/en-US/DesktopAppInstaller.adml, 2026-11-21.
+- A free Store app installs without a Store account: the Store team's sample asks for a free user entitlement and, on
+  `NoStoreAccount`, a free device entitlement (`AppInstallManager.GetFreeDeviceEntitlementAsync`). Read in
+  https://learn.microsoft.com/en-us/windows/apps/distribute-through-store/how-to-transition-users-from-your-web-unpackaged-app-to-store-packaged-app
+  (ms.date 2024-02-15), 2026-11-21. That winget's `msstore` install does the same is not stated (not verified).
+- A design idea, not tested: try winget with `--source msstore`; on a missing winget, a disabled source or a
+  Store-blocked code, fall back to the GitHub Setup.exe and say why. Whether SmartScreen shows for that fallback: a
+  script download carries no download mark (`docs/research.md`, "Distribution", tested 2026-11-19).
+
+### GitHub Setup.exe and the Store build side by side
+
+- Microsoft's guide for this case: "You can allow your users to use both versions of your application side-by-side,
+  but you will have to manage conflicts between the application and will be responsible for syncing the data between
+  the 2 versions." The recommended move: the unpackaged app installs the Store app silently (`AppInstallManager` with
+  the 12-character Store ID, a free entitlement, `StartProductInstallAsync`), launches it through
+  `shell:AppsFolder\<PackageFamilyName>!<AppId>`, and the Store app moves the data and runs the unpackaged uninstaller
+  (`UninstallString` from the Uninstall registry key). The unpackaged side finds the Store build with
+  `GetPackagesByPackageFamily`. Pins move with `rescap3:DesktopAppMigration` (`windows.desktopAppMigration`). Read in
+  the transition guide above (ms.date 2024-02-15, updated 2026-03-10), 2026-11-21. The guide's Uninstall key is under
+  HKLM; Velopack writes its own under HKCU (section 1, "Uninstall registry key").
+- What each side sees (from the docs; not tested): the packaged app's HKCU reads are merged with the real HKCU ("For
+  reading, this hive is merged with the unvirtualized HKCU", behind-the-scenes page), so it can read the Velopack
+  Uninstall entry and the Run value; its HKCU writes stay private. The unpackaged app sees the package only through
+  the package APIs. The two install folders are separate (`WindowsApps` and `%LOCALAPPDATA%\HaikAsatryan.Wakeshot`).
+- Risk for Wakeshot (inference): both builds would start at sign-in (the Run value and the startup task) and both
+  trays would write the same power settings, which is the "never run another keep-awake app" case in our own rules.
+  So the Store build must find the GitHub build and stop or remove it, and the other way round.
+- Velopack inside the Store build: package files are read-only ("Writes to files/folders in the app package aren't
+  allowed"; behind-the-scenes page), so it cannot update itself in place; the Store build must turn Velopack's updater
+  off and leave updates to the Store (inference). Policy 10.2.2 also forbids changing the product by dynamic inclusion
+  of code.
+
+### Other things that could block a Store build
+
+- Version numbers: "the last (fourth) section of the version number is reserved for Store use and must be left as 0
+  ... The other sections must be set to an integer between 0 and 65535 (except for the first section, which cannot be
+  0)." Read in https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-package-requirements
+  (ms.date 2022-10-30, updated 2026-08-24), 2026-11-21. Wakeshot is `0.1.0` today, so the Store package needs a
+  different scheme (for example 1.x) or a mapping.
+- x64 and ARM64: an `.msixbundle` (or `.msixupload`) holds one package per architecture; every package in a bundle
+  must have the same manifest except `ProcessorArchitecture`. Package limit 25 GB. Same page. Building it takes
+  `makeappx bundle` (not tried).
+- Identity: `Identity Name`, `Publisher` and `PublisherDisplayName` must match "View app identity details" in Partner
+  Center, case-sensitive. Same page. So Partner Center, not we, fixes the family name and its hash suffix.
+- Listing: at least one screenshot (desktop: PNG, 1366 x 768 or larger); a 300 x 300 tile icon is strongly
+  recommended, else the package logo is used. Read in
+  https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/screenshots-and-images (ms.date
+  2025-01-24), 2026-11-21. More listing sizes are in `launch.md` section 3. Armenian (`hy`, `hy-am`), Russian and
+  English are Store listing languages (package requirements page).
+- Age rating: a free IARC questionnaire on the first submission; "we share your publisher display name and email
+  address with IARC". Read in https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/age-ratings
+  (ms.date 2026-08-21), 2026-11-21.
+- Privacy policy URL: required (policy 10.5.1 above). A page on the GitHub Pages site would do; it should say
+  Wakeshot reads local files (agent status files, its own state) and sends nothing (suggestion).
+- Clean uninstall (policy 10.2.7) against the guard: section 6 showed the Explorer-parented guard keeps running after
+  removal, from `WindowsApps\Deleted`. A reviewer may not see it, but it does not fit "cleanly uninstall"; the guard
+  should notice the removal and exit after its restore (inference, design point).
+- No NT service or driver (policy 10.2.4) and no `allowElevation`, so those rules do not apply.
+
 ## Sources
 
-All read 2026-11-03.
+Sections 1 to 5, all read 2026-11-03. The URLs of sections 6 and 7 (read 2026-11-21) sit next to each fact.
 
 - Velopack docs: https://docs.velopack.io/getting-started/rust, https://docs.velopack.io/integrating/hooks,
   https://docs.velopack.io/packaging/installer, https://docs.velopack.io/packaging/channels,
