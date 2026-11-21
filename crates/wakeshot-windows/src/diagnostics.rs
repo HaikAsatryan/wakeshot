@@ -31,6 +31,7 @@ use windows::core::PCWSTR;
 use crate::WinError;
 use crate::agent_hooks;
 use crate::log::{self, LocalTime};
+use crate::package::{self, Detection, Flavor};
 use crate::power::plan::{self, PlanSetting};
 use crate::power::system;
 use crate::process;
@@ -63,6 +64,7 @@ pub fn machine_facts() -> Vec<Fact> {
                 std::env::consts::ARCH
             ),
         ),
+        fact("Package", package_text(package::detection())),
         fact("Windows", windows_text(&WindowsVersion::read())),
         fact(
             "Processor",
@@ -110,6 +112,22 @@ fn not_read(e: WinError) -> String {
 
 fn yes_no(yes: bool) -> &'static str {
     if yes { "yes" } else { "no" }
+}
+
+/// Which build runs, so a report says which data folder and which rules apply: the GitHub build, the Store build
+/// with its package full name (version and CPU in it), or a sideloaded test package.
+fn package_text(detection: &Detection) -> String {
+    match (&detection.flavor, detection.error) {
+        (Flavor::Github, None) => "none (GitHub build)".to_owned(),
+        (Flavor::Github, Some(e)) => format!(
+            "none (GitHub build; the package check failed: {} failed with {})",
+            e.call, e.code
+        ),
+        (Flavor::Store { family, full_name }, _) if family == package::STORE_FAMILY => {
+            format!("{full_name} (Store build)")
+        }
+        (Flavor::Store { full_name, .. }, _) => format!("{full_name} (Store build, test package)"),
+    }
 }
 
 /// The version values Windows keeps in `CurrentVersion`, each `None` when it does not read.
@@ -694,7 +712,8 @@ struct Collected {
     log: bool,
 }
 
-/// Wakeshot's files in `dir`, found by name only: the data folder's own files, `holds\*.json`, `agents\<agent>\*.json`
+/// Wakeshot's files in `dir`, found by name only: the data folder's own files (the journal files from the journal's
+/// folder, which the Store build keeps apart), `holds\*.json`, `agents\<agent>\*.json`
 /// and the log files, in that order. A link, a junction or a folder in their place is left out, so a planted link
 /// cannot pull another app's file in.
 fn collected(dir: &DataDir) -> Vec<Collected> {
@@ -1033,6 +1052,7 @@ mod tests {
             names,
             [
                 "Wakeshot",
+                "Package",
                 "Windows",
                 "Processor",
                 "PC",
@@ -1046,8 +1066,83 @@ mod tests {
             println!("{}: {}", fact.name, fact.value);
             assert!(!fact.value.contains("not read"), "{fact:?}");
         }
-        assert!(facts[1].value.starts_with("Windows 1"), "{:?}", facts[1]);
+        assert_eq!(
+            facts[1].value, "none (GitHub build)",
+            "the test exe has no package"
+        );
+        assert!(facts[2].value.starts_with("Windows 1"), "{:?}", facts[2]);
         assert!(desktop().unwrap().is_dir());
+    }
+
+    #[test]
+    fn the_package_fact_names_the_build() {
+        let store = |family: &str, full_name: &str| Detection {
+            flavor: Flavor::Store {
+                family: family.to_owned(),
+                full_name: full_name.to_owned(),
+            },
+            error: None,
+        };
+        assert_eq!(
+            package_text(&Detection {
+                flavor: Flavor::Github,
+                error: None
+            }),
+            "none (GitHub build)"
+        );
+        assert_eq!(
+            package_text(&Detection {
+                flavor: Flavor::Github,
+                error: Some(WinError {
+                    call: "GetCurrentPackageFamilyName",
+                    code: 87
+                })
+            }),
+            "none (GitHub build; the package check failed: GetCurrentPackageFamilyName failed with 87)"
+        );
+        assert_eq!(
+            package_text(&store(
+                package::STORE_FAMILY,
+                "Haik.Wakeshot_1.0.0.0_arm64__ys8fx5e73rvh0"
+            )),
+            "Haik.Wakeshot_1.0.0.0_arm64__ys8fx5e73rvh0 (Store build)"
+        );
+        assert_eq!(
+            package_text(&store(
+                "WakeshotMsixTest_ct5hw8sg3sqqm",
+                "WakeshotMsixTest_1.0.0.0_x64__ct5hw8sg3sqqm"
+            )),
+            "WakeshotMsixTest_1.0.0.0_x64__ct5hw8sg3sqqm (Store build, test package)"
+        );
+    }
+
+    /// The Store layout: the journal files come from their own folder, the rest from LocalState, and a journal file
+    /// left in LocalState is not the one taken.
+    #[test]
+    fn the_bundle_takes_the_journal_from_its_own_folder() {
+        let root = TempDir::new("split");
+        let data = DataDir::split(root.0.join("LocalState"), root.0.join(".wakeshot"));
+        write(&data.file(DataFile::Config), "{\"version\":1}");
+        write(&data.file(DataFile::Journal), "{\"journal\":\"profile\"}");
+        write(&data.file(DataFile::JournalCorrupt), "corrupt-in-profile");
+        write(
+            &root.0.join(r"LocalState\journal.json"),
+            "{\"journal\":\"stray\"}",
+        );
+        let bundle = write_bundle(
+            &data,
+            &root.0,
+            &[],
+            &Redact::default(),
+            clock::now().wall_ms,
+        )
+        .unwrap();
+        let text = fs::read_to_string(&bundle.path).unwrap();
+        assert!(text.contains("== journal.json =="), "{text}");
+        assert!(text.contains("{\"journal\":\"profile\"}"), "{text}");
+        assert!(text.contains("corrupt-in-profile"), "{text}");
+        assert!(!text.contains("stray"), "{text}");
+        assert_eq!(bundle.files, 3);
     }
 
     const PROMPT: &str = "PLANTED-PROMPT-7f3a refactor the billing module";

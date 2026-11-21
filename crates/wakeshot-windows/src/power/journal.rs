@@ -18,8 +18,8 @@ use wakeshot_core::ownership::reset::{Found as ResetFound, KeyReset, Reset, rese
 use wakeshot_core::ownership::restore::{Found, Restored, restore};
 use wakeshot_core::settings::{Guid, JournalEntry, JournalOwner, OwnedKey, SettingKey};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_UNICODE_TRANSLATION, ERROR_NOT_SUPPORTED,
-    ERROR_PATH_NOT_FOUND, WAIT_TIMEOUT,
+    ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_UNICODE_TRANSLATION,
+    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, WAIT_TIMEOUT,
 };
 
 use crate::WinError;
@@ -345,7 +345,8 @@ enum RunOnce {
     /// The tray: set before the journal, set again before each plan read, apply and restore while the journal reads and
     /// holds a known entry, whatever its owner (Windows deletes the value when it runs it; `PowerExecutor`'s
     /// `keep_guard`), removed in the clean-up.
-    /// `None`: the exe path is not valid Unicode, so no value can name it.
+    /// `None`: the exe path is not valid Unicode, so no value can name it. An `AutoStart` that is off (the Store
+    /// build) sets nothing and reports nothing added.
     SetAndClear {
         auto: AutoStart,
         command: Option<String>,
@@ -361,7 +362,8 @@ enum RunOnce {
 /// The core's `SafetyNet` over the data folder, the RunOnce value and a `GuardControl`, in the form each process
 /// needs: [`FileNet::tray`], [`FileNet::dry_run`], [`FileNet::restore_only`].
 ///
-/// Callers may rely on: the journal is `journal.json` in `dir`, written only through `store::write_atomic`; a dry run
+/// Callers may rely on: the journal is `journal.json` in `dir`'s journal folder (`DataDir::journal_dir`), written only
+/// through `store::write_atomic`, and that folder goes with the journal when it is a folder of its own; a dry run
 /// never touches the registry or a guard; `restore_only` never sets RunOnce. It takes no lock itself: callers go
 /// through `restore_locked`, `apply_locked` and `check_locked`.
 pub struct FileNet<G> {
@@ -372,8 +374,9 @@ pub struct FileNet<G> {
     /// The unknown entries this net last logged: the ownership check loads the journal every 10 s during a hold, and
     /// one line per load would bury the rest of the log.
     unknown_logged: Vec<JournalFileEntry>,
-    /// The dry-run line was logged: `keep_guard` calls `set_run_once` before every plan read of a hold, every 10 s.
-    dry_run_logged: bool,
+    /// The line for a RunOnce value not set (dry run, or the Store build) was logged: `keep_guard` calls
+    /// `set_run_once` before every plan read of a hold, every 10 s.
+    unset_logged: bool,
 }
 
 impl<G: GuardControl> FileNet<G> {
@@ -406,7 +409,43 @@ impl<G: GuardControl> FileNet<G> {
             guard,
             log,
             unknown_logged: Vec::new(),
-            dry_run_logged: false,
+            unset_logged: false,
+        }
+    }
+
+    /// Logs `text` once per net.
+    fn note_unset(&mut self, text: &str) {
+        if !self.unset_logged {
+            self.note(Level::Info, text);
+            self.unset_logged = true;
+        }
+    }
+
+    /// In the Store layout the journal has a folder of its own, outside the package, that should exist only while
+    /// settings are overridden: so it goes with the journal, when nothing else is in it. Never the data folder, and
+    /// never a folder with anything in it (`remove_dir` deletes only an empty one). A failure is only logged: the
+    /// journal itself is gone, and the next save makes the folder again if it is missing.
+    fn remove_journal_folder(&self) {
+        let folder = self.dir.journal_dir();
+        if folder == self.dir.root() {
+            return;
+        }
+        match std::fs::remove_dir(folder) {
+            Ok(()) => self.note(Level::Info, "journal folder deleted"),
+            Err(e) => match e.raw_os_error().map(|code| code as u32) {
+                Some(code)
+                    if code == ERROR_FILE_NOT_FOUND.0
+                        || code == ERROR_PATH_NOT_FOUND.0
+                        || code == ERROR_DIR_NOT_EMPTY.0 => {}
+                _ => {
+                    let e = io_error("RemoveDirectoryW", &e);
+                    let text = format!(
+                        "journal folder not deleted: {} failed with {}",
+                        e.call, e.code
+                    );
+                    self.note(Level::Warn, &text);
+                }
+            },
         }
     }
 
@@ -515,6 +554,8 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
         if store::remove(&self.path(DataFile::Journal))? {
             self.note(Level::Info, "journal deleted");
         }
+        // Also when the journal was already gone: an empty folder an earlier clean-up could not delete goes now.
+        self.remove_journal_folder();
         Ok(())
     }
 
@@ -538,6 +579,14 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
 
     fn set_run_once(&mut self) -> Result<bool, Failure> {
         let (auto, command) = match &self.run_once {
+            // Not added, so a failed apply takes nothing back; the tray's startup restore and the guard cover a
+            // leftover journal instead (`docs/phases/09-store.md`, "Start at sign-in and restore without RunOnce").
+            RunOnce::SetAndClear { auto, .. } if auto.is_off() => {
+                self.note_unset(
+                    "Store build: no RunOnce value; the next start's restore and the guard cover a leftover journal",
+                );
+                return Ok(false);
+            }
             RunOnce::SetAndClear { auto, command } => (auto, command),
             RunOnce::ClearOnly(_) => {
                 return Err(Failure {
@@ -546,10 +595,7 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
                 });
             }
             RunOnce::Off => {
-                if !self.dry_run_logged {
-                    self.note(Level::Info, "dry run: RunOnce value not set");
-                    self.dry_run_logged = true;
-                }
+                self.note_unset("dry run: RunOnce value not set");
                 return Ok(false);
             }
         };
@@ -1386,6 +1432,112 @@ mod tests {
         net.save_journal(&file).unwrap();
         assert_eq!(names_in(&dir.0), ["journal.json"]);
         assert_eq!(net.load_journal(), JournalRead::Read(file));
+    }
+
+    /// The Store build's tray: no RunOnce value is set or cleared, an apply's safety net step still succeeds (not
+    /// added, so nothing to take back), and one line says so per net.
+    #[test]
+    fn store_tray_form_has_no_run_once() {
+        let dir = TempDir::new("store-tray");
+        let log = Arc::new(MemoryLog::default());
+        let auto = AutoStart::off();
+        let mut net = FileNet::tray(
+            dir.data(),
+            auto.clone(),
+            Path::new(TRAY_EXE),
+            RecordingGuard::default(),
+            log.clone(),
+        );
+        for _ in 0..2 {
+            assert_eq!(net.set_run_once(), Ok(false));
+            assert_eq!(net.clear_run_once(), Ok(()));
+        }
+        assert_eq!(count_containing(&log, "Store build: no RunOnce value"), 1);
+        assert_eq!(count_containing(&log, "set to"), 0);
+        assert_eq!(count_containing(&log, "removed"), 0);
+        assert_eq!(auto.get(StartKey::RunOnce, RUN_ONCE_NAME), Ok(None));
+        // The guard is still started and stopped as in the GitHub build.
+        assert_eq!(net.ensure_guard(), Ok(true));
+        assert_eq!(net.stop_guard(), Ok(()));
+
+        // A whole apply and restore through the core: the routine runs, with no RunOnce step that could fail it.
+        let fake = FakePlans::new(VALUES);
+        let names = Names::test("journal::store-tray");
+        let applied = apply_locked(
+            &mut fake.clone(),
+            &mut net,
+            OWNER,
+            BALANCED,
+            &[(SettingKey::LidAc, 0)],
+            &names,
+            &*log,
+        );
+        assert_eq!(applied.result, Ok(()));
+        assert!(dir.data().file(DataFile::Journal).exists());
+        let done = restore_locked(
+            &mut fake.clone(),
+            &mut net,
+            None,
+            Some(OWNER),
+            &names,
+            &*log,
+        );
+        assert_eq!(done.result, Ok(()));
+        assert!(!dir.data().file(DataFile::Journal).exists());
+
+        // The guard's form with the Store `AutoStart`: still never sets, and its clean-up finds nothing to remove.
+        let mut guard_net = FileNet::restore_only(dir.data(), AutoStart::off(), log.clone());
+        assert!(guard_net.set_run_once().is_err());
+        assert_eq!(guard_net.clear_run_once(), Ok(()));
+    }
+
+    /// The Store layout: the journal in a folder of its own. A save makes the folder; the clean-up deletes it when
+    /// nothing else is in it, and never the data folder or a folder that holds anything else.
+    #[test]
+    fn the_journal_folder_goes_with_the_journal_when_empty() {
+        let dir = TempDir::new("journal-folder");
+        let log = Arc::new(MemoryLog::default());
+        let root = dir.0.join("LocalState");
+        let folder = dir.0.join(r"profile\.wakeshot");
+        fs::create_dir_all(&root).unwrap();
+        let data = DataDir::split(root.clone(), folder.clone());
+        let mut net = FileNet::dry_run(data.clone(), log.clone());
+        let file = journal(vec![known(SettingKey::LidDc, false)]);
+
+        // No folder yet: the save makes it, as on the first hold.
+        assert!(!folder.exists());
+        net.save_journal(&file).unwrap();
+        assert_eq!(names_in(&folder), ["journal.json"]);
+        assert_eq!(names_in(&root), Vec::<String>::new());
+        assert_eq!(net.load_journal(), JournalRead::Read(file.clone()));
+        net.delete_journal().unwrap();
+        assert!(!folder.exists(), "the empty journal folder goes");
+        assert!(root.is_dir(), "the data folder stays");
+        assert!(dir.0.join("profile").is_dir(), "its parent stays");
+        assert_eq!(count_containing(&log, "journal folder deleted"), 1);
+
+        // A corrupt file set aside, or anything else, keeps the folder; the journal itself still goes.
+        for other in ["journal.json.corrupt", "notes.txt"] {
+            net.save_journal(&file).unwrap();
+            fs::write(folder.join(other), b"kept").unwrap();
+            net.delete_journal().unwrap();
+            assert_eq!(names_in(&folder), [other], "{other}");
+            fs::remove_file(folder.join(other)).unwrap();
+        }
+        assert_eq!(count_containing(&log, "journal folder deleted"), 1);
+        assert_eq!(count_containing(&log, "not deleted"), 0);
+
+        // An empty folder with no journal, left by a clean-up that could not delete it: the next clean-up does.
+        net.delete_journal().unwrap();
+        assert!(!folder.exists());
+
+        // The GitHub layout: the journal is in the data folder, which stays even when it is empty.
+        let github = dir.0.join("Wakeshot");
+        let mut net = FileNet::dry_run(DataDir::at(github.clone()), log.clone());
+        net.save_journal(&file).unwrap();
+        net.delete_journal().unwrap();
+        assert!(github.is_dir());
+        assert_eq!(names_in(&github), Vec::<String>::new());
     }
 
     #[test]

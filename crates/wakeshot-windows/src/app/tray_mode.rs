@@ -1359,6 +1359,7 @@ mod tests {
             names,
             [
                 "Wakeshot",
+                "Package",
                 "Windows",
                 "Processor",
                 "PC",

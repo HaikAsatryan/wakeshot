@@ -27,6 +27,7 @@ use windows::core::HSTRING;
 
 use crate::WinError;
 use crate::log::{Level, Log, LogWriter, Proc};
+use crate::package::{self, Flavor};
 use crate::power::journal::{GuardControl, restore_locked};
 use crate::process::{self, Liveness, ProcessHandle};
 use crate::store::{DataDir, Names};
@@ -36,6 +37,13 @@ pub const RETRY_EVERY_MS: u64 = 10_000;
 
 /// Tries go on this long after the first; then the tray is started.
 pub const RETRY_FOR_MS: u64 = 120_000;
+
+/// The Store build reads its package's registration twice, this far apart, before it counts the package as removed.
+/// A Store reset read 0 for about 0.4 s while the package stayed registered (research "MSIX: children, named objects,
+/// LocalState and reset", "Detection"). 5 s, not the plan's one second: it costs nothing at the end of a 2-minute
+/// retry, and a reset mistaken for a removal would leave the values overridden until Wakeshot next starts. Change it
+/// when a reset is seen reading 0 for longer.
+pub const PACKAGE_RECHECK_MS: u64 = 5_000;
 
 /// Every guard's stop event name starts with this; `<tray pid>.<n>` follows.
 pub const STOP_EVENT_PREFIX: &str = r"Local\Wakeshot.GuardStop.";
@@ -129,23 +137,28 @@ pub struct TrayStarted {
     pub outside_tree: bool,
 }
 
-/// The guard's wait, the retry clock and the tray start: the parts of both modes that block or start a process, so
-/// the unit tests run the loops with no wait.
+/// The guard's wait, the retry clock, the package check and the tray start: the parts of both modes that block, start
+/// a process or ask Windows, so the unit tests run the loops with no wait.
 pub trait RecoveryOs {
     /// Returns once the tray in `args` is gone or its stop event is set.
     fn wait_for_tray(&self, args: &GuardArgs, log: &dyn Log) -> Wake;
     /// Milliseconds on a clock that never goes back; only differences count.
     fn now_ms(&self) -> u64;
     fn sleep_ms(&self, ms: u64);
+    /// Whether this process's own package is still installed for this user (`package::family_registered`); `None`
+    /// for the GitHub build, which has no package.
+    fn package_installed(&self) -> Option<Result<bool, WinError>>;
     /// Starts `wakeshot-tray.exe` with no arguments, which is tray mode.
     fn start_tray(&self) -> Result<TrayStarted, WinError>;
 }
 
-/// The real waits and the real tray start.
+/// The real waits, the real package check and the real tray start.
 #[derive(Debug)]
 pub struct Win32Recovery {
     tray_exe: Result<PathBuf, WinError>,
     clock: Instant,
+    /// This process's package family; `None` in the GitHub build.
+    family: Option<String>,
 }
 
 impl Win32Recovery {
@@ -156,6 +169,7 @@ impl Win32Recovery {
         Self {
             tray_exe: exe,
             clock: Instant::now(),
+            family: own_family(),
         }
     }
 
@@ -163,8 +177,13 @@ impl Win32Recovery {
         Self {
             tray_exe: Ok(tray_exe),
             clock: Instant::now(),
+            family: own_family(),
         }
     }
+}
+
+fn own_family() -> Option<String> {
+    Flavor::detect().family().map(str::to_owned)
 }
 
 impl RecoveryOs for Win32Recovery {
@@ -178,6 +197,10 @@ impl RecoveryOs for Win32Recovery {
 
     fn sleep_ms(&self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn package_installed(&self) -> Option<Result<bool, WinError>> {
+        self.family.as_deref().map(package::family_registered)
     }
 
     fn start_tray(&self) -> Result<TrayStarted, WinError> {
@@ -525,8 +548,20 @@ pub enum Recovered {
     /// The journal does not parse. Restore mode moved it to `journal.json.corrupt` (`set_aside`). The guard leaves
     /// it: its owner cannot be read, and the RunOnce value still set brings restore mode at the next sign-in.
     Corrupt { set_aside: bool },
-    /// Every try failed for 2 minutes; the tray was started (or its start failed) to keep trying and warn.
-    GaveUp(Result<TrayStarted, WinError>),
+    /// Every try failed for 2 minutes; then the give-up step.
+    GaveUp(GiveUp),
+}
+
+/// What the give-up step did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GiveUp {
+    /// The tray was started, to keep trying and warn.
+    TrayStarted(TrayStarted),
+    /// The tray start failed.
+    StartFailed(WinError),
+    /// The Store build's package is removed: no tray was started, since it would run a removed package. The journal
+    /// stays in the profile for a reinstall.
+    PackageGone,
 }
 
 impl Recovered {
@@ -621,10 +656,20 @@ pub fn run_restore_mode<P: PlanIo, N: SafetyNet>(
 }
 
 /// The give-up step, the one place both modes end a restore that keeps failing: start the tray, which retries on each
-/// safety tick and shows the warning.
-pub fn give_up(os: &dyn RecoveryOs, log: &dyn Log) -> Result<TrayStarted, WinError> {
-    let started = os.start_tray();
-    match started {
+/// safety tick and shows the warning. The Store build first checks that its package is still installed: after a
+/// removal it starts nothing, logs one line, leaves the journal and ends, as Store policy 10.2.7 wants of a process
+/// that outlives its package (`docs/phases/09-store.md`, "Start at sign-in and restore without RunOnce").
+pub fn give_up(os: &dyn RecoveryOs, log: &dyn Log) -> GiveUp {
+    if package_gone(os, log) {
+        let text = format!(
+            "restore still fails after {} s, and Wakeshot's package is no longer installed: no tray started; \
+             journal.json stays for a reinstall to restore",
+            RETRY_FOR_MS / 1000
+        );
+        log.line(Level::Error, AREA, &text);
+        return GiveUp::PackageGone;
+    }
+    match os.start_tray() {
         Ok(tray) => {
             let how = match tray.outside_tree {
                 true => "",
@@ -636,6 +681,7 @@ pub fn give_up(os: &dyn RecoveryOs, log: &dyn Log) -> Result<TrayStarted, WinErr
                 tray.pid
             );
             log.line(Level::Warn, AREA, &text);
+            GiveUp::TrayStarted(tray)
         }
         Err(e) => {
             let text = format!(
@@ -645,9 +691,32 @@ pub fn give_up(os: &dyn RecoveryOs, log: &dyn Log) -> Result<TrayStarted, WinErr
                 error_text(e)
             );
             log.line(Level::Error, AREA, &text);
+            GiveUp::StartFailed(e)
         }
     }
-    started
+}
+
+/// `true` only when two reads [`PACKAGE_RECHECK_MS`] apart both say the package is not installed. The GitHub build
+/// has no package to lose. A read that fails counts as installed: then the tray start is tried as always, and a start
+/// of a removed package's exe fails on its own.
+fn package_gone(os: &dyn RecoveryOs, log: &dyn Log) -> bool {
+    let gone = || match os.package_installed() {
+        None | Some(Ok(true)) => false,
+        Some(Ok(false)) => true,
+        Some(Err(e)) => {
+            let text = format!(
+                "the package check failed ({}); the tray start is tried as usual",
+                error_text(e)
+            );
+            log.line(Level::Warn, AREA, &text);
+            false
+        }
+    };
+    if !gone() {
+        return false;
+    }
+    os.sleep_ms(PACKAGE_RECHECK_MS);
+    gone()
 }
 
 /// The log of both modes: `logs\wakeshot.log` in the data folder, or none when it cannot be opened, since a mode
@@ -800,23 +869,27 @@ fn describe(recovered: Recovered) -> String {
         Recovered::Corrupt { set_aside: false } => {
             "the journal does not parse; left for the next sign-in or tray start".to_owned()
         }
-        Recovered::GaveUp(Ok(tray)) => format!(
+        Recovered::GaveUp(GiveUp::TrayStarted(tray)) => format!(
             "gave up after {} s and started the tray (pid {})",
             RETRY_FOR_MS / 1000,
             tray.pid
         ),
-        Recovered::GaveUp(Err(e)) => format!(
+        Recovered::GaveUp(GiveUp::StartFailed(e)) => format!(
             "gave up after {} s; the tray did not start ({})",
             RETRY_FOR_MS / 1000,
             error_text(e)
+        ),
+        Recovered::GaveUp(GiveUp::PackageGone) => format!(
+            "gave up after {} s; the package is removed, so no tray was started",
+            RETRY_FOR_MS / 1000
         ),
     }
 }
 
 fn level_of(recovered: Recovered) -> Level {
     match recovered {
-        Recovered::GaveUp(Ok(_)) | Recovered::Corrupt { .. } => Level::Warn,
-        Recovered::GaveUp(Err(_)) => Level::Error,
+        Recovered::GaveUp(GiveUp::TrayStarted(_)) | Recovered::Corrupt { .. } => Level::Warn,
+        Recovered::GaveUp(GiveUp::StartFailed(_) | GiveUp::PackageGone) => Level::Error,
         _ => Level::Info,
     }
 }
@@ -849,11 +922,13 @@ fn io_error(call: &'static str, e: &std::io::Error) -> WinError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::fs;
     use std::os::windows::ffi::OsStringExt;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::thread;
 
@@ -1109,8 +1184,8 @@ mod tests {
         assert_eq!(s.guard, FakeGuard::Stopping);
     }
 
-    /// The tests' `RecoveryOs`: a scripted or the real wait, a clock that moves only when slept on, a tray start that
-    /// only counts.
+    /// The tests' `RecoveryOs`: a scripted or the real wait, a clock that moves only when slept on, scripted package
+    /// reads, a tray start that only counts.
     #[derive(Default)]
     struct TestOs {
         /// `None`: the real wait.
@@ -1119,6 +1194,9 @@ mod tests {
         sleeps: AtomicU32,
         starts: AtomicU32,
         start_error: Option<WinError>,
+        /// The package reads' answers, in order; once they run out, `None`: the GitHub build.
+        package: Mutex<VecDeque<Option<Result<bool, WinError>>>>,
+        package_reads: AtomicU32,
         /// Runs after each sleep with the number of sleeps so far: a change between two tries.
         on_sleep: Option<Box<dyn Fn(u32) + Send + Sync>>,
     }
@@ -1138,6 +1216,19 @@ mod tests {
         fn starts(&self) -> u32 {
             self.starts.load(Ordering::Relaxed)
         }
+
+        /// The Store build: its package reads answer `reads`, in order.
+        fn store(reads: &[Result<bool, WinError>]) -> Self {
+            Self {
+                wake: Some(Wake::TrayGone),
+                package: Mutex::new(reads.iter().map(|&read| Some(read)).collect()),
+                ..Self::default()
+            }
+        }
+
+        fn package_reads(&self) -> u32 {
+            self.package_reads.load(Ordering::Relaxed)
+        }
     }
 
     impl RecoveryOs for TestOs {
@@ -1155,6 +1246,11 @@ mod tests {
             if let Some(change) = &self.on_sleep {
                 change(n);
             }
+        }
+
+        fn package_installed(&self) -> Option<Result<bool, WinError>> {
+            self.package_reads.fetch_add(1, Ordering::Relaxed);
+            self.package.lock().unwrap().pop_front().flatten()
         }
 
         fn start_tray(&self) -> Result<TrayStarted, WinError> {
@@ -1449,7 +1545,10 @@ mod tests {
         let fake = guard_world(TRAY, &all_ours(), vec![]);
         let run = Run::new(TestOs::waking(Wake::TrayGone));
         let end = run.guard_flaky(&fake, u32::MAX, &guard_args(tray_of(TRAY)));
-        assert_eq!(end, GuardEnd::TrayGone(Recovered::GaveUp(Ok(STARTED))));
+        assert_eq!(
+            end,
+            GuardEnd::TrayGone(Recovered::GaveUp(GiveUp::TrayStarted(STARTED)))
+        );
         assert_eq!(end.exit_code(), EXIT_FAILED);
         // A try at 0 s and one every 10 s up to 120 s: 13 tries, 12 pauses, then the tray start.
         assert_eq!(run.os.sleeps(), 12);
@@ -1462,6 +1561,8 @@ mod tests {
         assert!(run.has_line(Level::Warn, "try 12 failed"));
         assert!(run.has_line(Level::Warn, "try 13 failed, the last"));
         assert!(run.has_line(Level::Warn, "started the tray (pid 4321)"));
+        // The GitHub build: one read, which says there is no package, and no second read or pause for it.
+        assert_eq!(run.os.package_reads(), 1);
 
         // The tray start fails too: the end says so, at Error.
         let fake = guard_world(TRAY, &all_ours(), vec![]);
@@ -1476,9 +1577,93 @@ mod tests {
         };
         let run = Run::new(os);
         let end = run.guard_flaky(&fake, u32::MAX, &guard_args(tray_of(TRAY)));
-        assert_eq!(end, GuardEnd::TrayGone(Recovered::GaveUp(Err(error))));
+        assert_eq!(
+            end,
+            GuardEnd::TrayGone(Recovered::GaveUp(GiveUp::StartFailed(error)))
+        );
         assert_eq!(end.exit_code(), EXIT_FAILED);
         assert!(run.has_line(Level::Error, "the tray did not start"));
+    }
+
+    /// The Store build after removal: two reads 5 s apart both say the package is gone, so no tray starts, one line
+    /// says why, the journal stays, and the guard ends as a give-up.
+    #[test]
+    fn store_guard_gives_up_without_a_tray_once_the_package_is_gone() {
+        let fake = guard_world(TRAY, &all_ours(), vec![]);
+        let run = Run::new(TestOs::store(&[Ok(false), Ok(false)]));
+        let end = run.guard_flaky(&fake, u32::MAX, &guard_args(tray_of(TRAY)));
+        assert_eq!(
+            end,
+            GuardEnd::TrayGone(Recovered::GaveUp(GiveUp::PackageGone))
+        );
+        assert_eq!(end.exit_code(), EXIT_FAILED);
+        assert_eq!(run.os.starts(), 0);
+        assert_eq!(run.os.package_reads(), 2);
+        // The 12 pauses of the retry, then the one between the two package reads.
+        assert_eq!(run.os.sleeps(), 13);
+        assert_eq!(run.os.now_ms(), RETRY_FOR_MS + PACKAGE_RECHECK_MS);
+        let s = fake.state();
+        assert_eq!(s.known_entries().len(), 5);
+        assert!(s.run_once);
+        drop(s);
+        assert!(run.has_line(Level::Error, "no longer installed: no tray started"));
+        assert!(run.has_line(
+            Level::Error,
+            "the package is removed, so no tray was started"
+        ));
+        assert!(!run.has_line(Level::Warn, "started the tray"));
+    }
+
+    /// The Store build while its package is installed: the give-up starts the tray, as the GitHub build does.
+    #[test]
+    fn store_guard_starts_the_tray_while_the_package_is_there() {
+        let fake = guard_world(TRAY, &all_ours(), vec![]);
+        let run = Run::new(TestOs::store(&[Ok(true)]));
+        let end = run.guard_flaky(&fake, u32::MAX, &guard_args(tray_of(TRAY)));
+        assert_eq!(
+            end,
+            GuardEnd::TrayGone(Recovered::GaveUp(GiveUp::TrayStarted(STARTED)))
+        );
+        assert_eq!((run.os.starts(), run.os.package_reads()), (1, 1));
+        assert_eq!(run.os.sleeps(), 12);
+
+        // A Store reset reads 0 for a moment while the package stays: the second read finds it, so the tray starts.
+        let fake = guard_world(TRAY, &all_ours(), vec![]);
+        let run = Run::new(TestOs::store(&[Ok(false), Ok(true)]));
+        let end = run.guard_flaky(&fake, u32::MAX, &guard_args(tray_of(TRAY)));
+        assert_eq!(
+            end,
+            GuardEnd::TrayGone(Recovered::GaveUp(GiveUp::TrayStarted(STARTED)))
+        );
+        assert_eq!((run.os.starts(), run.os.package_reads()), (1, 2));
+        assert_eq!(run.os.sleeps(), 13);
+
+        // A read that fails counts as installed, and says so.
+        let error = WinError {
+            call: "GetPackagesByPackageFamily",
+            code: 87,
+        };
+        let fake = guard_world(TRAY, &all_ours(), vec![]);
+        let run = Run::new(TestOs::store(&[Err(error)]));
+        let end = run.guard_flaky(&fake, u32::MAX, &guard_args(tray_of(TRAY)));
+        assert_eq!(
+            end,
+            GuardEnd::TrayGone(Recovered::GaveUp(GiveUp::TrayStarted(STARTED)))
+        );
+        assert_eq!((run.os.starts(), run.os.package_reads()), (1, 1));
+        assert!(run.has_line(
+            Level::Warn,
+            "the package check failed (GetPackagesByPackageFamily failed with 87)"
+        ));
+        // A gone first read and a failed second read: the tray starts too.
+        let fake = guard_world(TRAY, &all_ours(), vec![]);
+        let run = Run::new(TestOs::store(&[Ok(false), Err(error)]));
+        let end = run.guard_flaky(&fake, u32::MAX, &guard_args(tray_of(TRAY)));
+        assert_eq!(
+            end,
+            GuardEnd::TrayGone(Recovered::GaveUp(GiveUp::TrayStarted(STARTED)))
+        );
+        assert_eq!((run.os.starts(), run.os.package_reads()), (1, 2));
     }
 
     #[test]
@@ -1580,7 +1765,10 @@ mod tests {
             .push((tray_of(TRAY), Alive::Unknown));
         let run = Run::with(TestOs::default(), liveness);
         let fake = sign_in_world(TRAY, &all_ours(), vec![]);
-        assert_eq!(run.restore_mode(&fake), Recovered::GaveUp(Ok(STARTED)));
+        assert_eq!(
+            run.restore_mode(&fake),
+            Recovered::GaveUp(GiveUp::TrayStarted(STARTED))
+        );
         let c = calls(&fake);
         assert_eq!((c.len(), count(&c, &Call::LoadJournal)), (13, 13));
         assert_eq!(fake.state().held().len(), 5);
@@ -1623,7 +1811,7 @@ mod tests {
         let run = Run::new(TestOs::default());
         assert_eq!(
             run.restore_mode_flaky(&fake, u32::MAX),
-            Recovered::GaveUp(Ok(STARTED))
+            Recovered::GaveUp(GiveUp::TrayStarted(STARTED))
         );
         check(&fake, "gave up");
 
@@ -1899,6 +2087,40 @@ mod tests {
         assert!(!journal.exists());
         assert_eq!(auto.get(StartKey::RunOnce, RUN_ONCE_NAME), Ok(None));
         assert_originals(&fake, "restore-only form");
+    }
+
+    /// The guard keeps its log open for as long as it runs, and in the Store build the log is in LocalState, which a
+    /// removal deletes while a guard may still run. A file held open without delete sharing would keep the file and
+    /// its folder (research "MSIX: children, named objects, LocalState and reset", "Removal and a file held open"); the
+    /// log's handle lets the whole folder go.
+    #[test]
+    fn an_open_guard_log_never_keeps_its_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = TempDir::new("log-share");
+        let local_state = dir.0.join("LocalState");
+        let data = DataDir::at(local_state.clone());
+        let log = open_log(&data, Proc::Guard);
+        log.line(Level::Info, AREA, "a guard line");
+        assert!(data.logs().join("wakeshot.log").is_file());
+        fs::remove_dir_all(&local_state).expect("the folder goes while the log is open");
+        assert!(!local_state.exists());
+        // The log handle still takes lines; they go nowhere.
+        log.line(Level::Info, AREA, "after the folder went");
+
+        // The check above is not empty: a file held without delete sharing keeps the folder.
+        let held_dir = dir.0.join("Held");
+        fs::create_dir_all(&held_dir).unwrap();
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(held_dir.join("held.txt"))
+            .unwrap();
+        assert!(fs::remove_dir_all(&held_dir).is_err());
+        assert!(held_dir.join("held.txt").exists());
+        drop(held);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! The data folder, atomic file writes, named mutexes, the Run and RunOnce values, and the Run value's
-//! `StartupApproved` switch value (architecture sections 4 and 6).
+//! `StartupApproved` switch value (architecture sections 4 and 6). The Store build keeps its data in its package's
+//! LocalState and its journal in the profile, and has no Run or RunOnce values (`docs/phases/09-store.md`, "Where the
+//! Store build keeps its files").
 
 use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher, RandomState};
@@ -32,10 +34,13 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::WindowsProgramming::{
     FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
 };
-use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
-use windows::core::{Owned, PCWSTR};
+use windows::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+};
+use windows::core::{GUID, Owned, PCWSTR};
 
 use crate::WinError;
+use crate::package::{self, Flavor};
 
 #[cfg(test)]
 pub(crate) use scratch::{ScratchKey, sweep_scratch_keys};
@@ -52,46 +57,69 @@ pub enum DataFile {
     KeepAwake,
 }
 
-/// The data folder: `%LocalAppData%\Wakeshot`, its `dry-run` subfolder for `--dry-run`, or any folder for tests.
+/// The data folder and the journal's folder. The GitHub build keeps both in `%LocalAppData%\Wakeshot`. The Store
+/// build keeps its data in its package's LocalState and the journal files in `%USERPROFILE%\.wakeshot`, a real folder
+/// outside the package, which exists only while settings are overridden: Windows deletes LocalState at removal and at
+/// a Store reset, and the journal must outlive both so a guard or a reinstall can still restore. `--dry-run` uses a
+/// `dry-run` folder under each; tests use any folders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataDir {
     root: PathBuf,
+    journal: PathBuf,
 }
 
-/// Read only in debug builds, so a release exe always uses the real folder.
+/// Read only in debug builds, so a release exe always uses the real folders.
 const DATA_DIR_ENV: &str = "WAKESHOT_DATA_DIR";
 
+/// The Store build's journal folder, under the profile folder.
+const JOURNAL_FOLDER: &str = ".wakeshot";
+
 impl DataDir {
-    /// `%LocalAppData%\Wakeshot`; in debug builds `WAKESHOT_DATA_DIR` wins, so tests never touch the real folder.
+    /// The real folders of the build that runs ([`Flavor::detect`]); in debug builds `WAKESHOT_DATA_DIR` wins and
+    /// holds everything, the journal too, so tests never touch a real folder.
     pub fn real() -> Result<Self, WinError> {
         let over = if cfg!(debug_assertions) {
             std::env::var_os(DATA_DIR_ENV)
         } else {
             None
         };
-        real_root(over).map(Self::at)
+        Self::real_for(Flavor::detect(), over)
     }
 
-    /// `%LocalAppData%\Wakeshot\dry-run`.
+    /// [`DataDir::real`] with `dry-run` added under both folders.
     pub fn dry_run() -> Result<Self, WinError> {
-        Self::real().map(|real| Self::at(real.root.join("dry-run")))
+        Self::real().map(|real| real.dry_run_of())
     }
 
+    /// One folder for everything, the journal too: the GitHub layout, and most tests.
     pub fn at(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            journal: root.clone(),
+            root,
+        }
+    }
+
+    /// The data in `root` and the journal files in `journal`: the Store layout, and its tests.
+    pub fn split(root: PathBuf, journal: PathBuf) -> Self {
+        Self { root, journal }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// The folder of `journal.json` and its `.corrupt` and `.corrupt.seen` files; [`DataDir::root`] unless split.
+    pub fn journal_dir(&self) -> &Path {
+        &self.journal
+    }
+
     pub fn file(&self, file: DataFile) -> PathBuf {
         match file {
             DataFile::Config => self.root.join("config.json"),
             DataFile::State => self.root.join("state.json"),
-            DataFile::Journal => self.root.join("journal.json"),
-            DataFile::JournalCorrupt => self.root.join("journal.json.corrupt"),
-            DataFile::JournalCorruptSeen => self.root.join("journal.json.corrupt.seen"),
+            DataFile::Journal => self.journal.join("journal.json"),
+            DataFile::JournalCorrupt => self.journal.join("journal.json.corrupt"),
+            DataFile::JournalCorruptSeen => self.journal.join("journal.json.corrupt.seen"),
             DataFile::RestoreRequest => self.root.join("restore-request.json"),
             DataFile::KeepAwake => self.holds().join("keep-awake.json"),
         }
@@ -104,21 +132,40 @@ impl DataDir {
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
     }
-}
 
-/// `over` is the `WAKESHOT_DATA_DIR` value. An empty one counts as unset: it would name the working folder.
-fn real_root(over: Option<OsString>) -> Result<PathBuf, WinError> {
-    match over {
-        Some(root) if !root.is_empty() => Ok(PathBuf::from(root)),
-        _ => Ok(local_app_data()?.join("Wakeshot")),
+    /// `over` is the `WAKESHOT_DATA_DIR` value. An empty one counts as unset: it would name the working folder.
+    fn real_for(flavor: &Flavor, over: Option<OsString>) -> Result<Self, WinError> {
+        if let Some(root) = over.filter(|root| !root.is_empty()) {
+            return Ok(Self::at(PathBuf::from(root)));
+        }
+        match package::local_state(flavor)? {
+            None => Ok(Self::at(local_app_data()?.join("Wakeshot"))),
+            Some(local_state) => Ok(Self::split(local_state, profile()?.join(JOURNAL_FOLDER))),
+        }
+    }
+
+    fn dry_run_of(self) -> Self {
+        Self {
+            root: self.root.join("dry-run"),
+            journal: self.journal.join("dry-run"),
+        }
     }
 }
 
 /// `%LocalAppData%` from its known folder id (`FOLDERID_LocalAppData`), never from the environment, which the
 /// process that started this one sets. The hook command finds an agent's install folder under it.
 pub fn local_app_data() -> Result<PathBuf, WinError> {
+    known_folder(&FOLDERID_LocalAppData)
+}
+
+/// The profile folder (`FOLDERID_Profile`), never `%USERPROFILE%`, for the same reason as [`local_app_data`].
+pub fn profile() -> Result<PathBuf, WinError> {
+    known_folder(&FOLDERID_Profile)
+}
+
+fn known_folder(id: &GUID) -> Result<PathBuf, WinError> {
     // SAFETY: the folder id is a static; no token means the calling user.
-    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None) }
+    let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }
         .map_err(|e| core_error("SHGetKnownFolderPath", &e))?;
     // SAFETY: on success the shell gives a NUL-terminated string it allocated.
     let copy = unsafe { OsString::from_wide(path.as_wide()) };
@@ -554,27 +601,53 @@ pub enum StartKey {
 /// the same name (research "Start at login switch check").
 const APPROVED_RUN: &str = r"Explorer\StartupApproved\Run";
 
-/// The Run and RunOnce values under one base key, the real one or a test key, and the Run value's switch value.
+/// The Run and RunOnce values under one base key, the real one or a test key, and the Run value's switch value; or
+/// none at all, in the Store build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoStart {
-    base: String,
+    /// `None`: off, the Store build's form.
+    base: Option<String>,
 }
 
+const REAL_BASE: &str = r"Software\Microsoft\Windows\CurrentVersion";
+
 impl AutoStart {
+    /// The real values in the GitHub build; off in the Store build ([`Flavor::detect`]).
     pub fn real() -> Self {
-        Self::at(r"Software\Microsoft\Windows\CurrentVersion")
+        Self::for_flavor(Flavor::detect())
+    }
+
+    pub fn for_flavor(flavor: &Flavor) -> Self {
+        match flavor {
+            Flavor::Github => Self::at(REAL_BASE),
+            Flavor::Store { .. } => Self::off(),
+        }
+    }
+
+    /// No Run, RunOnce or switch value is ever written, read or removed: `set` writes nothing, `get` reads none, and
+    /// `remove` finds none. The Store build's form: a packaged app's `HKCU` writes go to its private hive, which
+    /// Explorer never runs at sign-in, so a value there would only look like a safety net (research "MSIX: removal and
+    /// update while the app runs", "Writes"). Its startup task and the tray's startup restore do those jobs instead.
+    pub fn off() -> Self {
+        Self { base: None }
     }
 
     /// `base` is a key under `HKCU`; `Run` and `RunOnce` are its subkeys.
     pub fn at(base: &str) -> Self {
         Self {
-            base: base.to_owned(),
+            base: Some(base.to_owned()),
         }
     }
 
-    /// A `REG_SZ` value; the key is made when it is missing.
+    pub fn is_off(&self) -> bool {
+        self.base.is_none()
+    }
+
+    /// A `REG_SZ` value; the key is made when it is missing. Off: nothing is written.
     pub fn set(&self, key: StartKey, name: &str, command: &str) -> Result<(), WinError> {
-        let subkey = self.subkey("RegCreateKeyExW", key)?;
+        let Some(subkey) = self.subkey("RegCreateKeyExW", key)? else {
+            return Ok(());
+        };
         let name = wide("RegSetValueExW", OsStr::new(name))?;
         let data: Vec<u8> = wide("RegSetValueExW", OsStr::new(command))?
             .iter()
@@ -611,9 +684,11 @@ impl AutoStart {
         reg_ok("RegSetValueExW", set)
     }
 
-    /// `None`: no such value, or no such key. A value of another type than `REG_SZ` is an error.
+    /// `None`: no such value, or no such key, or off. A value of another type than `REG_SZ` is an error.
     pub fn get(&self, key: StartKey, name: &str) -> Result<Option<String>, WinError> {
-        let subkey = self.subkey("RegGetValueW", key)?;
+        let Some(subkey) = self.subkey("RegGetValueW", key)? else {
+            return Ok(None);
+        };
         let name = wide("RegGetValueW", OsStr::new(name))?;
         // The value can grow between the size query and the read; a few tries cover that.
         for _ in 0..4 {
@@ -665,21 +740,30 @@ impl AutoStart {
         Err(win32("RegGetValueW", ERROR_MORE_DATA))
     }
 
-    /// `true`: the value existed and is gone now.
+    /// `true`: the value existed and is gone now. Off: `false`, and nothing is touched.
     pub fn remove(&self, key: StartKey, name: &str) -> Result<bool, WinError> {
-        Self::delete(&self.subkey("RegDeleteKeyValueW", key)?, name)
+        match self.subkey("RegDeleteKeyValueW", key)? {
+            Some(subkey) => Self::delete(&subkey, name),
+            None => Ok(false),
+        }
     }
 
     /// The switch value of the Run value `name`, which Windows writes once the user has used Settings > Apps > Startup.
     /// Only Windows writes it, so this only deletes it. `true`: the value existed and is gone now; a missing value or
     /// key is not an error, as in `remove`.
     pub fn remove_approval(&self, name: &str) -> Result<bool, WinError> {
-        let subkey = wide("RegDeleteKeyValueW", OsStr::new(&self.approval_key()))?;
-        Self::delete(&subkey, name)
+        match self.approval_key("RegDeleteKeyValueW")? {
+            Some(subkey) => Self::delete(&subkey, name),
+            None => Ok(false),
+        }
     }
 
-    fn approval_key(&self) -> String {
-        format!(r"{}\{APPROVED_RUN}", self.base)
+    /// `None`: off.
+    fn approval_key(&self, call: &'static str) -> Result<Option<Vec<u16>>, WinError> {
+        self.base
+            .as_deref()
+            .map(|base| wide(call, OsStr::new(&format!(r"{base}\{APPROVED_RUN}"))))
+            .transpose()
     }
 
     fn delete(subkey: &[u16], name: &str) -> Result<bool, WinError> {
@@ -698,12 +782,16 @@ impl AutoStart {
         missing_is_none::<()>(win32("RegDeleteKeyValueW", deleted)).map(|_| false)
     }
 
-    fn subkey(&self, call: &'static str, key: StartKey) -> Result<Vec<u16>, WinError> {
+    /// `None`: off.
+    fn subkey(&self, call: &'static str, key: StartKey) -> Result<Option<Vec<u16>>, WinError> {
         let leaf = match key {
             StartKey::Run => "Run",
             StartKey::RunOnce => "RunOnce",
         };
-        wide(call, OsStr::new(&format!(r"{}\{leaf}", self.base)))
+        self.base
+            .as_deref()
+            .map(|base| wide(call, OsStr::new(&format!(r"{base}\{leaf}"))))
+            .transpose()
     }
 }
 
@@ -713,7 +801,9 @@ impl AutoStart {
     /// A `REG_BINARY` value; the key is made when it is missing.
     pub(crate) fn set_approval(&self, name: &str, data: &[u8]) -> Result<(), WinError> {
         use windows::Win32::System::Registry::REG_BINARY;
-        let subkey = wide("RegCreateKeyExW", OsStr::new(&self.approval_key()))?;
+        let Some(subkey) = self.approval_key("RegCreateKeyExW")? else {
+            return Ok(());
+        };
         let name = wide("RegSetValueExW", OsStr::new(name))?;
         let mut opened = HKEY::default();
         // SAFETY: `subkey` is NUL-terminated and lives for the call; the key is written to a live local.
@@ -743,10 +833,12 @@ impl AutoStart {
 /// The switch value read back, for tests and for the dev tools' guard (`RealPlaces`).
 #[cfg(any(test, feature = "test-support"))]
 impl AutoStart {
-    /// The value's bytes; `None`: no such value, or no such key.
+    /// The value's bytes; `None`: no such value, or no such key, or off.
     pub(crate) fn approval(&self, name: &str) -> Result<Option<Vec<u8>>, WinError> {
         use windows::Win32::System::Registry::RRF_RT_REG_BINARY;
-        let subkey = wide("RegGetValueW", OsStr::new(&self.approval_key()))?;
+        let Some(subkey) = self.approval_key("RegGetValueW")? else {
+            return Ok(None);
+        };
         let name = wide("RegGetValueW", OsStr::new(name))?;
         // The value is 12 bytes as Windows writes it; 64 leaves room for any test value.
         let mut buf = vec![0u8; 64];
@@ -1321,10 +1413,19 @@ mod tests {
         }
     }
 
+    fn store_flavor() -> Flavor {
+        Flavor::Store {
+            family: package::STORE_FAMILY.to_owned(),
+            full_name: "Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0".to_owned(),
+        }
+    }
+
     #[test]
     fn data_dir_paths() {
-        let root = real_root(None).unwrap();
+        let dir = DataDir::real_for(&Flavor::Github, None).unwrap();
+        let root = dir.root().to_path_buf();
         assert_eq!(root, local_app_data().unwrap().join("Wakeshot"));
+        assert_eq!(dir.journal_dir(), root, "the GitHub build keeps one folder");
         assert!(root.is_absolute());
         assert!(root.ends_with("Wakeshot"));
         assert!(
@@ -1332,19 +1433,29 @@ mod tests {
                 .components()
                 .any(|c| c.as_os_str() == "HaikAsatryan.Wakeshot")
         );
-        let dry = DataDir::at(root.join("dry-run"));
+        let dry = dir.clone().dry_run_of();
         assert!(dry.root().ends_with(r"Wakeshot\dry-run"));
+        assert_eq!(dry.journal_dir(), dry.root());
         // `dry_run` follows `real`, override or not.
-        assert_eq!(
-            DataDir::dry_run().unwrap().root(),
-            DataDir::real().unwrap().root().join("dry-run")
-        );
+        let real = DataDir::real().unwrap();
+        let dry = DataDir::dry_run().unwrap();
+        assert_eq!(dry.root(), real.root().join("dry-run"));
+        assert_eq!(dry.journal_dir(), real.journal_dir().join("dry-run"));
 
-        assert_eq!(
-            real_root(Some(OsString::from(r"C:\elsewhere"))).unwrap(),
-            Path::new(r"C:\elsewhere")
-        );
-        assert_eq!(real_root(Some(OsString::new())).unwrap(), root);
+        // The debug override holds everything, the journal too, in either build; an empty one counts as unset.
+        for flavor in [Flavor::Github, store_flavor()] {
+            let over = DataDir::real_for(&flavor, Some(OsString::from(r"C:\elsewhere"))).unwrap();
+            assert_eq!(
+                over,
+                DataDir::at(PathBuf::from(r"C:\elsewhere")),
+                "{flavor:?}"
+            );
+            assert_eq!(over.journal_dir(), Path::new(r"C:\elsewhere"));
+            assert_eq!(
+                DataDir::real_for(&flavor, Some(OsString::new())).unwrap(),
+                DataDir::real_for(&flavor, None).unwrap()
+            );
+        }
 
         let dir = DataDir::at(PathBuf::from(r"C:\data"));
         let files = [
@@ -1364,6 +1475,91 @@ mod tests {
         }
         assert_eq!(dir.holds(), Path::new(r"C:\data\holds"));
         assert_eq!(dir.logs(), Path::new(r"C:\data\logs"));
+    }
+
+    /// The Store layout: data in the package's LocalState, the three journal files in `%USERPROFILE%\.wakeshot`, and
+    /// a dry run under each.
+    #[test]
+    fn store_data_dir_has_two_roots() {
+        let dir = DataDir::real_for(&store_flavor(), None).unwrap();
+        let local_state = local_app_data()
+            .unwrap()
+            .join(r"Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState");
+        let journal = profile().unwrap().join(".wakeshot");
+        assert_eq!(dir, DataDir::split(local_state.clone(), journal.clone()));
+        assert_eq!(dir.root(), local_state);
+        assert_eq!(dir.journal_dir(), journal);
+        assert!(journal.is_absolute());
+        assert!(
+            !journal.starts_with(local_app_data().unwrap()),
+            "outside AppData"
+        );
+
+        let split = DataDir::split(PathBuf::from(r"C:\ls"), PathBuf::from(r"C:\home\.wakeshot"));
+        let files = [
+            (DataFile::Config, r"C:\ls\config.json"),
+            (DataFile::State, r"C:\ls\state.json"),
+            (DataFile::Journal, r"C:\home\.wakeshot\journal.json"),
+            (
+                DataFile::JournalCorrupt,
+                r"C:\home\.wakeshot\journal.json.corrupt",
+            ),
+            (
+                DataFile::JournalCorruptSeen,
+                r"C:\home\.wakeshot\journal.json.corrupt.seen",
+            ),
+            (DataFile::RestoreRequest, r"C:\ls\restore-request.json"),
+            (DataFile::KeepAwake, r"C:\ls\holds\keep-awake.json"),
+        ];
+        for (file, path) in files {
+            assert_eq!(split.file(file), Path::new(path), "{file:?}");
+        }
+        assert_eq!(split.holds(), Path::new(r"C:\ls\holds"));
+        assert_eq!(split.logs(), Path::new(r"C:\ls\logs"));
+
+        let dry = split.dry_run_of();
+        assert_eq!(dry.root(), Path::new(r"C:\ls\dry-run"));
+        assert_eq!(dry.journal_dir(), Path::new(r"C:\home\.wakeshot\dry-run"));
+        assert_eq!(
+            dry.file(DataFile::Journal),
+            Path::new(r"C:\home\.wakeshot\dry-run\journal.json")
+        );
+        assert_eq!(dry.holds(), Path::new(r"C:\ls\dry-run\holds"));
+    }
+
+    /// The Store build's `AutoStart` addresses no key at all: every call answers as if nothing were there, and the
+    /// real Run and RunOnce keys are only read here, to show that nothing landed in them.
+    #[test]
+    fn store_auto_start_writes_and_removes_nothing() {
+        let off = AutoStart::for_flavor(&store_flavor());
+        assert_eq!(off, AutoStart::off());
+        assert!(off.is_off());
+        let github = AutoStart::for_flavor(&Flavor::Github);
+        assert_eq!(github, AutoStart::at(REAL_BASE));
+        assert!(!github.is_off());
+        assert_eq!(
+            AutoStart::real(),
+            github,
+            "the test process is the GitHub build"
+        );
+
+        let name = format!("WakeshotOffTest{}", std::process::id());
+        for key in [StartKey::Run, StartKey::RunOnce] {
+            assert_eq!(off.set(key, &name, "x"), Ok(()));
+            assert_eq!(off.get(key, &name), Ok(None));
+            assert_eq!(off.remove(key, &name), Ok(false));
+            assert_eq!(
+                github.get(key, &name),
+                Ok(None),
+                "{key:?}: nothing landed in the real key"
+            );
+        }
+        assert_eq!(off.remove_approval(&name), Ok(false));
+        assert_eq!(off.set_approval(&name, &[0; 12]), Ok(()));
+        assert_eq!(off.approval(&name), Ok(None));
+        assert_eq!(github.approval(&name), Ok(None));
+        // A real name it would have found in the GitHub build reads as none too.
+        assert_eq!(off.get(StartKey::Run, crate::hooks::RUN_NAME), Ok(None));
     }
 
     #[test]
@@ -1756,8 +1952,14 @@ mod tests {
     #[test]
     fn auto_start_removes_the_switch_value() {
         assert_eq!(
-            AutoStart::real().approval_key(),
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+            AutoStart::real().approval_key("test"),
+            wide(
+                "test",
+                OsStr::new(
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+                )
+            )
+            .map(Some)
         );
         let key = ScratchKey::new("store::auto_start_removes_the_switch_value");
         let auto = AutoStart::at(key.path());
@@ -2064,7 +2266,8 @@ mod tests {
         // SAFETY: the handle is new and owned only here.
         let event = unsafe { Owned::new(event) };
         // A Run value of another type does not read as a command.
-        set_dword(&format!(r"{}\Run", places.auto.base), "Wakeshot");
+        let base = places.auto.base.as_deref().expect("a test key");
+        set_dword(&format!(r"{base}\Run"), "Wakeshot");
         let signs = places.signs();
         println!("what does not read: {signs:?}");
         match signs.as_slice() {

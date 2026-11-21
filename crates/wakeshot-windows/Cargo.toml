@@ -49,6 +49,9 @@ features = [
     "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    # `IShellBrowser`, `IShellView` and `VARIANT` for `process::start_outside_package`, which asks Explorer to start
+    # the GitHub build's uninstaller outside the Store build's package.
+    "Win32_System_Ole",
     "Win32_System_Power",
     # `RegisterApplicationRestart`, so Windows starts the Store tray again if an update closes it.
     "Win32_System_Recovery",

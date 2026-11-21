@@ -1,5 +1,6 @@
-//! Process identity and liveness, exit waits, the system process list, and spawns outside the tray's process tree
-//! (architecture section 5, "Liveness" and "Guard").
+//! Process identity and liveness, exit waits, the system process list, spawns outside the tray's process tree
+//! (architecture section 5, "Liveness" and "Guard"), and starts outside the Store build's package
+//! (`docs/phases/09-store.md`, "The `wakeshot` command and `wakeshot run`").
 //!
 //! `Liveness` and `FakeLiveness` are a seam: the watch thread, the hooks and the CLI check processes through them.
 
@@ -10,18 +11,28 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use wakeshot_core::process::{Alive, FileTime, Lookup, ProcessRef};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, E_INVALIDARG, FILETIME, HANDLE,
-    INVALID_HANDLE_VALUE, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
-    STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, E_INVALIDARG, ERROR_FILE_NOT_FOUND,
+    ERROR_TIMEOUT, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STATUS_BUFFER_OVERFLOW,
+    STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider,
+};
+use windows::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
@@ -30,19 +41,29 @@ use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, INFINITE,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_ACCESS_RIGHTS, PROCESS_CREATE_PROCESS,
-    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, RegisterWaitForSingleObject, STARTUPINFOEXW,
-    STARTUPINFOW, TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute,
-    WT_EXECUTEONLYONCE, WaitForSingleObject,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    RegisterWaitForSingleObject, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute, WT_EXECUTEONLYONCE,
+    WaitForSingleObject,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
-use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
-use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::UI::Shell::{
+    CSIDL_DESKTOP, IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows,
+    SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetShellWindow, GetWindowThreadProcessId, SHOW_WINDOW_CMD, SW_SHOWNORMAL,
+};
+use windows::core::{BSTR, Interface, PCWSTR, PWSTR};
 
 use crate::WinError;
+use crate::package::Flavor;
 
 /// One process from the system process list. `image` is the exe file name only, never a path. `parent` is the pid of
 /// the process that started it, as the list keeps it: that process may have ended since and its pid been reused, so a
@@ -333,6 +354,16 @@ impl ProcessHandle {
     pub fn raw(&self) -> HANDLE {
         self.handle.0
     }
+
+    /// Waits until the process ends and gives its exit code, all 32 bits, such as 0xC000013A for an end by Ctrl+C.
+    pub fn wait_exit_code(&self) -> Result<u32, WinError> {
+        signaled(self.handle.0, INFINITE)?;
+        let mut code = 0u32;
+        // SAFETY: the handle has at least QUERY_LIMITED_INFORMATION; `code` is a live local.
+        unsafe { GetExitCodeProcess(self.handle.0, &raw mut code) }
+            .map_err(|e| failed("GetExitCodeProcess", &e))?;
+        Ok(code)
+    }
 }
 
 /// A process exit wait on the thread pool (`RegisterWaitForSingleObject`). The callback only wakes its owner; the
@@ -440,6 +471,401 @@ pub fn spawn_outside_tree(exe: &Path, args: &[OsString]) -> Result<Spawned, WinE
         handle: create(exe, line, None)?,
         outside_tree: false,
     })
+}
+
+/// `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE`: "The process being created will create any child
+/// processes outside of the desktop app runtime environment" (Microsoft, UpdateProcThreadAttribute).
+const BREAKAWAY_ENABLE_PROCESS_TREE: u32 = 0x1;
+
+/// Starts `exe` with the argument text `args`, exactly as given, on this console with this process's standard
+/// handles, and gives its handle, pid and start time, so the caller waits for it and passes on its exit code
+/// ([`ProcessHandle::wait_exit_code`]). The `wakeshot run` form.
+///
+/// In the Store build the new process gets desktop app policy `BREAKAWAY_ENABLE_PROCESS_TREE` (0x1), so every process
+/// it starts runs outside the package: no package identity and real `AppData` and `HKCU` writes. `exe` itself, a file
+/// of the package, still runs inside. So `wakeshot run` passes its own exe as a helper that starts the command: two
+/// hops, the one way that got out in every case `p9-spike-processes` tried, also when the CLI itself was started with
+/// policy 0x2 (research "MSIX: children, named objects, LocalState and reset"). In the GitHub build it is a plain
+/// start. Change it when a plain child is seen outside in every case on the Store build's floor (build 26100): then a
+/// plain start does it in one hop.
+///
+/// No new console, no new process group (that would turn Ctrl+C off in the child), no hidden window. Only the three
+/// standard handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), so a pipe this process got from its own
+/// parent never stays open in the child by accident. The caller turns its own Ctrl+C off only after this returns: a
+/// child inherits that state when it is set the NULL way.
+pub fn spawn_outside_package(
+    flavor: &Flavor,
+    exe: &Path,
+    args: &OsStr,
+) -> Result<ProcessHandle, WinError> {
+    let app: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut line = raw_command_line(exe.as_os_str(), args)?;
+    let std = StdHandles::duplicate()?;
+    let policy = flavor.is_store().then_some(BREAKAWAY_ENABLE_PROCESS_TREE);
+    let attributes = SpawnAttributes::new(policy, &std.handles)?;
+    let mut info = STARTUPINFOEXW::default();
+    let mut flags = PROCESS_CREATION_FLAGS(0);
+    match &attributes {
+        Some(attributes) => {
+            info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            info.lpAttributeList = attributes.list;
+            flags |= EXTENDED_STARTUPINFO_PRESENT;
+        }
+        None => info.StartupInfo.cb = size_of::<STARTUPINFOW>() as u32,
+    }
+    let inherit = !std.handles.is_empty();
+    if inherit {
+        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        info.StartupInfo.hStdInput = std.input;
+        info.StartupInfo.hStdOutput = std.output;
+        info.StartupInfo.hStdError = std.error;
+    }
+    let mut created = PROCESS_INFORMATION::default();
+    // SAFETY: every buffer outlives the call, `line` is writable as the call requires, `cb` says which startup struct
+    // `info` is, and the attribute list names only handles and a value that live in `std` and `attributes`.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(app.as_ptr()),
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            inherit,
+            flags,
+            None,
+            PCWSTR::null(),
+            std::ptr::from_ref(&info).cast::<STARTUPINFOW>(),
+            &mut created,
+        )
+    }
+    .map_err(|e| failed("CreateProcessW", &e))?;
+    drop(attributes);
+    drop(std);
+    created_handle(created)
+}
+
+/// How [`start_outside_package`] started its process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Started {
+    /// Explorer started it, so no rule of this process's package applies to it.
+    ByExplorer,
+    /// This process started it. `explorer`: why Explorer did not, in the Store build; `None` in the GitHub build,
+    /// which never asks Explorer.
+    Plain {
+        pid: u32,
+        explorer: Option<WinError>,
+    },
+}
+
+/// How long [`start_outside_package`] waits for Explorer. A shell that takes longer may still start the process, so
+/// the call then fails rather than start it a second time.
+pub const EXPLORER_WAIT_MS: u64 = 10_000;
+
+/// Starts `exe` with the argument text `args` and lets it go: no handle, console or exit code comes back. The form
+/// for another app's uninstaller, such as the GitHub build's `Update.exe --uninstall`, whose hooks must write the
+/// real `HKCU` and `AppData`.
+///
+/// In the Store build Explorer starts it (`IShellDispatch2::ShellExecute` on the desktop's shell view), so no package
+/// rule and no policy of this process decides; `p9-spike-processes` saw no package identity and real writes that way.
+/// When Explorer cannot be asked (no shell, a COM error), this process starts it plainly, which also runs an exe
+/// outside the package outside it unless this process was started with desktop app policy 0x2. The GitHub build always
+/// starts it plainly. Change it when the Explorer call fails in the field; the plain start is the fallback already.
+///
+/// A missing `exe` is an error before anything starts, so Explorer never shows its own error dialog for it.
+pub fn start_outside_package(
+    flavor: &Flavor,
+    exe: &Path,
+    args: &OsStr,
+) -> Result<Started, WinError> {
+    start_outside_package_shown(flavor, exe, args, SW_SHOWNORMAL)
+}
+
+/// [`start_outside_package`] with the window state, so a test can start its process hidden.
+fn start_outside_package_shown(
+    flavor: &Flavor,
+    exe: &Path,
+    args: &OsStr,
+    show: SHOW_WINDOW_CMD,
+) -> Result<Started, WinError> {
+    if !exe.is_file() {
+        return Err(WinError {
+            call: "GetFileAttributesW",
+            code: ERROR_FILE_NOT_FOUND.0,
+        });
+    }
+    let explorer = match flavor {
+        Flavor::Github => None,
+        Flavor::Store { .. } => match start_through_explorer(exe, args, show) {
+            Ok(()) => return Ok(Started::ByExplorer),
+            Err(e) if e.code == ERROR_TIMEOUT.0 => return Err(e),
+            Err(e) => Some(e),
+        },
+    };
+    let pid = start_plain(exe, args)?;
+    Ok(Started::Plain { pid, explorer })
+}
+
+/// A plain start that is let go: no handle is inherited and no console is made here, so a console exe gets its own
+/// window, as Explorer would give it.
+fn start_plain(exe: &Path, args: &OsStr) -> Result<u32, WinError> {
+    let app: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut line = raw_command_line(exe.as_os_str(), args)?;
+    let info = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..STARTUPINFOW::default()
+    };
+    let mut created = PROCESS_INFORMATION::default();
+    // SAFETY: every buffer outlives the call and `line` is writable as the call requires.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(app.as_ptr()),
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            PCWSTR::null(),
+            &info,
+            &mut created,
+        )
+    }
+    .map_err(|e| failed("CreateProcessW", &e))?;
+    drop(Owned(created.hThread));
+    drop(Owned(created.hProcess));
+    Ok(created.dwProcessId)
+}
+
+/// Explorer's `ShellExecute`, on a thread of its own with COM initialized apartment-threaded, as the shell asks; the
+/// caller waits up to [`EXPLORER_WAIT_MS`]. The working folder is left to Explorer, as a start from the Start menu
+/// would.
+fn start_through_explorer(exe: &Path, args: &OsStr, show: SHOW_WINDOW_CMD) -> Result<(), WinError> {
+    let file: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    let args: Vec<u16> = args.encode_wide().collect();
+    if file.contains(&0) || args.contains(&0) {
+        return Err(WinError {
+            call: "ShellExecute",
+            code: hresult(E_INVALIDARG),
+        });
+    }
+    let (answer, wait) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("explorer start".into())
+        .spawn(move || {
+            let _ = answer.send(explorer_shell_execute(&file, &args, show.0));
+        })
+        .map_err(|_| WinError {
+            call: "CreateThread",
+            code: hresult(E_INVALIDARG),
+        })?;
+    match wait.recv_timeout(Duration::from_millis(EXPLORER_WAIT_MS)) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(WinError {
+            call: "ShellExecute",
+            code: ERROR_TIMEOUT.0,
+        }),
+        Err(RecvTimeoutError::Disconnected) => Err(WinError {
+            call: "ShellExecute",
+            code: hresult(E_INVALIDARG),
+        }),
+    }
+}
+
+/// The steps of `p9-spike-processes`: the desktop's shell window, its top-level browser, the active view's background
+/// object, its `Application`, then `ShellExecute`. Every interface is released before `CoUninitialize`.
+fn explorer_shell_execute(file: &[u16], args: &[u16], show: i32) -> Result<(), WinError> {
+    // SAFETY: plain call on this new thread; paired with `CoUninitialize` below when it succeeds.
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    if init.is_err() {
+        return Err(WinError {
+            call: "CoInitializeEx",
+            code: hresult(init),
+        });
+    }
+    let result = (|| -> Result<(), WinError> {
+        let step = |call: &'static str| move |e: windows::core::Error| failed(call, &e);
+        // SAFETY: COM calls on this thread's apartment with live arguments; each result is an owned interface.
+        unsafe {
+            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
+                .map_err(step("CoCreateInstance"))?;
+            let desktop = VARIANT::from(CSIDL_DESKTOP as i32);
+            let root = VARIANT::default();
+            let mut window = 0i32;
+            let found: IDispatch = windows
+                .FindWindowSW(&desktop, &root, SWC_DESKTOP, &mut window, SWFO_NEEDDISPATCH)
+                .map_err(step("FindWindowSW"))?;
+            let provider: IServiceProvider = found.cast().map_err(step("QueryInterface"))?;
+            let browser: IShellBrowser = provider
+                .QueryService(&SID_STopLevelBrowser)
+                .map_err(step("QueryService"))?;
+            let view = browser
+                .QueryActiveShellView()
+                .map_err(step("QueryActiveShellView"))?;
+            let background: IDispatch = view
+                .GetItemObject(SVGIO_BACKGROUND)
+                .map_err(step("GetItemObject"))?;
+            let folder: IShellFolderViewDual = background.cast().map_err(step("QueryInterface"))?;
+            let shell: IShellDispatch2 = folder
+                .Application()
+                .and_then(|app| app.cast())
+                .map_err(step("Application"))?;
+            shell
+                .ShellExecute(
+                    &BSTR::from_wide(file),
+                    &VARIANT::from(BSTR::from_wide(args)),
+                    &VARIANT::from(BSTR::new()),
+                    &VARIANT::from(BSTR::new()),
+                    &VARIANT::from(show),
+                )
+                .map_err(step("ShellExecute"))
+        }
+    })();
+    // SAFETY: pairs the successful `CoInitializeEx` above, on the same thread, after every interface is released.
+    unsafe { CoUninitialize() };
+    result
+}
+
+/// Inheritable copies of this process's standard handles, for one child. A missing one (a process with no console)
+/// stays null and is not inherited. The copies are closed on drop.
+struct StdHandles {
+    input: HANDLE,
+    output: HANDLE,
+    error: HANDLE,
+    /// The copies that exist, for the handle list.
+    handles: Vec<HANDLE>,
+}
+
+impl StdHandles {
+    fn duplicate() -> Result<Self, WinError> {
+        let mut this = Self {
+            input: HANDLE::default(),
+            output: HANDLE::default(),
+            error: HANDLE::default(),
+            handles: Vec::new(),
+        };
+        // Each copied apart, so the list never names one handle twice, which CreateProcessW refuses.
+        this.input = this.copy(STD_INPUT_HANDLE)?;
+        this.output = this.copy(STD_OUTPUT_HANDLE)?;
+        this.error = this.copy(STD_ERROR_HANDLE)?;
+        Ok(this)
+    }
+
+    fn copy(&mut self, which: STD_HANDLE) -> Result<HANDLE, WinError> {
+        // SAFETY: plain call; the handle is borrowed, never closed here.
+        let Ok(handle) = (unsafe { GetStdHandle(which) }) else {
+            return Ok(HANDLE::default());
+        };
+        if handle.is_invalid() {
+            return Ok(HANDLE::default());
+        }
+        let mut copy = HANDLE::default();
+        // SAFETY: both process arguments are this process's pseudo handle; `copy` is owned by `self` from here on.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                handle,
+                GetCurrentProcess(),
+                &mut copy,
+                0,
+                true,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .map_err(|e| failed("DuplicateHandle", &e))?;
+        self.handles.push(copy);
+        Ok(copy)
+    }
+}
+
+impl Drop for StdHandles {
+    fn drop(&mut self) {
+        for &handle in &self.handles {
+            // SAFETY: a copy made in `copy` for this value, closed once.
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+/// The attribute list of [`spawn_outside_package`]: the desktop app policy and the handles to inherit, each only when
+/// there is one. The list, the policy value and the handle array must outlive CreateProcessW (Microsoft,
+/// UpdateProcThreadAttribute), so all live here; the boxes keep their heap places when the value moves.
+struct SpawnAttributes {
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _buffer: Vec<u64>,
+    _policy: Box<u32>,
+    _handles: Box<[HANDLE]>,
+}
+
+impl SpawnAttributes {
+    /// `None`: neither, so the start needs no list.
+    fn new(policy: Option<u32>, handles: &[HANDLE]) -> Result<Option<Self>, WinError> {
+        const INIT: &str = "InitializeProcThreadAttributeList";
+        let count = u32::from(policy.is_some()) + u32::from(!handles.is_empty());
+        if count == 0 {
+            return Ok(None);
+        }
+        let mut size = 0usize;
+        // SAFETY: a size query; it fails by design and only sets `size`.
+        let query = unsafe { InitializeProcThreadAttributeList(None, count, None, &mut size) };
+        if size == 0 {
+            return Err(query.err().map_or(
+                WinError {
+                    call: INIT,
+                    code: 0,
+                },
+                |e| failed(INIT, &e),
+            ));
+        }
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
+        // SAFETY: `buffer` holds at least `size` bytes.
+        unsafe { InitializeProcThreadAttributeList(Some(list), count, None, &mut size) }
+            .map_err(|e| failed(INIT, &e))?;
+        // From here on drop deletes the list.
+        let this = Self {
+            list,
+            _buffer: buffer,
+            _policy: Box::new(policy.unwrap_or(0)),
+            _handles: handles.into(),
+        };
+        if policy.is_some() {
+            // SAFETY: the value points at the boxed DWORD, which lives as long as the list.
+            unsafe {
+                UpdateProcThreadAttribute(
+                    this.list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+                    Some(std::ptr::from_ref::<u32>(&*this._policy).cast()),
+                    size_of::<u32>(),
+                    None,
+                    None,
+                )
+            }
+            .map_err(|e| failed("UpdateProcThreadAttribute", &e))?;
+        }
+        if !this._handles.is_empty() {
+            // SAFETY: the value points at the boxed handle array, which lives as long as the list.
+            unsafe {
+                UpdateProcThreadAttribute(
+                    this.list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    Some(this._handles.as_ptr().cast()),
+                    size_of_val::<[HANDLE]>(&this._handles),
+                    None,
+                    None,
+                )
+            }
+            .map_err(|e| failed("UpdateProcThreadAttribute", &e))?;
+        }
+        Ok(Some(this))
+    }
+}
+
+impl Drop for SpawnAttributes {
+    fn drop(&mut self) {
+        // SAFETY: initialized in `new` and deleted once; the buffer is freed after this, with the fields.
+        unsafe { DeleteProcThreadAttributeList(self.list) };
+    }
 }
 
 /// Exactly these rights: an elevated process denies a Medium caller every read right beyond them, and one extra right
@@ -676,8 +1102,7 @@ fn shell_pid() -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
-/// `line` from `command_line`. A process whose start time cannot be read is ended again: the caller could never
-/// check it.
+/// `line` from `command_line`. The end is [`created_handle`]'s.
 fn create(
     exe: &Path,
     mut line: Vec<u16>,
@@ -712,6 +1137,12 @@ fn create(
         )
     }
     .map_err(|e| failed("CreateProcessW", &e))?;
+    created_handle(created)
+}
+
+/// The handle of a process CreateProcessW just made, with its start time. A process whose start time cannot be read
+/// is ended again: the caller could never check it.
+fn created_handle(created: PROCESS_INFORMATION) -> Result<ProcessHandle, WinError> {
     let handle = Owned(created.hProcess);
     drop(Owned(created.hThread));
     match creation_time(handle.0) {
@@ -792,6 +1223,26 @@ impl Drop for ParentAttribute {
 
 const QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
+
+/// The command line for CreateProcessW, with its closing NUL: the exe in quotes (a path holds no quote), then `args`
+/// as given, after one space, so text the user typed reaches the child unchanged. A NUL inside is refused.
+fn raw_command_line(exe: &OsStr, args: &OsStr) -> Result<Vec<u16>, WinError> {
+    let mut line = vec![QUOTE];
+    line.extend(exe.encode_wide());
+    line.push(QUOTE);
+    if !args.is_empty() {
+        line.push(u16::from(b' '));
+        line.extend(args.encode_wide());
+    }
+    if line.contains(&0) {
+        return Err(WinError {
+            call: "CreateProcessW",
+            code: hresult(E_INVALIDARG),
+        });
+    }
+    line.push(0);
+    Ok(line)
+}
 
 /// The command line for CreateProcessW, with its closing NUL: the exe in quotes (a path holds no quote), then each
 /// argument quoted so the C runtime splits it back to the same text (Microsoft, "Parsing C command-line
@@ -1720,6 +2171,237 @@ mod tests {
         println!("nested run exit code {code}, report: {text}");
         assert_eq!(code, 0, "the nested run passed");
         assert!(text.starts_with("passed"));
+    }
+
+    const EXIT_ARG: &str = "wakeshot-test-exit=";
+    const SAY_ARG: &str = "wakeshot-test-say=";
+    const MARK_ARG: &str = "wakeshot-test-mark=";
+    const RELAY_ARG: &str = "wakeshot-test-relay=";
+    const OUT_ARG: &str = "wakeshot-test-out=";
+    const PID_ARG: &str = "wakeshot-test-pid=";
+
+    /// This test exe's own argument `<prefix><value>`.
+    fn role_arg(prefix: &str) -> Option<String> {
+        std::env::args().find_map(|a| a.strip_prefix(prefix).map(String::from))
+    }
+
+    /// The text that starts this test exe as `role`, a test filter that matches only that ignored test.
+    fn role_tail(role: &str) -> String {
+        format!("process::tests::{role} --exact --ignored --test-threads=1 --quiet")
+    }
+
+    /// The child role of the start tests: prints its `SAY_ARG` text on its standard output, writes its pid to the
+    /// `MARK_ARG` file, sleeps `SLEEP_ARG` ms, then exits with its `EXIT_ARG` code. Started any other way it ends at
+    /// once.
+    #[test]
+    #[ignore = "a child role for the other tests of this module"]
+    fn exit_role() {
+        use std::io::Write;
+        if let Some(text) = role_arg(SAY_ARG) {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{text}");
+            let _ = out.flush();
+        }
+        if let Some(path) = role_arg(MARK_ARG) {
+            let _ = std::fs::write(path, std::process::id().to_string());
+        }
+        if let Some(ms) = role_arg(SLEEP_ARG).and_then(|ms| ms.parse::<u64>().ok()) {
+            std::thread::sleep(Duration::from_millis(ms.min(SLEEP_MAX_MS)));
+        }
+        if let Some(code) = role_arg(EXIT_ARG).and_then(|c| c.parse::<u32>().ok()) {
+            // `exit` takes an i32, and Windows keeps all 32 bits of it.
+            std::process::exit(code as i32);
+        }
+    }
+
+    /// The `wakeshot run` shape, as a role: its standard output becomes the `OUT_ARG` file, it starts `exit_role`
+    /// with `spawn_outside_package` in the flavor its `RELAY_ARG` names, writes the pid the handle names to the
+    /// `PID_ARG` file, waits, and exits with the child's code.
+    #[test]
+    #[ignore = "a child role for the other tests of this module"]
+    fn relay_role() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::System::Console::SetStdHandle;
+
+        let Some(flavor) = role_arg(RELAY_ARG) else {
+            return;
+        };
+        let out = std::fs::File::create(role_arg(OUT_ARG).unwrap()).unwrap();
+        // SAFETY: the file stays open until this process exits, which is the last thing this role does.
+        unsafe { SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(out.as_raw_handle())) }.unwrap();
+        let flavor = match flavor.as_str() {
+            "store" => Flavor::Store {
+                family: crate::package::STORE_FAMILY.to_owned(),
+                full_name: "Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0".to_owned(),
+            },
+            _ => Flavor::Github,
+        };
+        let args = format!(
+            "{} {EXIT_ARG}{} {SAY_ARG}{} {MARK_ARG}{}",
+            role_tail("exit_role"),
+            role_arg(EXIT_ARG).unwrap(),
+            role_arg(SAY_ARG).unwrap(),
+            role_arg(MARK_ARG).unwrap()
+        );
+        let child = spawn_outside_package(&flavor, &this_exe(), OsStr::new(&args)).unwrap();
+        std::fs::write(role_arg(PID_ARG).unwrap(), child.process().pid.to_string()).unwrap();
+        let code = child.wait_exit_code().unwrap();
+        std::process::exit(code as i32);
+    }
+
+    /// A fresh folder under `%TEMP%`, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("wakeshot-process-{tag}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The child's whole exit code reaches the caller, above 255 too, through `wakeshot run`'s two steps; the child
+    /// writes to the caller's standard output; the handle names the child. In both flavors: the Store form only adds
+    /// the desktop app policy, which an unpackaged process may set too.
+    #[test]
+    fn spawn_outside_package_passes_the_exit_code_and_stdout() {
+        for flavor in ["github", "store"] {
+            for code in [0u32, 1, 300, 0xC000_013A] {
+                let scratch = Scratch::new("relay");
+                let out = scratch.0.join("out.txt");
+                let mark = scratch.0.join("mark.txt");
+                let pid = scratch.0.join("pid.txt");
+                let say = format!("said-by-the-child-{code}");
+                let status = Command::new(this_exe())
+                    .args(role_tail("relay_role").split(' '))
+                    .arg(format!("{RELAY_ARG}{flavor}"))
+                    .arg(format!("{EXIT_ARG}{code}"))
+                    .arg(format!("{SAY_ARG}{say}"))
+                    .arg(format!("{MARK_ARG}{}", mark.display()))
+                    .arg(format!("{OUT_ARG}{}", out.display()))
+                    .arg(format!("{PID_ARG}{}", pid.display()))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap();
+                let case = format!("{flavor}, exit code {code}");
+                assert_eq!(status.code().map(|c| c as u32), Some(code), "{case}");
+                let printed = std::fs::read_to_string(&out).unwrap();
+                assert!(printed.contains(&say), "{case}: {printed:?}");
+                let child = std::fs::read_to_string(&mark).unwrap();
+                assert_eq!(std::fs::read_to_string(&pid).unwrap(), child, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_command_line_keeps_the_text_as_typed() {
+        let line = |exe: &str, args: &str| {
+            raw_command_line(OsStr::new(exe), OsStr::new(args))
+                .map(|w| String::from_utf16(&w[..w.len() - 1]).unwrap())
+        };
+        assert_eq!(
+            line(r"C:\a b\wakeshot.exe", r#"run -- git commit -m "a  b""#),
+            Ok(r#""C:\a b\wakeshot.exe" run -- git commit -m "a  b""#.to_owned())
+        );
+        assert_eq!(line(r"C:\x.exe", ""), Ok(r#""C:\x.exe""#.to_owned()));
+        assert!(line(r"C:\x.exe", "a\0b").is_err());
+    }
+
+    /// The GitHub build starts the uninstaller form plainly, and says Explorer was not asked.
+    #[test]
+    fn start_outside_package_starts_plainly_in_the_github_build() {
+        let scratch = Scratch::new("start");
+        let mark = scratch.0.join("mark.txt");
+        // The exit code ends the child before its test harness prints a summary into this run's output.
+        let args = format!(
+            "{} {MARK_ARG}{} {EXIT_ARG}0",
+            role_tail("exit_role"),
+            mark.display()
+        );
+        let started =
+            start_outside_package(&Flavor::Github, &this_exe(), OsStr::new(&args)).unwrap();
+        let Started::Plain { pid, explorer } = started else {
+            panic!("{started:?}");
+        };
+        assert_eq!(explorer, None);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !mark.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The file may exist before its text is written.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), pid.to_string());
+
+        let missing = scratch.0.join("missing.exe");
+        for flavor in [Flavor::Github, store_flavor()] {
+            assert_eq!(
+                start_outside_package(&flavor, &missing, OsStr::new("")),
+                Err(WinError {
+                    call: "GetFileAttributesW",
+                    code: ERROR_FILE_NOT_FOUND.0
+                })
+            );
+        }
+    }
+
+    fn store_flavor() -> Flavor {
+        Flavor::Store {
+            family: crate::package::STORE_FAMILY.to_owned(),
+            full_name: "Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0".to_owned(),
+        }
+    }
+
+    /// Run with `cargo test --locked -p wakeshot-windows -- --ignored process::`. Needs Explorer as the shell. The
+    /// Store form asks Explorer to start this test exe, hidden; the child's parent is Explorer, not this process.
+    #[test]
+    #[ignore = "needs Explorer as the shell"]
+    fn real_start_outside_package_goes_through_explorer() {
+        let explorer = shell_pid().expect("a shell window");
+        let scratch = Scratch::new("explorer");
+        let mark = scratch.0.join("mark.txt");
+        // The exit code ends the child before its test harness prints a summary into this run's output.
+        // The child lingers, so its parent can be read while it runs.
+        let args = format!(
+            "{} {MARK_ARG}{} {SLEEP_ARG}5000 {EXIT_ARG}0",
+            role_tail("exit_role"),
+            mark.display()
+        );
+        let started = start_outside_package_shown(
+            &store_flavor(),
+            &this_exe(),
+            OsStr::new(&args),
+            windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+        )
+        .unwrap();
+        assert_eq!(started, Started::ByExplorer);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut child = None;
+        while child.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            child = std::fs::read_to_string(&mark)
+                .ok()
+                .and_then(|t| t.parse::<u32>().ok());
+        }
+        let child = child.expect("the child wrote its pid");
+        let parent = system_list()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.pid == child)
+            .map(|e| e.parent);
+        println!("child pid {child}, parent {parent:?}, explorer {explorer}");
+        assert_eq!(parent, Some(explorer));
     }
 
     #[test]
