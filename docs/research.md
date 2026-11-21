@@ -4156,6 +4156,65 @@ LocalState and reset".
 - **Not tested:** a real key press or closing the console window, a startup-task or restart launch as the parent, a
   Store-signed package, a folder handle held open during removal, other Windows builds.
 
+### MSIX: startup task, alias, deferred updates, restart, bundle and tray icon (2026-11-21)
+
+Tested on the test laptop (Windows 11 26H2, build 26300), 2026-11-21 17:57 to 18:09 UTC, with the throwaway signed
+full-trust MSIX `WakeshotMsixTest` (a new self-signed certificate) for `docs/tasks/p9-spike-manifest.md`. The package
+held a GUI app shaped like the tray, with a startup task, and a console app with an alias. `MinVersion` and
+`MaxVersionTested` were 10.0.26100.0. Updates and the alias ran unelevated (Medium, `whoami /groups` in each log).
+All seen in logs, the registry or a screenshot; the manifest, commands and numbers are in
+`docs/research/distribution.md`, section 6, "Startup task, alias, deferred updates, restart, bundle and tray icon",
+with short notes in section 7.
+
+- **Startup task.** `uap5:StartupTask TaskId="TestStartup" Enabled="true"` on the GUI app. After install, before any
+  launch, Windows had no key for it under `HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\`
+  `CurrentVersion\AppModel\SystemAppData\<family>\TestStartup` (Windows keeps a `State` value there, 2 for Enabled;
+  the layout is undocumented, read on this laptop). The first launch from Start: the app's own
+  `StartupTask.GetAsync("TestStartup")`, 40 ms after start, said Enabled, and the key said `State=2`. No "startup
+  app" toast came. It stayed Enabled after two updates. Removal deleted the key.
+- **The startup task API sees only the calling app's tasks.** From the package's console app (another `<Application>`),
+  `GetAsync("TestStartup")` failed with E_INVALIDARG and `GetForCurrentPackageAsync` was empty, before and after the
+  GUI launch. Launching only that console app did not enable the task.
+- **Alias for our own console exe.** `desktop:ExecutionAlias Alias="msixtestcli.exe"` on an `<Application>` with
+  `AppListEntry="none"`: `where` and `Get-Command` resolve it to `%LOCALAPPDATA%\Microsoft\WindowsApps\msixtestcli.exe`;
+  the process runs the package's exe with package identity at Medium, parent `cmd.exe`; with no redirect its stdout is
+  the console and its line was read back from the console buffer. Exit codes 300, 70000, -2 and 0 reached
+  `%ERRORLEVEL%` in `cmd` and `$LASTEXITCODE` in Windows PowerShell 5.1 and PowerShell 7.
+- **`uap17:UpdateWhileInUse` `defer`.** makeappx 10.0.26100.9457 packs it in `<Properties>` and validates it: a bad
+  value fails ("violates enumeration constraint of 'allow defer'"). With `defer` in the running version, both a plain
+  `Add-AppxPackage` and one with `-ForceApplicationShutdown` failed after about 5 s with 0x80073D02 ("Unable to install
+  because the following apps need to be closed"). The app got no message and kept running, and nothing was queued:
+  after Quit and on the next launch the old version ran. So `defer` turns the forced call into the plain one; it
+  does not hold the update for later. `-DeferRegistrationWhenPackagesAreInUse` returned OK in 0.4 s; the new version
+  registered only at the next launch (not at Quit, not 40 s later), as without `defer`.
+- **Restart after a forced update.** Without `defer`, `RegisterApplicationRestart("--restarted", 11)` and 68 s of run
+  time: the forced update returned OK in 0.7 s, the app got `WM_QUERYENDSESSION` (`ENDSESSION_CLOSEAPP`),
+  `WM_ENDSESSION` and `WM_CLOSE` and quit, and the new version started 0.48 s later with `--restarted`, parent
+  `sihost.exe`. So flags 11 (no crash, hang or reboot restart) keep the restart after an update.
+- **Bundle.** Two `.msix` from one manifest (`ProcessorArchitecture` x64 and arm64), unsigned, then
+  `makeappx bundle /bv`, then `signtool sign` on the bundle only: `Add-AppxPackage` installed it and registered the x64
+  package (PE machine 0x8664). `GetPackagesByPackageFamily` and plain `Get-AppxPackage` show only that package
+  (count 1); `Get-AppxPackage -PackageTypeFilter Bundle` shows `<name>_<version>_neutral_~_<hash>`.
+- **A notify icon GUID follows the exe.** Windows keeps one `HKCU\Control Panel\NotifyIconSettings\<n>` entry per
+  GUID (`IconGuid`, `ExecutablePath`). A test GUID first used by an unsigned exe in the profile, then by the packaged
+  exe, then by the profile exe again, and a second GUID used across three package versions (each a new
+  `WindowsApps` path, one of them a restart after an update): every `NIM_ADD` succeeded on the first try, the same
+  entry took the new path each time, and an `IsPromoted=1` DWORD (how Windows stores "show in the taskbar") stayed.
+  The Learn page says a GUID used from a second path fails unless both files are signed by the same company
+  (NOTIFYICONDATA, read 2026-11-21); that did not happen on this build, with unsigned exes. Other builds not tested.
+- **An icon without a GUID gets a new entry per exe path.** The window-and-id icon from each package version got
+  its own entry (path plus `UID`), so an `IsPromoted` set on one version's entry did not carry to the next.
+- **Balloons from a packaged app are filed under the package's app ID.** Balloons from both icons of the packaged app
+  went to `HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\WakeshotMsixTest_<hash>!App`; from the
+  unpackaged copy, to `NotifyIconGeneratedAumid_<the icon's NotifyIconSettings entry>`. Removal left the package's key.
+- **The balloon header showed the exe name.** Screen unlocked: every balloon, packaged or not, showed the header
+  "msixtest.exe" with the balloon's info icon and the body "msixtest.exe / Private", also after the exe got a version
+  resource with another FileDescription. So the header did not show the package's display name or logo here. Why the
+  text showed as "Private" on this laptop was not found (forum and news reports of the same on recent builds; no
+  Microsoft explanation; not verified). A look at a normal toast is left to `p9-store-e2e` or Haik's check.
+- **Not tested:** a sign-in start from the startup task; the Store's own update path; Windows 24H2 (26100); a
+  Store-signed package; the alias turned off in Settings.
+
 ### Microsoft Store build: rules, account, updates (2026-11-21)
 
 Microsoft docs and a few read-only commands on the test laptop, 2026-11-21; nothing was signed in to or submitted.

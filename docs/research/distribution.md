@@ -707,6 +707,154 @@ for any user, no test process, no task, alias file gone with the package. `Windo
 this time (no package process outlived a removal), and the earlier test's entry there was already gone when this
 test started.
 
+### Startup task, alias, deferred updates, restart, bundle and tray icon (2026-11-21, 17:57 to 18:09 UTC)
+
+A fourth live test with the same test identity (`WakeshotMsixTest`, family `WakeshotMsixTest_ct5hw8sg3sqqm`, a new
+self-signed certificate), for `docs/tasks/p9-spike-manifest.md`. Same machine and tools (build 26300, makeappx
+10.0.26100.9457). The short version is in `docs/research.md`, "MSIX: startup task, alias, deferred updates, restart,
+bundle and tray icon (2026-11-21)". Times are UTC.
+
+**The probe package.** Two exes, Rust with `windows` 0.62.2 (features `ApplicationModel`, `Foundation`,
+`Foundation_Collections` and the usual `Win32_*` ones), built for `x86_64-pc-windows-msvc` and
+`aarch64-pc-windows-msvc` with the repo's static CRT flags. No `ring`, so the ARM64 build needed no LLVM on `PATH`.
+
+- `msixtest.exe`, GUI, three hidden windows like the tray (`loop`, `tray`, `menu`). A config file names the icons:
+  each test GUID becomes a `NIF_GUID` icon on `tray`, and `plain_icon=1` adds a window-and-id icon on `menu` (uID 7).
+  Each icon is added the way the Wakeshot tray does it: `NIM_ADD`, on failure `NIM_DELETE` and one more `NIM_ADD`, then
+  `NIM_SETVERSION` with `NOTIFYICON_VERSION_4`. `restart_flags=<n>` calls `RegisterApplicationRestart(L"--restarted",
+  n)` at start. At start it logs `StartupTask.GetAsync("TestStartup")` and `GetForCurrentPackageAsync`. Commands by
+  file: `startup`, `balloon <i|plain>` (`NIM_MODIFY` with `NIF_INFO`, `NIIF_INFO`), `quit`. It logs every window
+  message and tray callback.
+- `msixcli.exe`, console: `facts`, `exit <n>`, `startup` (the same two startup task calls), `detect` and `detect-loop`
+  (`GetPackagesByPackageFamily`, every 20 ms, logging changes), `dump-console <file>` (reads `CONOUT$` with
+  `ReadConsoleOutputCharacterW`, so a test sees what an earlier process printed in that console).
+- Copies of both exes in `%USERPROFILE%\wakeshot-msix-test\bin\` were the unpackaged runs.
+- From 1.0.1.0 on, both exes had a version resource (FileDescription "MsixTest FileDesc", ProductName "MsixTest
+  Product"); 1.0.0.0 had none.
+- Test GUIDs, fresh: G1 `cc8261e8-9e52-4d83-8cc6-fac4b582f324` (first used by the unpackaged copy) and G2
+  `8a94e3ce-b155-42fc-8f5b-1ef15606ee05` (first used by the package).
+
+**The manifest** (versions 1.0.x; 1.1.x is the same without the `uap17` line). makeappx packed it with no warning.
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:uap17="http://schemas.microsoft.com/appx/manifest/uap/windows10/17"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 uap5 uap10 uap17 desktop rescap">
+  <Identity Name="WakeshotMsixTest" Publisher="CN=WakeshotMsixTest" Version="1.0.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Wakeshot MSIX Test</DisplayName>
+    <PublisherDisplayName>Wakeshot MSIX Test</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.26100.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="msixtest.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
+      <uap:VisualElements DisplayName="Wakeshot MSIX Test" Description="Wakeshot MSIX manifest test"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <uap5:Extension Category="windows.startupTask" Executable="msixtest.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:StartupTask TaskId="TestStartup" Enabled="true" DisplayName="Wakeshot MSIX Test" />
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+    <Application Id="Cli" Executable="msixcli.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Wakeshot MSIX Test CLI" Description="Wakeshot MSIX alias test"
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" AppListEntry="none" />
+      <Extensions>
+        <uap3:Extension Category="windows.appExecutionAlias">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="msixtestcli.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
+```
+
+The startup task extension names `Executable` and `EntryPoint="Windows.FullTrustApplication"` inside an
+`<Application>` that uses `uap10:RuntimeBehavior`; makeappx accepted the mix and the task worked.
+
+**makeappx and `uap17`.** `<uap17:UpdateWhileInUse>bogus</uap17:UpdateWhileInUse>` failed: "App manifest validation
+error ... 'bogus' violates enumeration constraint of 'allow defer'" (0x80080204). `allow` packed. The element as the
+first child of `<Properties>` also packed.
+
+**Bundle commands** (`$sdk` = `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64`; one layout folder per CPU
+with the same manifest but `ProcessorArchitecture`):
+
+```powershell
+cargo build --release --target x86_64-pc-windows-msvc
+cargo build --release --target aarch64-pc-windows-msvc
+& "$sdk\makeappx.exe" pack /d layout-x64 /p inner\WakeshotMsixTest_1.0.0.0_x64.msix /o
+& "$sdk\makeappx.exe" pack /d layout-arm64 /p inner\WakeshotMsixTest_1.0.0.0_arm64.msix /o
+& "$sdk\makeappx.exe" bundle /d inner /p WakeshotMsixTest_1.0.0.0.msixbundle /bv 1.0.0.0 /o
+& "$sdk\signtool.exe" sign /fd SHA256 /sha1 <thumbprint> /s My WakeshotMsixTest_1.0.0.0.msixbundle
+Add-AppxPackage -Path WakeshotMsixTest_1.0.0.0.msixbundle
+```
+
+The inner packages were not signed; only the bundle was. The install registered
+`WakeshotMsixTest_1.0.0.0_x64__ct5hw8sg3sqqm` (`Architecture` X64, PE machine 0x8664 in both exes, `SignatureKind`
+Developer). Later, `Get-AppxPackage -PackageTypeFilter Bundle` listed `WakeshotMsixTest_1.1.1.0_neutral_~_ct5hw8sg3sqqm`
+(`IsBundle` True); the plain listing and `GetPackagesByPackageFamily` listed only the x64 package (count 1). The exes
+inside the package have no Authenticode signature (`Get-AuthenticodeSignature`: NotSigned).
+
+**Runs.**
+
+| Time | Step | Seen |
+| --- | --- | --- |
+| 17:57 | Unpackaged copy, G1 | `NIM_ADD` true; new entry `NotifyIconSettings\17642039266021525833` (`IconGuid` G1, profile path). Balloon filed under `NotifyIconGeneratedAumid_17642039266021525833` |
+| 17:58 | Install bundle 1.0.0.0 (`defer`) | OK in 0.5 s. No `SystemAppData\<family>\TestStartup` key |
+| 17:58 | Alias at Medium (`cmd`) | `where`: `%LOCALAPPDATA%\Microsoft\WindowsApps\msixtestcli.exe`. `msixtestcli.exe startup`: package identity; `GetAsync` E_INVALIDARG (0x80070057), `GetForCurrentPackageAsync` empty. `msixtestcli.exe facts`: parent `cmd.exe`, Medium, exe in `WindowsApps\...\msixcli.exe`, stdout a console; its line was in the console buffer. Still no startup key |
+| 17:58 | Exit codes at Medium | `cmd`: `%ERRORLEVEL%` 300, 70000, -2, 0. Windows PowerShell 5.1 and PowerShell 7: `$LASTEXITCODE` 300, 70000, -2; `Get-Command` gives the WindowsApps path; captured output had the printed line |
+| 17:59 | First launch of the GUI app from `shell:AppsFolder` | Its `GetAsync` at +40 ms: Enabled (2); `GetForCurrentPackageAsync`: `[TestStartup=Enabled]`. Key `State=2`, `UserEnabledStartupOnce=0`. `Windows.SystemToast.StartupApp` last-added time unchanged (no toast). The console app's `GetAsync` still E_INVALIDARG |
+| 17:59 | Icons from the package | G1 (owned by the profile path) `NIM_ADD` true at once; entry `17642039266021525833` now holds the package path. G2 true, new entry `4651355208582044117`. Plain icon true, new entry `13505427542332933698` (path plus uID 7) |
+| 17:59 | Balloons from G2 and the plain icon | Both filed under `WakeshotMsixTest_ct5hw8sg3sqqm!App` (no new `NotifyIconGeneratedAumid_*` key). Header "msixtest.exe", the info icon, body "msixtest.exe / Private" |
+| 18:00 | `IsPromoted=1` on the G1, G2 and plain entries | A DWORD, as Windows stores it for OneDrive and Telegram on this laptop; still there after the app quit |
+| 18:00 | Unpackaged copy again, G1 and a plain icon | G1 `NIM_ADD` true; the same G1 entry took the profile path back and kept `IsPromoted=1`. The plain icon made entry `11385551795291859332`. Balloons: the same "msixtest.exe / Private" toast, filed under `NotifyIconGeneratedAumid_<entry>` |
+| 18:02 | 1.0.0.0 running; `Add-AppxPackage` 1.0.1.0 plain, Medium | Failed after 5.3 s: 0x80073D02 "Unable to install because the following apps need to be closed WakeshotMsixTest_1.0.0.0_x64__ct5hw8sg3sqqm" |
+| 18:03 | `Add-AppxPackage` 1.0.2.0 `-ForceApplicationShutdown`, Medium | The same failure after 5.3 s. No window message at all during either call; the app kept running |
+| 18:03 | Quit, then 40 s of polls, then launch | Only 1.0.0.0 registered the whole time (`Get-AppxPackage -AllUsers` and a 20 ms detection loop); the next launch ran 1.0.0.0 |
+| 18:05 | 1.0.0.0 running; `-DeferRegistrationWhenPackagesAreInUse` 1.0.1.0 | OK in 0.4 s, no message. `Get-AppxPackage -AllUsers` listed both; detection 1.0.0.0 |
+| 18:05 | Quit, 40 s of polls | Both still listed, detection 1.0.0.0 |
+| 18:06 | Launch from Start (18:06:04.7) | Ran 1.0.1.0; detection changed to 1.0.1.0 at 18:06:05.3; 1.0.0.0 gone from the list. Startup task Enabled (API and key) |
+| 18:06 | Icons on the new path | G1, G2 `NIM_ADD` true at once; both entries kept their key and `IsPromoted=1`, path now 1.0.1.0. Plain icon true; new entry `11710084734985870080` without `IsPromoted` |
+| 18:06 | Balloon from G2 (exe with version resource) | Same header "msixtest.exe", body "Private"; filed under the package app ID |
+| 18:07 | Install 1.1.0.0 (no `defer`), app not running | OK in 0.7 s |
+| 18:07 | Launch with `restart_flags=11` | `RegisterApplicationRestart` returned OK |
+| 18:08 | After 68.6 s: `-ForceApplicationShutdown` 1.1.1.0, Medium | OK in 0.7 s. `WM_QUERYENDSESSION` (lParam `ENDSESSION_CLOSEAPP`) on menu, tray, loop; `WM_ENDSESSION` (wParam 1) on menu; `WM_CLOSE`; quit at 18:08:32.392 |
+| 18:08 | Restart | 1.1.1.0 started at 18:08:32.868, parent `sihost.exe`, arguments `--restarted`. Icons `NIM_ADD` true; G1 and G2 entries moved to 1.1.1.0 with `IsPromoted=1`; plain entries `2756760382579510801` (1.1.0.0) and `18046159575580215010` (1.1.1.0) |
+
+**What the screenshots showed.** Each toast was captured from the bottom right of the primary screen 1.2 s after the
+balloon call (screen unlocked, no LogonUI). All five looked the same: header icon and text "msixtest.exe", a large
+info icon, then "msixtest.exe" and "Private". The balloon's title and text never showed. A web search found reports of
+the same "Private" toasts on recent Windows 11 builds (Microsoft Q&A, Windows Report, 2026) and no Microsoft
+explanation, so the cause here is not known.
+
+**Cleanup.** Package removed, certificate out of both stores by thumbprint, the three `IsPromoted` values this test
+wrote removed, `%USERPROFILE%\wakeshot-msix-test` deleted. Windows removed `SystemAppData\<family>` with the package.
+Left as Windows keeps them: the `NotifyIconSettings` entries above and the notification keys
+`WakeshotMsixTest_ct5hw8sg3sqqm!App`, `NotifyIconGeneratedAumid_17642039266021525833` and
+`NotifyIconGeneratedAumid_11385551795291859332`. No package process outlived a removal; nothing in
+`WindowsApps\Deleted`.
+
+## 7. Microsoft Store (2026-11-21)
 
 Docs read 2026-11-21, plus read-only commands on the test laptop where marked; nothing was signed in to or submitted.
 The short version is in `docs/research.md`, "Microsoft Store build: rules, account, updates (2026-11-21)". The
@@ -912,6 +1060,13 @@ published September 15, 2026, effective October 22, 2026.
   and does nothing (inference).
 - Restart after a Store update: no doc found says the Store restarts the app. Section 6 saw a restart after a forced
   `Add-AppxPackage` with `RegisterApplicationRestart`. Not verified for the Store.
+- Seen on build 26300 with `defer` (section 6, "Startup task, alias, deferred updates, restart, bundle and tray
+  icon"): a plain and a forced `Add-AppxPackage` while the app ran both failed after about 5 s with 0x80073D02, sent
+  the app nothing and queued nothing; `-DeferRegistrationWhenPackagesAreInUse` staged the update, and it registered
+  at the next launch, not at Quit. So under `defer` a Store that forces gets the same refusal as one that does not,
+  and must try again later or defer registration (inference; what the Store does is still not verified). Without
+  `defer`, a forced update restarted an app that had called `RegisterApplicationRestart(L"--restarted", 11)` and run
+  68 s, with `--restarted`.
 - `StoreContext` update APIs (Windows 10 1607 and later): `GetAppAndOptionalStorePackageUpdatesAsync`, then
   `RequestDownloadAndInstallStorePackageUpdatesAsync` (asks the user) or, from 1803,
   `TrySilentDownloadAndInstallStorePackageUpdatesAsync` (no UI; works only if "Update apps automatically" is on and
@@ -941,6 +1096,14 @@ published September 15, 2026, effective October 22, 2026.
 
   So a first Store install does not start Wakeshot at sign-in until the user opens it once (the Store's Open button
   counts as a launch; inference). Whether arguments can be passed to the startup exe is not stated there.
+- Seen on build 26300 (section 6, "Startup task, alias, deferred updates, restart, bundle and tray icon"): after
+  install, before any launch, Windows had no state for the task. The first launch of the app from Start enabled it:
+  the app's own `GetAsync` said Enabled 40 ms after start, with no toast. It stayed Enabled through two updates. Only
+  the app that declares the task can read it: the package's console app got E_INVALIDARG from `GetAsync` and an empty
+  list, and launching only that app did not enable the task. The real sign-in start was not tested.
+- Seen the same day: an alias for our own console exe (`desktop:ExecutionAlias` on a second `<Application>` with
+  `AppListEntry="none"`) resolves through `%LOCALAPPDATA%\Microsoft\WindowsApps`, runs with package identity, prints
+  to the console, and passes exit codes above 255 to `cmd` and both PowerShells.
 - An app execution alias works for a console-subsystem full-trust exe. Seen on the test laptop, 2026-11-21: App
   Installer `1.29.380.0` declares `winget.exe` (PE subsystem 3, console) as its own `<Application Id="winget"
   Executable="winget.exe" EntryPoint="Windows.FullTrustApplication">` with `AppListEntry="none"` and:
