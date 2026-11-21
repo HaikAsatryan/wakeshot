@@ -4442,6 +4442,32 @@ fn hooks_added_while_locked_waits_for_the_unlock() {
     );
 }
 
+#[test]
+fn other_copy_gives_its_notice_once_per_run_and_nothing_else() {
+    let mut sim = started_with(plan(BALANCED), true, 80);
+    sim.send(working(1));
+    let out = sim.send(Event::OtherCopy);
+    assert_eq!(out, [Command::Notify(Notice::OtherCopy)], "{}", sim.trace());
+    let mut out = sim.send(Event::OtherCopy);
+    out.extend(sim.run(10 * MINUTE));
+    out.extend(sim.send(Event::OtherCopy));
+    assert!(notices(&out).is_empty(), "once\n{}", sim.trace());
+}
+
+#[test]
+fn other_copy_while_locked_waits_for_the_unlock_and_shows_once() {
+    let mut sim = Sim::new();
+    sim.start();
+    sim.send(session(SessionChange::Locked));
+    let mut out = sim.send(Event::OtherCopy);
+    out.extend(sim.run(MINUTE));
+    out.extend(sim.send(Event::OtherCopy));
+    assert!(notices(&out).is_empty(), "{}", sim.trace());
+    let mut out = sim.send(session(SessionChange::Unlocked));
+    out.extend(sim.send(Event::OtherCopy));
+    assert_eq!(notices(&out), [&Notice::OtherCopy], "{}", sim.trace());
+}
+
 // Any order.
 
 #[derive(Clone, Debug)]
@@ -4512,6 +4538,7 @@ fn event() -> impl Strategy<Value = Event> {
             .prop_map(|r| Event::Done(Outcome::Update(r))),
         1 => Just(Event::Updated { version: "1.1.0".to_owned() }),
         1 => Just(Event::HooksAdded { agent: "Cursor" }),
+        1 => Just(Event::OtherCopy),
         2 => Just(Event::Tick),
     ]
 }

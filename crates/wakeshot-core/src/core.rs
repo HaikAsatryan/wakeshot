@@ -134,6 +134,12 @@ impl Core {
             Event::Updated { version } => self.take_updated(version, out),
             // Each event is one folder added, so each gets its notice; it waits while the user is away.
             Event::HooksAdded { agent } => self.notify(Notice::HooksAdded { agent }, out),
+            // The other copy stays installed until the user acts, so a second report says nothing new in this run.
+            Event::OtherCopy => {
+                if !std::mem::replace(&mut self.state.other_copy_shown, true) {
+                    self.notify(Notice::OtherCopy, out);
+                }
+            }
         }
     }
 

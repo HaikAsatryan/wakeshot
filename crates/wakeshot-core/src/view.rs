@@ -86,7 +86,8 @@ pub enum MenuCommand {
 /// settings safety" 7); `failed`: a call of that reset failed, so a value of Wakeshot's may be left. `IdleLocked`:
 /// Keep screen on locked the PC after the user's idle time. `Updated`: Wakeshot updated itself to `version`, the
 /// answer to `Event::Updated`. `HooksAdded`: Wakeshot added its hook folder to `agent` (a label from Wakeshot's own
-/// table, never file text), the answer to `Event::HooksAdded` (`docs/agent-hooks.md`, "Adding").
+/// table, never file text), the answer to `Event::HooksAdded` (`docs/agent-hooks.md`, "Adding"). `OtherCopy`: the
+/// Store build found the GitHub build installed and offers to remove it, the answer to `Event::OtherCopy`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     FirstRun,
@@ -118,6 +119,7 @@ pub enum Notice {
     HooksAdded {
         agent: &'static str,
     },
+    OtherCopy,
 }
 
 /// The three sounds (decision 19). Each is one of Wakeshot's own chimes, built into the exe.

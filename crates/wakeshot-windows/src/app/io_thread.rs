@@ -486,6 +486,7 @@ fn notice_name(notice: &Notice) -> &'static str {
         Notice::IdleLocked => "IdleLocked",
         Notice::Updated { .. } => "Updated",
         Notice::HooksAdded { .. } => "HooksAdded",
+        Notice::OtherCopy => "OtherCopy",
     }
 }
 

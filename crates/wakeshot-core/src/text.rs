@@ -35,12 +35,14 @@ pub struct Status {
     pub screen_on: bool,
 }
 
-/// What a notice's balloon click opens.
+/// What a notice's balloon click opens. `RemoveOtherCopy`: the GitHub build's uninstaller, so only the Store build is
+/// left (`Notice::OtherCopy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NoticeClick {
     Nothing,
     OpenTaskbarSettings,
     OpenLog,
+    RemoveOtherCopy,
 }
 
 /// A notice as the balloon shows it. `silent`: the balloon makes no sound, because a chime plays with the notice or
@@ -291,6 +293,16 @@ pub fn notice(notice: &Notice) -> NoticeText {
                     "It added a small hook to {agent}'s plugins, so the PC stays awake while {agent}'s agent works. It \
                      works from {agent}'s next start."
                 ),
+            )
+        },
+        // An offer, not a problem: this copy runs as it should. Not silent, since it asks for a click, and it comes at
+        // most once per start.
+        Notice::OtherCopy => NoticeText {
+            click: NoticeClick::RemoveOtherCopy,
+            ..info(
+                "Two copies of Wakeshot",
+                "Wakeshot from GitHub is also installed. Only one copy runs at a time. Click to remove the GitHub \
+                 copy.",
             )
         },
     };
@@ -553,6 +565,7 @@ mod tests {
                 version: "1.1.0".to_owned(),
             },
             Notice::HooksAdded { agent: "Cursor" },
+            Notice::OtherCopy,
         ]
     }
 
@@ -635,6 +648,13 @@ mod tests {
         }
     }
 
+    /// Worded after the screen run, so the same stand-in for the wrap model holds it to four lines.
+    #[test]
+    fn the_other_copy_notice_fits_four_lines() {
+        let body = notice(&Notice::OtherCopy).body;
+        assert!(units(&body) <= BODY_SHOWN, "{} {body:?}", units(&body));
+    }
+
     /// No wildcard: a new variant fails to compile here until `samples` and the flags table below name it.
     fn variant(notice: &Notice) -> usize {
         match notice {
@@ -653,10 +673,11 @@ mod tests {
             Notice::IdleLocked => 12,
             Notice::Updated { .. } => 13,
             Notice::HooksAdded { .. } => 14,
+            Notice::OtherCopy => 15,
         }
     }
 
-    const VARIANTS: usize = 15;
+    const VARIANTS: usize = 16;
 
     /// Leaked once per call: `UpdateWakeshot` takes a `&'static str`, and tests are short.
     fn leak(text: String) -> &'static str {
@@ -671,7 +692,8 @@ mod tests {
 
         // (warning, silent, click) by variant: silent where a chime plays (the step back) or nobody is there to
         // hear (Keep screen on's idle lock) or the notice is a quiet one (`Updated`, `HooksAdded`); the log for the
-        // two that leave values to set by hand; the taskbar page for the first run.
+        // two that leave values to set by hand; the taskbar page for the first run; the other copy's uninstaller for
+        // the offer to remove it, which is neither a warning nor quiet.
         let flags = [
             (false, false, NoticeClick::OpenTaskbarSettings),
             (false, false, NoticeClick::Nothing),
@@ -688,6 +710,7 @@ mod tests {
             (false, true, NoticeClick::Nothing),
             (false, true, NoticeClick::Nothing),
             (false, true, NoticeClick::Nothing),
+            (false, false, NoticeClick::RemoveOtherCopy),
         ];
         for sample in &samples {
             let text = notice(sample);
@@ -1078,6 +1101,7 @@ mod tests {
             version: "1.1.0".to_owned(),
         });
         let hooks = text(Notice::HooksAdded { agent: "Cursor" });
+        let other_copy = text(Notice::OtherCopy);
 
         let table: Vec<(String, &str)> = vec![
             // Menu.
@@ -1323,6 +1347,12 @@ mod tests {
                 hooks.body,
                 "It added a small hook to Cursor's plugins, so the PC stays awake while Cursor's agent works. It works \
                  from Cursor's next start.",
+            ),
+            (other_copy.title, "Two copies of Wakeshot"),
+            (
+                other_copy.body,
+                "Wakeshot from GitHub is also installed. Only one copy runs at a time. Click to remove the GitHub \
+                 copy.",
             ),
         ];
         let wrong: Vec<&(String, &str)> = table.iter().filter(|(got, want)| got != want).collect();

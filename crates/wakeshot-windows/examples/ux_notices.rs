@@ -84,6 +84,7 @@ fn name(notice: &Notice) -> &'static str {
         Notice::IdleLocked => "idle-locked",
         Notice::Updated { .. } => "updated",
         Notice::HooksAdded { .. } => "hooks-added",
+        Notice::OtherCopy => "other-copy",
     }
 }
 
@@ -115,6 +116,7 @@ fn samples() -> Vec<Notice> {
             version: "1.1.0".to_owned(),
         },
         Notice::HooksAdded { agent: "Cursor" },
+        Notice::OtherCopy,
     ]
 }
 

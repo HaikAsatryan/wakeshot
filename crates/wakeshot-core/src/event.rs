@@ -51,6 +51,8 @@ pub enum SessionChange {
 ///   `Started` (and after `JournalCorrupt` when both come); the core answers with `Notify(Notice::Updated)`.
 /// - `HooksAdded`: the tray added Wakeshot's hook folder to `agent` (its label, such as "Cursor"), once per folder it
 ///   adds (`docs/agent-hooks.md`, "Adding"). The core answers each with `Notify(Notice::HooksAdded)`.
+/// - `OtherCopy`: the Store build found the GitHub build installed. Only one tray runs, so the core offers to remove
+///   the other copy with `Notify(Notice::OtherCopy)`, once per run: a second `OtherCopy` in the same run does nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Started {
@@ -97,6 +99,7 @@ pub enum Event {
     HooksAdded {
         agent: &'static str,
     },
+    OtherCopy,
     Done(Outcome),
 }
 

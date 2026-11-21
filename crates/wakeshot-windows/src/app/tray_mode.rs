@@ -701,6 +701,9 @@ fn click_target(click: NoticeClick, log_file: &Path) -> Option<(OsString, &'stat
         NoticeClick::OpenTaskbarSettings => {
             Some((OsString::from(TASKBAR_SETTINGS), "taskbar settings"))
         }
+        // No tray sends `Notice::OtherCopy` yet; the handover work wires the uninstaller here, which needs a start
+        // outside the package, not an open.
+        NoticeClick::RemoveOtherCopy => None,
     }
 }
 
@@ -2177,6 +2180,7 @@ mod tests {
             click_target(NoticeClick::OpenTaskbarSettings, log_file),
             Some((OsString::from("ms-settings:taskbar"), "taskbar settings"))
         );
+        assert_eq!(click_target(NoticeClick::RemoveOtherCopy, log_file), None);
     }
 
     #[test]

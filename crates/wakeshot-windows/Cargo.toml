@@ -40,6 +40,9 @@ features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    # `GetCurrentPackageFamilyName` and `GetPackagesByPackageFamily` for `package`: which build runs, and is the other
+    # one installed.
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
@@ -47,6 +50,8 @@ features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
+    # `RegisterApplicationRestart`, so Windows starts the Store tray again if an update closes it.
+    "Win32_System_Recovery",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_RestartManager",

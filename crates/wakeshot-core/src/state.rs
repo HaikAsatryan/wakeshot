@@ -156,6 +156,8 @@ pub(crate) struct State {
     pub updating: bool,
     /// `Notice::Updated` went out in this run.
     pub updated_shown: bool,
+    /// `Notice::OtherCopy` went out in this run, or waits for the user.
+    pub other_copy_shown: bool,
 
     /// The tray as last sent.
     pub view: Option<TrayView>,
@@ -231,6 +233,7 @@ impl State {
             update_ready: None,
             updating: false,
             updated_shown: false,
+            other_copy_shown: false,
             view: None,
             state_file: None,
             state_written_mono: None,

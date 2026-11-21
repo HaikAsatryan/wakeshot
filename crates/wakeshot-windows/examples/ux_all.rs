@@ -212,6 +212,7 @@ fn name(notice: &Notice) -> &'static str {
         Notice::IdleLocked => "idle-locked",
         Notice::Updated { .. } => "updated",
         Notice::HooksAdded { .. } => "hooks-added",
+        Notice::OtherCopy => "other-copy",
     }
 }
 
@@ -248,6 +249,7 @@ fn samples() -> Vec<Notice> {
             version: "1.1.0".to_owned(),
         },
         Notice::HooksAdded { agent: "Cursor" },
+        Notice::OtherCopy,
     ]
 }
 
@@ -619,6 +621,8 @@ fn main() {
                 NoticeClick::Nothing => None,
                 NoticeClick::OpenTaskbarSettings => Some("ms-settings:taskbar".into()),
                 NoticeClick::OpenLog => Some(log_file.clone().into()),
+                // A demo never removes a real install; the printed click is the check.
+                NoticeClick::RemoveOtherCopy => None,
             };
             if let Some(target) = target {
                 let _ = jobs.send(Job::Open(target));
