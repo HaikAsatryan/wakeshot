@@ -6104,8 +6104,8 @@ listing limits in `research/launch.md` section 3, "Listing needs", where they di
   HTML, code snippets, or URLs in the description field". The least for the step: a description and one screenshot.
   **Read.**
 - **Listing languages** (same page): "You can also create Store listings in additional languages which aren't
-  supported by your packages", through **Add/remove languages** > **Manage additional languages**. So Armenian and
-  Russian listings work with an `en-us` package; this settles the "not verified" in the phase file's M4 step 8.
+  supported by your packages", through **Add/remove languages** > **Manage additional languages**. So listings in
+  other languages would work with an `en-us` package. Wakeshot lists in English only (Haik, 2026-11-22).
   **Read.**
 - **Keywords** ("Add additional information for MSIX app", ms.date 2022-10-30, updated 2026-08-24): "up to 7 keywords
   with a maximum of 40 characters each, and can use no more than 21 separate words across all keywords" (the older
@@ -6115,7 +6115,7 @@ listing limits in `research/launch.md` section 3, "Listing needs", where they di
 - **Store Policies 7.20** (ms.date 2026-09-14): 10.1.3, search terms at most seven, relevant, no pricing terms, "Not
   use other product titles unless those products are also published by you", so agent names stay out of the keywords;
   10.7, "The text of your product's description must be localized in each language that you declare", and limits of
-  localization must be stated, so the Armenian and Russian descriptions say the app is in English; 10.1.1, metadata
+  localization must be stated (it matters only for a listing in another language than the app's); 10.1.1, metadata
   must not mislead "as to its actual features, functionality, or relationship to other products". Nothing in the
   policies names a web address in a trailer; 10.1 covers trailers among the metadata that must "accurately and clearly
   reflect the source, functionality, and features". **Read.**

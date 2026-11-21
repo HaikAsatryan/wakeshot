@@ -1,7 +1,7 @@
 # Wakeshot Store listing: English (en-us)
 
-What Haik pastes into Partner Center for this listing language, field by field, for the first submission. The default
-listing; `hy.md` and `ru.md` translate it.
+What Haik pastes into Partner Center for this listing language, field by field, for the first submission. The only
+listing language: the Store build is for English speakers (Haik, 2026-11-22).
 
 Field names and limits are Learn's ("Add and edit Store listing info for MSIX app", "Add additional information for MSIX
 app", "App screenshots, images, and trailers for MSIX app", read 2026-11-21). The lengths at the end were counted by
