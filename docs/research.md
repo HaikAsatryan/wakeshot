@@ -4090,6 +4090,72 @@ the commands and the numbers per test are in `docs/research/distribution.md`, se
 - **Not tested:** writes to the active plan, `PowerSetActiveScheme`, the sleep timers, HKCU writes from the child
   after removal, and a child left running long after removal.
 
+### MSIX: children, named objects, LocalState and reset (2026-11-21)
+
+Tested on the test laptop (Windows 11 26H2, build 26300.9974), 2026-11-21 10:43 to 10:54 UTC, with the throwaway
+signed full-trust MSIX `WakeshotMsixTest`: the GUI app of the section above, plus a console exe in the same package
+reached through a test alias. The child exe was a copy of that console exe in the user profile, so outside the
+package, and once `cmd.exe`. Every unpackaged check ran unelevated (Medium, `whoami /groups` in its log). All seen in
+logs; the probe design and the numbers are in `docs/research/distribution.md`, section 6, "Children, named objects,
+LocalState and reset".
+
+- **An exe outside the package runs outside it by default.** Started with a plain `CreateProcessW` by the packaged
+  app (launched from Start) or by the alias-launched console exe, the child and its own children had no package
+  identity (`GetCurrentPackageFullName` gave `APPMODEL_ERROR_NO_PACKAGE`), and their HKCU values and new
+  `%LOCALAPPDATA%` folders and files were real. The same for `cmd.exe` from System32. The package's own exes ran
+  inside (identity, private writes), started plainly or with the breakaway flag. This matches the Win32 page:
+  `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE` "is the default for processes for which no policy has
+  been set" (UpdateProcThreadAttribute, ms.date 2021-02-02, updated 2025-07-01, read 2026-11-21). Forum threads on
+  Microsoft Tech Community (2020 to 2023) say the default was different on some Windows 10 builds: not verified.
+- **The desktop app policy flags act as documented**, set on a child that is an outside exe: 0x1, child and grandchild
+  outside; 0x2, both inside; 0x4, the child inside and the grandchild outside. Two hops, the package's own exe
+  started with 0x1 and then the outside exe started plainly by it, gave an outside child; the helper itself stayed
+  inside.
+- **A policy given to the alias process decides for its children** (extra run, 10:59 to 11:00 UTC). An unpackaged
+  launcher that started the alias exe directly with 0x2: the alias process's plain child and grandchild ran inside
+  (identity, private writes). With two hops in that alias process, the child ran outside. 0x1 or 0x4 on the alias
+  process: plain children outside. 0x2 given to `cmd.exe`, which then ran the alias: plain children outside, so that
+  policy did not pass through the shell.
+- **Console, wait, exit code and Ctrl+C work** for plain, each flag and two hops: the child shared the parent's console
+  (`GetConsoleProcessList`), inherited stdout handles reached the parent's file, the handle from `CreateProcessW`
+  waited and gave the exit code (77, also through the helper), and `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)` from
+  the parent reached the child.
+- **Start through Explorer** (`IShellDispatch2::ShellExecute` on the desktop's shell view) works from the packaged app:
+  parent Explorer, no identity, real writes. The child gets its own console, no handle comes back, and Ctrl+C does not
+  reach it.
+- **Named objects and windows are shared.** `Local\` and `Global\` mutexes made by either side: the other side opened
+  and waited on them (`WAIT_TIMEOUT` while held), and `CreateMutexW` gave `ERROR_ALREADY_EXISTS`. `FindWindowW` by
+  class found the other side's hidden window, and `PostMessageW` delivered both ways (a `WM_CLOSE` from the packaged
+  app closed the unpackaged window). `GetPackageFamilyName` on a process handle gave the family for the packaged
+  process and 15700 (`APPMODEL_ERROR_NO_PACKAGE`) for the unpackaged one.
+- **LocalState is a plain real folder.** `ApplicationData.Current.LocalFolder.Path` equals
+  `%LOCALAPPDATA%\Packages\<family>\LocalState`, and final paths there are not redirected. An unpackaged Medium process
+  created files with `CREATE_NEW`, replaced files by rename with `MoveFileExW` (also a file the app made) and deleted
+  files; the app's `ReadDirectoryChangesW` saw each change and read the new contents.
+- **Removal and a file held open.** Removal deletes `Packages\<family>`. A LocalState file held open by an unpackaged
+  process with delete sharing was deleted; one held open without delete sharing stayed, and its LocalState folder with
+  it, after removal reported success and after the holder closed. A reinstall reused that folder (the file came back);
+  the next removal, with no holder, deleted it all. Wakeshot opens its log with delete sharing (`log.rs`, `SHARE_ALL`,
+  code read 2026-11-21).
+- **`Reset-AppxPackage`** (Medium, app running) sends the same messages as removal (`WM_QUERYENDSESSION` and
+  `WM_ENDSESSION` with `ENDSESSION_CLOSEAPP`, then `WM_CLOSE`), ends a windowless package process at about 34 s (exit
+  code 1), and leaves an Explorer-parented child running. LocalState, `LocalCache` and the private registry hive are
+  emptied (the folders stay), and the package stays registered. `GetPackagesByPackageFamily` gave 0 for about 0.4 s
+  near the end of a reset.
+- **A file the app writes in the profile** (`%USERPROFILE%\.wakeshot-msix-test\`, folder made by the app) is real and
+  stayed through three resets and two removals.
+- **An existing real AppData folder is written for real.** In `%LOCALAPPDATA%\WakeshotMsixTestReal\`, made by an
+  unpackaged process first, the app's new file, append, replace by rename and delete all went to the real folder, with
+  no private copy. The app read a real file there and a real HKCU value. The private copy in the section above came
+  from a folder the app made itself.
+- **Detection.** `GetPackagesByPackageFamily` from an unpackaged Medium process: 0 before install; 1 while running;
+  after `Add-AppxPackage -DeferRegistrationWhenPackagesAreInUse` of a newer version, still 1 (the old version) while
+  running, 5 s and 40 s after Quit, and up to the next launch, which ran the new version and listed it; 0 from 0.6 s
+  after a removal call. Polled every 20 ms, it showed neither 2 nor 0 through the deferred update.
+- **makeappx** refuses `Application Id="Con"`: "must not contain the reserved name".
+- **Not tested:** a real key press or closing the console window, a startup-task or restart launch as the parent, a
+  Store-signed package, a folder handle held open during removal, other Windows builds.
+
 ### Microsoft Store build: rules, account, updates (2026-11-21)
 
 Microsoft docs and a few read-only commands on the test laptop, 2026-11-21; nothing was signed in to or submitted.

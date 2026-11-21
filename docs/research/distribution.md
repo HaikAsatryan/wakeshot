@@ -547,8 +547,166 @@ Get-ChildItem Cert:\CurrentUser\My | Where-Object Thumbprint -eq $thumb | Remove
   app row's group has AutomationId `<PackageFullName>_ListItem`, and its parent ListItem holds the button with
   AutomationId `AppOptionsButton` ("More options", Invoke); then the MenuItem "Uninstall" (Invoke), then the Button
   "Uninstall" (Invoke).
+- makeappx 10.0.26100 refuses `Application Id="Con"`: "The Application/@Id attribute value "Con" must not contain the
+  reserved name "Con"" (0x80080204). `ConProbe` passed.
+- `cargo build` cannot replace an exe in its build folder while a process runs it ("failed to remove file"), and the
+  package then quietly gets the old exe. Run long-lived helpers, like the watcher, from a copy.
 
-## 7. Microsoft Store (2026-11-21)
+### Children, named objects, LocalState and reset (2026-11-21, 10:43 to 10:54 UTC)
+
+A third live test with the same test identity (`WakeshotMsixTest`, family `WakeshotMsixTest_ct5hw8sg3sqqm`, a new
+self-signed certificate), for `docs/tasks/p9-spike-processes.md`. Same machine and tools. The short version is in
+`docs/research.md`, "MSIX: children, named objects, LocalState and reset (2026-11-21)". Times are UTC.
+
+**The probe package.** Two exes, both Rust with `windows` 0.62.2 (new features: `Storage`, `Storage_Search`,
+`Win32_System_Com`, `Win32_System_Console`, `Win32_System_IO`, `Win32_System_Ole`, `Win32_System_Variant`; the power
+feature and probe were removed).
+
+- `msixtest.exe`, the GUI app of "The test app" above, with these additions: at start it makes and holds
+  `Local\WakeshotMsixTest.Pkg` and `Global\WakeshotMsixTest.PkgG` (owned), logs the LocalState path from
+  `Windows.Storage.ApplicationData.Current().LocalFolder().Path()` and watches that folder with a synchronous
+  `ReadDirectoryChangesW` on its own thread (file name, folder name and last write changes). New command-file probes:
+  `spawn <method>`, `spawn-raw <exe> <args>`, `objects`, `localstate`, `localstate-read`, `profile`, `realfolder`.
+- `msixcon.exe`, a console exe in the same package, as a second application with an alias:
+  `<Application Id="ConProbe" Executable="msixcon.exe" EntryPoint="Windows.FullTrustApplication">` with
+  `AppListEntry="none"` and `uap3:Extension Category="windows.appExecutionAlias"` holding `desktop:ExecutionAlias
+  Alias="msixtestcon.exe"`, as App Installer declares `winget.exe`. Roles: `con-parent <method> --ctrlc` (the
+  packaged console parent, started through the alias), `helper <tag> -- <exe> <args>` (the second hop), `pchild <tag>
+  [--grand <method>] [--wait-ctrlc] [--linger <ms>]` (the child), and the unpackaged checks `objects-outside`,
+  `localstate-outside`, `hold`, `realfolder-setup`, `detect` and `detect-loop`.
+- A copy of `msixcon.exe` in `%USERPROFILE%\wakeshot-msix-test\bin\` is the child exe outside the package, and the
+  exe of every unpackaged check.
+- **Methods.** `plain`: `CreateProcessW` with no attribute. `p1`, `p2`, `p4`: `PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY`
+  (0x20012) with a `DWORD` 0x1, 0x2 or 0x4 on the child. `hop`: the package's own `msixcon.exe helper` started with
+  0x1, which starts the outside child plainly, ignores Ctrl+C after that, waits, and exits with the child's code.
+  `shell`: `CoCreateInstance(ShellWindows, CLSCTX_LOCAL_SERVER)`, `FindWindowSW(CSIDL_DESKTOP, SWC_DESKTOP,
+  SWFO_NEEDDISPATCH)`, `IServiceProvider::QueryService(SID_STopLevelBrowser)` for `IShellBrowser`,
+  `QueryActiveShellView`, `GetItemObject(SVGIO_BACKGROUND)` as `IShellFolderViewDual`, `Application` as
+  `IShellDispatch2`, `ShellExecute(file, args, dir, "", 0)`, on its own STA thread.
+- **The child (`pchild`)** logs its parent, integrity and `GetCurrentPackageFullName`, its console window and
+  `GetConsoleProcessList`, and whether stdout is a console. It writes `HKCU\Software\WakeshotMsixTest\<tag>` value
+  `pid` and a new folder and file `%LOCALAPPDATA%\WakeshotMsixTest-<tag>\probe.txt` and logs the file's
+  `GetFinalPathNameByHandleW`, prints one stdout line, optionally starts a grandchild (`<tag>-g`) and waits for it,
+  writes a ready file with its pid, then either waits up to 20 s for Ctrl+C (exit 77 if it came, 55 if not) or exits
+  33. The runner, unpackaged, then read the HKCU value, the real file and the private copy under
+  `Packages\<family>\LocalCache\Local\`.
+- **The console parent** gives the child an inheritable file as stdout and stderr (`STARTF_USESTDHANDLES`,
+  `bInheritHandles` TRUE) and its stdin, waits for the ready file, checks that only its own processes share the console,
+  calls `SetConsoleCtrlHandler(NULL, TRUE)` for itself and `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)`, then waits on
+  the child's handle and logs the exit code. The runner started it from a Medium `.cmd` as
+  `start "" /wait msixtestcon.exe con-parent <method> --ctrlc`, so each run had its own console with no `cmd.exe` in it.
+- **The GUI parent** started the same child with `CREATE_NO_WINDOW` and waited on its handle in a thread.
+
+**How it ran.** Install with `Add-AppxPackage` from the elevated runner, launch through `shell:AppsFolder`, probes by
+command file, every unpackaged check from a Medium `.cmd` through `explorer.exe` with `whoami /groups` first (all logs
+show Medium Mandatory Level), reset, update and removal through Windows PowerShell 5.1 in such a `.cmd`.
+
+**Children** (identity: `GetCurrentPackageFullName`; writes: what the unpackaged runner saw):
+
+| Method | Child: identity, HKCU, file | Grandchild (plain): identity, HKCU, file |
+| --- | --- | --- |
+| plain | none, real, real | none, real, real |
+| p1 (0x1) | none, real, real | none, real, real |
+| p2 (0x2) | package, private, private (`LocalCache\Local`) | package, private, private |
+| p4 (0x4) | package, private, private | none, real, real |
+| hop | helper: package, private, private; child: none, real, real | none, real, real |
+| shell | none, real, real (parent `explorer.exe`) | none, real, real |
+
+The GUI parent (launched from Start) and the alias-launched console parent gave the same rows. `cmd.exe /d /c "mkdir
+... & echo ...> ..."` started plainly by the GUI parent made a real folder and file. The kit's own children (the
+package's `msixtest.exe`, plain and Explorer-parented) had identity, as in the earlier tests.
+
+**Console parent results**, one line per method:
+
+| Method | Shares the parent's console | Inherited stdout reached the file | Handle wait and exit code | Ctrl+C reached the child |
+| --- | --- | --- | --- | --- |
+| plain | yes | yes (child and grandchild lines) | yes, 77 | yes |
+| p1 | yes | yes | yes, 77 | yes |
+| p2 | yes | yes | yes, 77 | yes |
+| p4 | yes | yes | yes, 77 | yes |
+| hop | yes (parent, helper, child) | yes | yes, 77 through the helper | yes; the helper ignored it |
+| shell | no, its own console | no handle given | no handle; by pid from the ready file: 55 | no (timed out, 55) |
+
+The `GetProcessId` of each returned handle matched the child's own pid (for hop, the helper's).
+
+**A policy above the alias process** (extra run, 10:59 to 11:00, new certificate, 1.0.0.0 reinstalled). A new role
+of the outside exe, `launch-policy <tag> <policy> <exe> <args>`, started the next process with that policy (0: none);
+then the alias process ran `con-parent plain` or `con-parent hop` (no Ctrl+C), all from one Medium `.cmd`:
+
+| Launcher starts, with policy | Alias process's method | Child (identity, HKCU, file) | Grandchild |
+| --- | --- | --- | --- |
+| `cmd.exe /d /c msixtestcon.exe ...`, none | plain | none, real, real | none, real, real |
+| `cmd.exe /d /c msixtestcon.exe ...`, 0x2 | plain | none, real, real | none, real, real |
+| `cmd.exe /d /c msixtestcon.exe ...`, 0x2 | hop | none, real, real (helper inside) | none, real, real |
+| the alias file `%LOCALAPPDATA%\Microsoft\WindowsApps\msixtestcon.exe`, 0x2 | plain | package, private, private | package, private, private |
+| the alias file, 0x2 | hop | none, real, real (helper inside) | none, real, real |
+| the alias file, 0x1 | plain | none, real, real | none, real, real |
+| the alias file, 0x4 | plain | none, real, real | none, real, real |
+
+`CreateProcessW` on the alias file with the attribute list worked from the unpackaged launcher, and the process it
+made had the package identity.
+
+**Named objects and windows** (10:45:52): the unpackaged Medium process opened `Local\WakeshotMsixTest.Pkg` and
+`Global\WakeshotMsixTest.PkgG`, `WaitForSingleObject(h, 0)` gave `WAIT_TIMEOUT` (0x102), `CreateMutexW` gave last error
+183; `FindWindowW("MsixTest.Loop", "MsixTest")` found the packaged window, and `GetPackageFamilyName` on its process
+gave `WakeshotMsixTest_ct5hw8sg3sqqm`; a posted `WM_APP+8` arrived. The other way, the packaged app got the same
+results on `Local\WakeshotMsixTest.Out` and `Global\WakeshotMsixTest.OutG`, found `MsixTest.Outside`, got 15700 from
+`GetPackageFamilyName` on its process, and its posted `WM_APP+7` and `WM_CLOSE` arrived (the unpackaged window quit).
+
+**LocalState** (10:46:03 to 10:46:04): the API path and the path built from `%LOCALAPPDATA%` and
+`GetCurrentPackageFamilyName` were equal. Final paths of the app's files there (`fs::write` and the `write_atomic`
+pattern) were the LocalState paths. Its ACL: full control for the user, an `S-1-15-3-...` capability SID, SYSTEM and
+Administrators. The
+unpackaged Medium process read the app's file, made `outside-new.txt` with `CREATE_NEW`, ran the `write_atomic`
+pattern twice on `outside-replace.txt` and once over the app's `pkg-written.txt` (`MoveFileExW` with
+`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, OK), and deleted its own file and the app's `pkg-delete.txt`
+(OK). The app's watch logged every action within 1 ms (1 added, 3 modified, 2 removed, 4 and 5 the rename pair) and
+then read the new contents.
+
+**Profile folder and an existing real AppData folder** (10:46:14): the app made `%USERPROFILE%\.wakeshot-msix-test\`
+and `journal.json` there with the `write_atomic` pattern; final path real. In `%LOCALAPPDATA%\WakeshotMsixTestReal\`,
+made by an unpackaged Medium process with four files and the HKCU value `Software\WakeshotMsixTestReal`
+`UninstallString`: the app's read, `new.txt`, an append to an existing file, the `write_atomic` replace (temp file
+final path real too) and `DeleteFileW` all hit the real folder, the runner saw each, and no
+`LocalCache\Local\WakeshotMsixTestReal` was made. The HKCU read returned the real value.
+
+**Reset** (`Reset-AppxPackage -Package <full name>`, Windows PowerShell 5.1, Medium, three runs):
+
+| Run | Children | What happened |
+| --- | --- | --- |
+| 10:46:43 | wait on the main process | Main got `WM_QUERYENDSESSION` (`ENDSESSION_CLOSEAPP`) on menu, tray, loop, then `WM_ENDSESSION` and `WM_CLOSE`, and quit 0.18 s after the call; the children saw it and exited 102. The cmdlet returned OK after 0.63 s |
+| 10:48:11 | stay (do not wait) | Main quit 0.24 s after the call. The plain windowless child was ended with exit code 1 at 33.9 s. The Explorer-parented child kept running (ended by the tester by PID). The cmdlet returned after 34.3 s |
+| 10:49:15 | wait on the main process | Returned after 0.49 s. A 20 ms poll of `GetPackagesByPackageFamily` read 0 from 10:49:16.319 to 10:49:16.708, 1 before and after |
+
+After each reset: LocalState, `LocalCache\Local` and `SystemAppData\Helium` empty (the private hive files gone),
+the package folder's subfolders still there, the package registered, `journal.json` in the profile still there.
+`Get-AppxPackage` run right after the cmdlet returned listed nothing; a second later the package was back.
+
+**Deferred update and detection** (a 20 ms poll from 10:50:00 to 10:52:00, plus single reads):
+
+| Moment | `GetPackagesByPackageFamily` |
+| --- | --- |
+| Before install (10:43:21) | rc 0, count 0 |
+| Running 1.0.0.0 (10:43:43) | count 1, 1.0.0.0 (first call rc 122, `ERROR_INSUFFICIENT_BUFFER`) |
+| `-DeferRegistrationWhenPackagesAreInUse` 1.0.1.0 returned OK in 0.49 s (10:50:02), app running | count 1, 1.0.0.0; `Get-AppxPackage -AllUsers` listed both |
+| 5 s and 40 s after Quit | count 1, 1.0.0.0 |
+| Next launch from Start (10:51:01) | it ran 1.0.1.0; count 1, 1.0.1.0 |
+| Poll over all of the above | 1 the whole time |
+| Removal of 1.0.1.0 at Medium (call 10:52:41.53, OK 10:52:42.17) | 0 from 10:52:42.12 on, single read 0 |
+
+**Removal with files held open** (10:52:41): an unpackaged Medium process held `held-share.txt` (Rust's default share
+mode: read, write, delete) and `held-noshare.txt` (`share_mode(1)`, read only) open in LocalState. The app quit on the
+first messages and removal returned OK in 0.64 s. Right after: `Packages\<family>\` held only `LocalState\` with
+`held-noshare.txt`; `held-share.txt` was gone. The holder closed both 42 s later; the folder and the file were still
+there 7 s after. `Add-AppxPackage` of 1.0.0.0 recreated the package folders and LocalState still held
+`held-noshare.txt`. `Remove-AppxPackage` with no holder then deleted `Packages\<family>` completely.
+
+**Cleanup** (after the main run, and again after the extra run with its own certificate): certificate removed from
+both stores by thumbprint, HKCU keys and every test folder deleted, no package
+for any user, no test process, no task, alias file gone with the package. `WindowsApps\Deleted\` held no test entry
+this time (no package process outlived a removal), and the earlier test's entry there was already gone when this
+test started.
+
 
 Docs read 2026-11-21, plus read-only commands on the test laptop where marked; nothing was signed in to or submitted.
 The short version is in `docs/research.md`, "Microsoft Store build: rules, account, updates (2026-11-21)". The
