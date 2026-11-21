@@ -6,11 +6,15 @@
 #
 # What it does, for your user only, with no admin rights:
 #   1. Stops if this PowerShell runs as administrator: Wakeshot installs and runs as you.
-#   2. Picks the Setup for this PC, x64 or ARM64, and finds the latest release on GitHub.
-#   3. Downloads that release's SHA256SUMS.txt, then its Setup, into a new folder in %LOCALAPPDATA%.
-#   4. Checks the Setup's SHA-256 against SHA256SUMS.txt. When the file or the Setup's line is missing, or the hash
+#   2. Once Wakeshot is in the Microsoft Store ($storeLive below), on Windows 11 24H2 or later, with winget, installs
+#      it from there: "winget install --id 9P150C6R0511 --source msstore". Then it opens Wakeshot once, so that it
+#      starts at each sign-in, and stops. When the Store build is already installed, it only opens it. Without winget,
+#      on an older Windows, or when winget fails, it says why in one line and goes on with the Setup from GitHub:
+#   3. Picks the Setup for this PC, x64 or ARM64, and finds the latest release on GitHub.
+#   4. Downloads that release's SHA256SUMS.txt, then its Setup, into a new folder in %LOCALAPPDATA%.
+#   5. Checks the Setup's SHA-256 against SHA256SUMS.txt. When the file or the Setup's line is missing, or the hash
 #      differs, it deletes the download and installs nothing.
-#   5. Runs the Setup silently, starts Wakeshot and deletes the folder.
+#   6. Runs the Setup silently, starts Wakeshot and deletes the folder.
 #
 # Setup closes a running Wakeshot first, which ends Keep awake and any "wakeshot run" hold. The checksum file comes
 # from the same release as the Setup: it catches a broken or swapped download, not a release that was changed on
@@ -21,9 +25,18 @@
     # A strict mode set in a profile would turn the missing HTTP answer of a network error into a confusing message.
     Set-StrictMode -Off
     $ErrorActionPreference = 'Stop'
+    # Set to true in a profile, PowerShell 7.4 and later would turn winget's failure codes into errors that end the
+    # script before it can fall back to the Setup.
+    $PSNativeCommandUseErrorActionPreference = $false
     # The progress bar makes downloads in Windows PowerShell 5.1 many times slower.
     $ProgressPreference = 'SilentlyContinue'
 
+    # Off in the repo. site/build_page.py turns it on in the copy GitHub Pages serves only while the Store listing's
+    # page answers, so nobody waits for winget to say it cannot find Wakeshot before the listing is live.
+    $storeLive = $false
+    $storeId = '9P150C6R0511'
+    # The Store package's family name and the app's id in its manifest.
+    $storeApp = 'Haik.Wakeshot_ys8fx5e73rvh0!App'
     $repo = 'https://github.com/HaikAsatryan/wakeshot'
     $sumsName = 'SHA256SUMS.txt'
     $log = Join-Path $env:LOCALAPPDATA 'velopack\velopack.log'
@@ -54,6 +67,23 @@
         return $false
     }
 
+    # The Store build runs from its package folder, <name>_<version>_<cpu>__<publisher id>, under WindowsApps on
+    # whichever drive Windows puts new apps on.
+    function Test-StoreTrayRunning {
+        @(Get-Process -Name 'wakeshot-tray' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\WindowsApps\Haik.Wakeshot_*__ys8fx5e73rvh0\*' }).Count -gt 0
+    }
+
+    # A packaged app starts by its app id, which Explorer resolves. Its startup task, which starts it at each sign-in,
+    # works only after one such start.
+    function Start-StoreTray {
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "shell:AppsFolder\$storeApp"
+        foreach ($attempt in 1..20) {
+            Start-Sleep -Milliseconds 500
+            if (Test-StoreTrayRunning) { return $true }
+        }
+        return $false
+    }
+
     try {
         # Setup installs for the user it runs as and needs no rights, so admin gains nothing. An elevated shell can
         # belong to another account, which would get the app, and a tray started from it would run elevated, where it
@@ -62,6 +92,54 @@
         if ($admin) {
             Write-Problem 'this PowerShell runs as administrator. Open PowerShell without "Run as administrator" and run the command again. If UAC is off on this PC, use the Setup from Releases instead.'
             return
+        }
+
+        # The Store build first: Microsoft signs it and the Store keeps it up to date. Its package needs Windows 11 24H2
+        # (build 26100), the first that can hold a Store update until Wakeshot next starts.
+        if ($storeLive) {
+            $build = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).CurrentBuildNumber -as [int]
+            $winget = Get-Command -Name 'winget' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            $why = $null
+            $code = $null
+            if (-not ($build -ge 26100)) {
+                $why = "the Microsoft Store build needs Windows 11 24H2 or later, and this PC runs build $build"
+            } elseif (-not $winget) {
+                $why = 'winget is not on this PC'
+            } else {
+                Write-Host 'Installing Wakeshot from the Microsoft Store with winget...'
+                try {
+                    & $winget install --id $storeId --source msstore --exact --accept-package-agreements --accept-source-agreements
+                    # winget exits with an HRESULT, which PowerShell reads as a signed number.
+                    $code = '0x{0:X8}' -f [int] $LASTEXITCODE
+                } catch {
+                    # The App Installer alias can be there while the app behind it is broken or removed. The message is
+                    # left out: Windows PowerShell 5.1 adds the script position to it, over several lines.
+                    $why = 'winget is on this PC, but it did not start'
+                }
+            }
+            # The codes are in winget's returnCodes.md (microsoft/winget-cli). An install of a package that is already
+            # installed turns into an upgrade, which ends with 0x8A15002B when nothing is newer.
+            if ($code -eq '0x00000000' -or $code -eq '0x8A15002B' -or $code -eq '0x8A150061') {
+                if (-not (Start-StoreTray)) {
+                    Write-Problem 'Wakeshot is installed from the Microsoft Store, but it did not start. Start it from the Start menu.'
+                } elseif ($code -eq '0x00000000') {
+                    Write-Host 'Wakeshot is installed from the Microsoft Store and running. Its icon may hide under the ^ arrow on the taskbar.' -ForegroundColor Green
+                } else {
+                    Write-Host 'Wakeshot from the Microsoft Store was already installed. It is running.' -ForegroundColor Green
+                }
+                return
+            }
+            if ($code) {
+                $why = switch ($code) {
+                    '0x8A150014' { 'winget did not find Wakeshot in the Microsoft Store' }
+                    '0x8A150012' { "winget's Microsoft Store source is off on this PC" }
+                    '0x8A15001B' { 'the Microsoft Store is blocked by policy on this PC' }
+                    '0x8A15001C' { 'the Microsoft Store is blocked by policy on this PC' }
+                    '0x8A15003A' { 'winget is blocked by policy on this PC' }
+                    default { "winget could not install it from the Microsoft Store (exit code $code)" }
+                }
+            }
+            Write-Host "Wakeshot: $why. Installing the Setup from GitHub instead." -ForegroundColor Yellow
         }
 
         # Not $env:PROCESSOR_ARCHITECTURE: an x64 PowerShell emulated on ARM64 sees AMD64 there. The machine-wide value

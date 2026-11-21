@@ -4,14 +4,16 @@
   the social card use, and the font only the social card loads.
 - Copies each media file the page names (media/<name>) from media/out/ or media/public/shots/, so the repo never
   holds a second copy that goes stale when the video is rendered again.
-- Keeps or drops each conditional block of the page by what is out on GitHub at build time. A block is a line
-  "<!-- if released -->" (or "if not released", "if winget", "if not winget"), the lines it holds, and a line
-  "<!-- end if -->"; blocks do not nest. "released": the latest stable release has every file the page links from
-  it (the Setups and SHA256SUMS.txt), so the download links and the install command work. "winget": winget-pkgs has
-  the package, so "winget install" works. GitHub is asked unless --released and --winget give the answer; any answer
-  but a clear yes or no stops the build, so a passing hiccup never publishes a page that says the wrong thing.
+- Keeps or drops each conditional block of the page by what is out at build time. A block is a line
+  "<!-- if released -->" (or "if not released", "if winget", "if not winget", "if store", "if not store"), the
+  lines it holds, and a line "<!-- end if -->"; blocks do not nest. "released": the latest stable release has every
+  file the page links from it (the Setups and SHA256SUMS.txt), so the download links and the install command work.
+  "winget": winget-pkgs has the package, so "winget install" works. "store": the Store listing's web page answers,
+  so its link works. GitHub and the Store are asked unless --released, --winget and --store give the answer; any
+  answer but a clear yes or no stops the build, so a passing hiccup never publishes a page that says the wrong thing.
+- Turns on install.ps1's Store branch ("$storeLive = $true") when "store" is yes; the repo's copy has it off.
 
-Run: python site/build_page.py [--released yes|no] [--winget yes|no] <new or empty output folder>
+Run: python site/build_page.py [--released yes|no] [--winget yes|no] [--store yes|no] <new or empty output folder>
 GH_TOKEN, when set, signs the GitHub calls (pages.yml sets it; unsigned, GitHub allows 60 calls an hour).
 Python 3.8 or later, standard library only.
 """
@@ -24,6 +26,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # No __pycache__ in site/: the folder is the page's source, and git would see it.
 sys.dont_write_bytecode = True
@@ -46,7 +49,7 @@ REPO_ONLY = {
     "wakeshot-lockup-dark.svg",
     "fonts/InstrumentSans-Regular.woff2",
 }
-FACTS = ("released", "winget")
+FACTS = ("released", "winget", "store")
 BLOCK = re.compile(
     r"^[ \t]*<!--[ \t]*if[ \t]+(not[ \t]+)?([\w-]+)[ \t]*-->[ \t]*\n(.*?)^[ \t]*<!--[ \t]*end if[ \t]*-->[ \t]*\n",
     re.M | re.S,
@@ -130,6 +133,39 @@ def is_on_winget():
     return ask_github(path) is not None
 
 
+def is_in_store(page=check_page.STORE_PAGE):
+    """True when the listing's Store page answers 200, False when the Store says it has no such product. BuildError
+    for anything else.
+
+    The Store redirects a product page to its lower-case address, then to one with the visitor's language and market.
+    A product it does not have, or not yet, ends with 410 on a "ProductNotFound" page. It refuses HEAD with 403, and
+    it answered every request with 403 for a while after about ten in a minute (seen 2026-11-21)."""
+    want = urlsplit(page).path.lower().rstrip("/")
+    request = urllib.request.Request(page, headers={"User-Agent": "wakeshot-pages-build"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            final = response.geturl()
+            status = response.getcode()
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return False
+        raise BuildError(f"{page} gave HTTP {e.code}; run again later, or give --store yes|no") from e
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise BuildError(f"{page} did not answer: {e}") from e
+    if status == 200 and urlsplit(final).path.lower().rstrip("/") == want:
+        return True
+    raise BuildError(f"{page} ended with HTTP {status} at {final}, not on its own page")
+
+
+def set_store_switch(text, live):
+    """install.ps1's text with its Store switch set to live. BuildError unless it has exactly one switch line."""
+    found = list(check_page.STORE_SWITCH.finditer(text))
+    if len(found) != 1:
+        raise BuildError(f'install.ps1 has {len(found)} "$storeLive = $true" or "= $false" lines, not one')
+    start, end = found[0].span(1)
+    return text[:start] + ("true" if live else "false") + text[end:]
+
+
 def build(out, facts):
     """Writes the page into out (new or empty) and returns the list of files written."""
     if out.exists() and any(out.iterdir()):
@@ -157,6 +193,12 @@ def build(out, facts):
                     if not (out / "media" / name).exists():
                         shutil.copyfile(source, out / "media" / name)
                         written.append(f"media/{name}")
+        elif rel == "install.ps1":
+            # newline="": the script keeps the line ends it was checked out with.
+            with open(path, encoding="utf-8", newline="") as f:
+                text = set_store_switch(f.read(), facts["store"])
+            with open(target, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
         else:
             shutil.copyfile(path, target)
         written.append(rel)
@@ -187,6 +229,8 @@ def main(argv):
             facts["released"] = is_released(set(DOWNLOAD.findall(page)))
         if "winget" not in facts:
             facts["winget"] = is_on_winget()
+        if "store" not in facts:
+            facts["store"] = is_in_store()
         print("build: " + ", ".join(f"{k} {'yes' if facts[k] else 'no'}" for k in FACTS))
         written = build(out, facts)
     except BuildError as e:

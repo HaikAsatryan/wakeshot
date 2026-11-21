@@ -1,7 +1,8 @@
 """Checks the Pages page before it ships; pages.yml runs it before each deploy.
 
 Fails when: an HTML file does not parse into balanced tags; a local link, image or CSS url() does not resolve inside
-the folder; a src or href leaves https://github.com/HaikAsatryan/wakeshot and the page itself; a link into the repo
+the folder; a src or href leaves https://github.com/HaikAsatryan/wakeshot, the page itself and the listing's
+Microsoft Store page (STORE_PAGE); a link into the repo
 names a file the repo lacks, or a #heading its Markdown file lacks (README.md for the repo's own address); an image
 has no alt; the page has a script, an event handler attribute or an embedded frame; any text file holds an em dash
 or an emoji; a PowerShell script holds anything but ASCII; a colour pair of style.css drops below WCAG 2.2 AA in the
@@ -10,9 +11,12 @@ page's Pages address or to a missing file, has an image without alt text, or say
 the page's own; a page of REQUIRED is missing or no other page links it.
 
 Two kinds of folder. site/ itself (it holds build_page.py): the source, every conditional block in place, and each
-media/<name> resolved where build_page.py takes it from. A folder build_page.py wrote: what goes live. --final is for
+media/<name> resolved where build_page.py takes it from; there it also fails on a block build_page.py cannot build
+and on a link to STORE_PAGE outside an "if store" block, which would show before the listing is live, and on an
+install.ps1 whose Store switch is on. A folder build_page.py wrote: what goes live. --final is for
 the second: it also fails while a placeholder is left (an HTML comment that starts with "waits for"), while a
-conditional block is left (the folder was not built), and on any file no page uses.
+conditional block is left (the folder was not built), on any file no page uses, and when install.ps1's Store switch
+does not match the page (on without a Store link, or off with one).
 
 Run: python site/check_page.py [--final] [--colours] <folder> (--colours prints every contrast ratio)
 Python 3.8 or later, standard library only.
@@ -35,7 +39,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # Where pages.yml publishes this folder: a project site's address, https://<owner>.github.io/<repository>/. A share
 # tag must use the full address, so it names files by it.
 PAGES = "https://haikasatryan.github.io/wakeshot/"
-VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+# The Store listing's web page, the one link to another site: build_page.py keeps it only while this page answers.
+STORE_PAGE = "https://apps.microsoft.com/detail/9P150C6R0511"
+# install.ps1's switch for its Store branch, a line of its own. Off in the repo; build_page.py turns it on in the copy
+# it builds while the Store page answers, so the install command and the page's Store link go live together. The line
+# end may be CRLF: .gitattributes checks .ps1 files out that way.
+STORE_SWITCH = re.compile(r"^[ \t]*\$storeLive = \$(true|false)[ \t]*\r?$", re.M)
+VOID ={"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 URL_ATTRS = {"href", "src", "poster", "action", "formaction", "cite", "data"}
 BANNED_TAGS = {"script", "iframe", "frame", "object", "embed", "applet", "base"}
 TEXT_SUFFIXES = {".html", ".css", ".svg", ".py", ".txt", ".md", ".xml", ".json", ".ps1"}
@@ -241,7 +251,9 @@ def check_url(root, base_file, url, ids, media=None):
         # The repo itself or a path under it; a look-alike such as .../wakeshot-evil does not pass.
         if url == REPO or any(url.startswith(REPO + c) for c in "/#?"):
             return check_repo_url(url)
-        return f"{url}: outside {REPO} and the page"
+        if url == STORE_PAGE:
+            return None
+        return f"{url}: outside {REPO}, {STORE_PAGE} and the page"
     if not parts.path:
         if parts.fragment and parts.fragment not in ids:
             return f"{url}: no element with this id"
@@ -300,6 +312,39 @@ def check_text(path, text):
         if path.suffix == ".ps1" and not line.isascii():
             errors.append(f"{path.name} line {number}: not ASCII")
     return errors
+
+
+def check_conditions(build, text):
+    """Errors for the conditional blocks of a source page, built with build_page.py's own rules: a block it cannot
+    build (an unknown condition, a nested or unclosed block), and a Store link that a build without the Store keeps."""
+    every = {fact: True for fact in build.FACTS}
+    try:
+        build.apply_blocks(text, every)
+        without_store = build.apply_blocks(text, {**every, "store": False})
+    except build.BuildError as e:
+        return [str(e)]
+    if STORE_PAGE in without_store:
+        return [f'a link to {STORE_PAGE} sits outside an "if store" block: it would show before the listing is live']
+    return []
+
+
+def check_store_switch(root, source, final):
+    """Errors for install.ps1's Store switch: not exactly one, on in the source, or, in a built folder, on while the
+    page has no Store link or off while it has one."""
+    script = root / "install.ps1"
+    if not script.is_file():
+        return []
+    found = STORE_SWITCH.findall(script.read_text(encoding="utf-8"))
+    if len(found) != 1:
+        return [f'install.ps1 has {len(found)} "$storeLive = $true" or "= $false" lines, not one']
+    live = found[0] == "true"
+    if source and live:
+        return ["install.ps1: $storeLive is $true in the source; only build_page.py turns it on"]
+    linked = STORE_PAGE in (root / "index.html").read_text(encoding="utf-8")
+    if final and live != linked:
+        page = "links the Store page" if linked else "has no Store link"
+        return [f"install.ps1: $storeLive is ${found[0]} while index.html {page}"]
+    return []
 
 
 def parse_colour(value):
@@ -428,13 +473,15 @@ def main(argv):
         print(f"{root}: no index.html")
         return 2
 
-    media = None
+    media = build = None
     if (root / "build_page.py").is_file():
-        # The build script next to this one: it knows where each media file comes from in this checkout.
+        # The build script next to this one: it knows where each media file comes from in this checkout, and how
+        # the blocks build.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import build_page
 
         media = build_page.media_file
+        build = build_page
 
     errors, waits, conditions, used, ratios = [], [], [], set(), []
     files = sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
@@ -478,6 +525,8 @@ def main(argv):
             used |= share_used
             waits += [f"{rel} {w}" for w in page.waits]
             conditions += [f"{rel} {c}" for c in page.conditions]
+            if build:
+                errors += [f"{rel}: {e}" for e in check_conditions(build, text)]
         if path.suffix == ".css":
             for url in css_urls(text):
                 problem = check_url(root, path, url, set())
@@ -493,6 +542,8 @@ def main(argv):
                 ratios += [f"{rel} {row}" for row in table]
         if path.suffix == ".svg":
             check_svg(root, path, errors)
+
+    errors += check_store_switch(root, build is not None, final)
 
     for name in REQUIRED:
         if not (root / name).is_file():
