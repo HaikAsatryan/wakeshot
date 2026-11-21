@@ -11,6 +11,8 @@ How Wakeshot becomes a Velopack release, and how to cut one.
 | `install-script-test.ps1` | Runs the install command's script, `site/install.ps1`, as `irm \| iex` does, against a fake release on a local server, in the PowerShell that runs it. It starts nothing and installs nothing. CI runs it in Windows PowerShell 5.1 and PowerShell 7 on both CPUs. |
 | `../.github/workflows/release.yml` | On a `v*` tag: build, test, pack and smoke-test both CPUs, then publish one GitHub release. By hand: the same as a dry run that uploads nothing. |
 | `winget/` | The winget manifest templates and the script that fills them from a release (`winget/README.md`). |
+| `msix/` | The Microsoft Store package: the manifest template, the logos and `pack-msix.ps1` ("Store package" below). |
+| `store/` | What goes into Partner Center by hand: the listing text, the certification notes, the screenshots, and `images/` (the listing's 300 x 300 tile). |
 
 Release values: pack id `HaikAsatryan.Wakeshot`, title `Wakeshot`, authors `Haik Asatryan`, main exe
 `wakeshot-tray.exe`, channels `win-x64` and `win-arm64`, a Start menu shortcut only. Release files per CPU, with
@@ -100,6 +102,52 @@ show: every notice still comes, with a plain white square in its header.
 
 The install hook's log line is the only proof that the tray runs Velopack's hooks: `vpk pack` does not check it. So a
 dry run fails if the tray stops calling `VelopackApp`.
+
+## Store package
+
+The Store build is an MSIX bundle: one `.msix` per CPU, both in one `.msixbundle`, which Partner Center takes and the
+Store signs. The design: `docs/phases/09-store.md`.
+
+| File | What it is |
+|---|---|
+| `msix/AppxManifest.template.xml` | The manifest. Identity `Haik.Wakeshot`, Publisher `CN=FB1CFE2F-1735-4355-ACAD-29AD439EAEE3` and publisher name `Haik Asatryan`, exactly as Partner Center shows them. Windows 11 24H2 (`10.0.26100.0`) or later. The tray (`App`) with the startup task `WakeshotStartup`, the command (`Cli`) hidden from Start behind the alias `wakeshot.exe`, Store updates deferred while it runs, and `runFullTrust` as the only capability. The script fills `{{VERSION}}` and `{{ARCH}}`. |
+| `msix/Assets/` | The logos: `Square44x44Logo` at the 14 target sizes, each plain, `altform-unplated` and `altform-lightunplated`, and `Square44x44Logo`, `Square150x150Logo` and `StoreLogo` at scales 100, 125, 150, 200 and 400. |
+| `msix/priconfig.xml` | makepri's settings for `resources.pri`, which maps each logo name in the manifest to those files. |
+| `msix/pack-msix.ps1` | Packs one CPU, or bundles two packages. |
+| `store/images/app-tile-300.png` | The listing's 300 x 300 app tile icon, uploaded in Partner Center. |
+
+The logos and the tile are the app icon, written by the art code, never by hand. After an art change:
+`cargo test --locked -p wakeshot-windows tray::art::write_art_files -- --ignored`. Golden tests fail while a file
+differs from the art, and while `msix/Assets/` holds a file the art does not write: the script packs that folder whole.
+
+### Pack on this PC
+
+Needs the Windows SDK (makeappx and makepri; the script takes the newest SDK that has both).
+
+```powershell
+cargo build --release --locked --target x86_64-pc-windows-msvc -p wakeshot-tray -p wakeshot-cli
+cargo build --release --locked --target aarch64-pc-windows-msvc -p wakeshot-tray -p wakeshot-cli
+./packaging/msix/pack-msix.ps1 -Version 1.0.0 -Cpu x64 -ExeDir target/x86_64-pc-windows-msvc/release -OutDir <new folder x64>
+./packaging/msix/pack-msix.ps1 -Version 1.0.0 -Cpu arm64 -ExeDir target/aarch64-pc-windows-msvc/release -OutDir <new folder arm64>
+./packaging/msix/pack-msix.ps1 -Version 1.0.0 -Bundle <x64>/Wakeshot_1.0.0.0_x64.msix, <arm64>/Wakeshot_1.0.0.0_arm64.msix -OutDir <new folder>
+```
+
+- The ARM64 build needs the Build Tools' `VC\Tools\Llvm\x64\bin` on `PATH` (`CONTRIBUTING.md`).
+- `X.Y.Z` packs as `X.Y.Z.0`: the Store keeps the fourth number. A pre-release such as `1.0.0-rc.1` packs as
+  `1.0.0.0` too, and a version that starts with `0` packs as it is; both print a warning and must never go to the
+  Store.
+- Like `pack.ps1`, it checks each exe is built for `-Cpu`, refuses build metadata (`+...`) and wants a new or empty
+  `-OutDir`. Any error or warning from makepri or makeappx stops it.
+- Bundle mode checks the two packages hold the same manifest but for the CPU, one x64 and one ARM64, at `-Version`.
+  Run it from a PowerShell 7 prompt or script: `pwsh -File` does not read `-Bundle a, b` as two files.
+- To read what a bundle holds: `makeappx unbundle /p <bundle> /d <new folder>`, then `makeappx unpack` each `.msix`.
+- `-Sign <thumbprint>` signs the output with a certificate from `Cert:\CurrentUser\My` whose subject is the
+  manifest's Publisher, for a local sideload test only (`docs/research/distribution.md`, section 6, has the
+  self-signed certificate commands). For a sideload of the bundle, sign only the bundle. It refuses to run in CI.
+- The Store package should hold the tray built without Velopack (`-p wakeshot-tray --no-default-features --features
+  store`, `docs/phases/09-store.md`). Until that feature exists, the default build above packs the same way.
+
+CI packs and bundles on each release (`.github/workflows/release.yml`), once the release card wires it in.
 
 ## Signing
 

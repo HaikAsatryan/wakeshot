@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Store package's manifest. pack-msix.ps1 fills the Identity's Version (X.Y.Z.0) and ProcessorArchitecture (x64
+  or arm64); the rest is the same in every package of a bundle, as the Store asks.
+  Identity, Publisher and PublisherDisplayName are the Partner Center values, case and all: the Store refuses any
+  other (docs/phases/09-store.md). The logos come from crates/wakeshot-windows/src/tray/art.rs.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:uap17="http://schemas.microsoft.com/appx/manifest/uap/windows10/17"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 uap5 uap10 uap17 desktop rescap">
+  <Identity Name="Haik.Wakeshot" Publisher="CN=FB1CFE2F-1735-4355-ACAD-29AD439EAEE3" Version="{{VERSION}}" ProcessorArchitecture="{{ARCH}}" />
+  <Properties>
+    <DisplayName>Wakeshot</DisplayName>
+    <PublisherDisplayName>Haik Asatryan</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <!-- A Store update waits until Wakeshot next starts, so it never closes a running hold. -->
+    <uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>
+  </Properties>
+  <Dependencies>
+    <!-- 26100 (24H2) is the first build that honors UpdateWhileInUse. MaxVersionTested: the newest build the package
+         was run on (the test laptop). -->
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.26100.0" MaxVersionTested="10.0.26300.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="wakeshot-tray.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
+      <uap:VisualElements DisplayName="Wakeshot" Description="Keeps your PC awake while something needs it, then lets it sleep as usual."
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <!-- Start at sign-in. Windows turns it on at the first start from Start; the user's switch in Settings wins. -->
+        <uap5:Extension Category="windows.startupTask" Executable="wakeshot-tray.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:StartupTask TaskId="WakeshotStartup" Enabled="true" DisplayName="Wakeshot" />
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+    <!-- The wakeshot command: hidden from Start, reached through the alias. Shaped as the alias tested in
+         p9-spike-manifest. -->
+    <Application Id="Cli" Executable="wakeshot.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Wakeshot command" Description="The wakeshot command for terminals and scripts."
+        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" AppListEntry="none" />
+      <Extensions>
+        <uap3:Extension Category="windows.appExecutionAlias">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="wakeshot.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

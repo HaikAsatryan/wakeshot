@@ -9,7 +9,8 @@
 //! states. The tray icon draws `tray_mask` at the size the taskbar wants and colours it with `colorize`: the line and
 //! the outline in Windows' glyph colour, the light in Moss while holding, every part in the text colour in high
 //! contrast. The app icon is the same mark lit, on a Moss plate. This file is the one source of the drawing: its writer
-//! makes the ICO, the notice picture, the favicon and the page's SVG icon and lockups, and the media's port
+//! makes the ICO, the notice picture, the favicon, the page's SVG icon and lockups, the MSIX package's logos and the
+//! Store tile, and the media's port
 //! (`media/src/art/heldLight.ts`) must draw the same pixels (`media/scripts/check-art.mjs`). The brand:
 //! `docs/brand.md`; what was measured and how: `docs/research.md`, "Brand apply: the held light in art.rs" and "Brand
 //! apply review fixes".
@@ -1865,26 +1866,94 @@ fn review_sheets() -> [(&'static str, Rgba); 4] {
     ]
 }
 
-/// Writes `assets/wakeshot.ico`, `assets/wakeshot-notice.png`, and in `site/` `favicon.ico`, the icon's SVG and the
-/// two lockups, and the review sheets in `docs/research/img/ux/`; or all of them into `WAKESHOT_ART_DIR` when it is
-/// set (a trial that leaves the repo alone). Run: `cargo test --locked -p wakeshot-windows tray::art::write_art_files
-/// -- --ignored`.
+/// The side of each `Square44x44Logo.targetsize-*` file: Microsoft's list for a packaged app's icon, the same sizes as
+/// the ICO's frames ("Construct your Windows app's icon", updated 2026-08-05).
+#[cfg(test)]
+const MSIX_TARGET_SIZES: [u32; 14] = APP_ICON_SIZES;
+
+/// The forms of each target size: plated, and unplated for a dark and a light taskbar. The plate is part of the art,
+/// so all three are the same picture; without the unplated two Windows shrinks the icon onto a plate of its own in the
+/// taskbar and Start (same page).
+#[cfg(test)]
+const MSIX_TARGET_FORMS: [&str; 3] = ["", "_altform-unplated", "_altform-lightunplated"];
+
+/// The logos the manifest names by scale, with their side at 100%. Windows 11 shows no tiles, but the Store asks for
+/// the 150 one and the package logo (same page).
+#[cfg(test)]
+const MSIX_SCALED: [(&str, u32); 3] = [
+    ("Square44x44Logo", 44),
+    ("Square150x150Logo", 150),
+    ("StoreLogo", 50),
+];
+
+/// The scales Microsoft's list gives each scaled logo, in percent. Windows takes the nearest one for 250% and 300%.
+#[cfg(test)]
+const MSIX_SCALES: [u32; 5] = [100, 125, 150, 200, 400];
+
+/// A scaled logo's side, rounded half up as Microsoft's table rounds (188 px for 150 at 125%).
+#[cfg(test)]
+fn msix_scaled_side(base: u32, scale: u32) -> u32 {
+    (base * scale + 50) / 100
+}
+
+/// The package logos in `packaging/msix/Assets/`, by file name: one list for the writer and its golden test. Each is
+/// the app icon at that side, lit from `LIT_FROM` up as in the ICO.
+#[cfg(test)]
+fn msix_assets() -> Vec<(String, Rgba)> {
+    let mut out = Vec::new();
+    for size in MSIX_TARGET_SIZES {
+        let icon = app_icon(size);
+        for form in MSIX_TARGET_FORMS {
+            out.push((
+                format!("Square44x44Logo.targetsize-{size}{form}.png"),
+                icon.clone(),
+            ));
+        }
+    }
+    for (name, base) in MSIX_SCALED {
+        for scale in MSIX_SCALES {
+            let icon = app_icon(msix_scaled_side(base, scale));
+            out.push((format!("{name}.scale-{scale}.png"), icon));
+        }
+    }
+    out
+}
+
+/// The Store listing's pictures in `packaging/store/images/`, by file name: the 300 x 300 app tile icon, which the
+/// Store shows in place of the package logo ("App screenshots, images, and trailers for MSIX app", updated
+/// 2026-08-24).
+#[cfg(test)]
+fn store_images() -> [(&'static str, Rgba); 1] {
+    [("app-tile-300.png", app_icon(300))]
+}
+
+/// Writes `assets/wakeshot.ico`, `assets/wakeshot-notice.png`, in `site/` `favicon.ico`, the icon's SVG and the two
+/// lockups, the review sheets in `docs/research/img/ux/`, the package logos in `packaging/msix/Assets/` and the Store
+/// listing's pictures in `packaging/store/images/`; or all of them into `WAKESHOT_ART_DIR` when it is set (a trial
+/// that leaves the repo alone). Run: `cargo test --locked -p wakeshot-windows tray::art::write_art_files --
+/// --ignored`.
 #[cfg(test)]
 #[test]
-#[ignore = "writes the app icon, the notice icon, the page's icons and lockups, and the review sheets"]
+#[ignore = "writes the app icon, the notice icon, the page's icons and lockups, the review sheets, the package logos \
+            and the Store pictures"]
 fn write_art_files() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let (assets, site, img) = match std::env::var_os("WAKESHOT_ART_DIR") {
+    let (assets, site, img, msix, store) = match std::env::var_os("WAKESHOT_ART_DIR") {
         Some(dir) => {
             let dir = std::path::PathBuf::from(dir);
-            (dir.clone(), dir.clone(), dir)
+            (dir.clone(), dir.clone(), dir.clone(), dir.clone(), dir)
         }
         None => (
             root.join("assets"),
             root.join("site"),
             root.join("docs/research/img/ux"),
+            root.join("packaging/msix/Assets"),
+            root.join("packaging/store/images"),
         ),
     };
+    for dir in [&msix, &store] {
+        std::fs::create_dir_all(dir).expect("create the folder");
+    }
     let write = |path: std::path::PathBuf, bytes: Vec<u8>| {
         std::fs::write(&path, bytes).expect("write");
         println!("wrote {}", path.display());
@@ -1900,6 +1969,12 @@ fn write_art_files() {
     }
     for (name, picture) in review_sheets() {
         write(img.join(name), png(&picture));
+    }
+    for (name, picture) in msix_assets() {
+        write(msix.join(name), png(&picture));
+    }
+    for (name, picture) in store_images() {
+        write(store.join(name), png(&picture));
     }
 }
 
@@ -3031,6 +3106,80 @@ mod tests {
                 "{path} differs from the art: {REWRITE}"
             );
         }
+    }
+
+    #[test]
+    fn msix_assets_match_the_art() {
+        // The pack script ships the folder whole, so a file the art no longer writes must not stay in it either.
+        let dir = "packaging/msix/Assets";
+        let mut found: Vec<String> = std::fs::read_dir(repo(dir))
+            .expect(dir)
+            .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+            .collect();
+        found.sort();
+        let assets = msix_assets();
+        let mut want: Vec<String> = assets.iter().map(|(name, _)| name.clone()).collect();
+        want.sort();
+        assert_eq!(
+            found, want,
+            "{dir} differs from the art's list: delete a file the art no longer writes; for a missing one, {REWRITE}"
+        );
+        for (name, picture) in assets {
+            let path = format!("{dir}/{name}");
+            let file = std::fs::read(repo(&path)).expect(&path);
+            assert!(
+                file == png(&picture),
+                "{path} differs from the art: {REWRITE}"
+            );
+            // Visual Studio refuses a larger manifest logo (error APPX3207; research "MSIX package logos, listing
+            // images and the pack script").
+            assert!(file.len() <= 204_800, "{path}: {} bytes", file.len());
+        }
+    }
+
+    #[test]
+    fn msix_logos_have_microsofts_sides() {
+        // Written out from Microsoft's table ("Construct your Windows app's icon", updated 2026-08-05), so a slip in
+        // the size arithmetic cannot pass by agreeing with itself.
+        let scaled = [
+            ("Square44x44Logo", [44, 55, 66, 88, 176]),
+            ("Square150x150Logo", [150, 188, 225, 300, 600]),
+            ("StoreLogo", [50, 63, 75, 100, 200]),
+        ];
+        let targets = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256];
+        let assets = msix_assets();
+        let side = |name: &str| {
+            let (_, icon) = assets.iter().find(|(n, _)| n == name).expect(name);
+            assert_eq!(icon.width, icon.height, "{name}");
+            icon.width
+        };
+        for (logo, sides) in scaled {
+            for (scale, want) in [100, 125, 150, 200, 400].into_iter().zip(sides) {
+                assert_eq!(side(&format!("{logo}.scale-{scale}.png")), want);
+            }
+        }
+        for size in targets {
+            for form in ["", "_altform-unplated", "_altform-lightunplated"] {
+                let name = format!("Square44x44Logo.targetsize-{size}{form}.png");
+                assert_eq!(side(&name), size, "{name}");
+            }
+        }
+        assert_eq!(assets.len(), scaled.len() * 5 + targets.len() * 3);
+    }
+
+    #[test]
+    fn store_images_match_the_art() {
+        for (name, picture) in store_images() {
+            let path = format!("packaging/store/images/{name}");
+            let file = std::fs::read(repo(&path)).expect(&path);
+            assert!(
+                file == png(&picture),
+                "{path} differs from the art: {REWRITE}"
+            );
+        }
+        // Partner Center takes the app tile icon at exactly this size.
+        let [(_, tile)] = store_images();
+        assert_eq!((tile.width, tile.height), (300, 300));
     }
 
     #[test]
