@@ -16,12 +16,25 @@ https://github.com/user-attachments/assets/affe7093-044d-4b3a-841c-9c0eed1705fc
 ## Install
 
 > [!NOTE]
-> winget does not have the package yet. Until it does, download the Setup from
-> [Releases](https://github.com/HaikAsatryan/wakeshot/releases) (see below).
+> winget does not have the package yet. Until it does, use the install command or the Setup below.
 
 <!-- winget: drop this note once HaikAsatryan.Wakeshot is merged in winget-pkgs. -->
 
 For Windows 11, x64 and ARM64. It installs for your user only and never asks for admin rights.
+
+Paste this line into PowerShell, not as administrator:
+
+```powershell
+irm https://haikasatryan.github.io/wakeshot/install.ps1 | iex
+```
+
+It installs the latest release and starts Wakeshot. To read the script first, run the line without `| iex`.
+
+Or download the Setup from [Releases](https://github.com/HaikAsatryan/wakeshot/releases) and run it:
+`HaikAsatryan.Wakeshot-win-x64-Setup.exe`, or `HaikAsatryan.Wakeshot-win-arm64-Setup.exe` for Windows on Arm. It
+starts Wakeshot right away.
+
+Or with winget:
 
 ```powershell
 winget install HaikAsatryan.Wakeshot
@@ -31,13 +44,14 @@ winget install HaikAsatryan.Wakeshot
 
 Then start Wakeshot once from the Start menu. From then on it starts by itself each time you sign in.
 
-Or download the Setup from [Releases](https://github.com/HaikAsatryan/wakeshot/releases) and run it:
-`HaikAsatryan.Wakeshot-win-x64-Setup.exe`, or `HaikAsatryan.Wakeshot-win-arm64-Setup.exe` for Windows on Arm. It
-starts Wakeshot right away.
-
 <details>
 <summary>What the install sets up, the SmartScreen warning, and updates</summary>
 
+- **The install command** picks the Setup for your PC from what Windows runs on, x64 or ARM64, and downloads it
+  from the latest release with that release's `SHA256SUMS.txt`. It runs the Setup silently only when the Setup's
+  SHA-256 matches, then starts Wakeshot. In a PowerShell that runs as administrator it stops and installs nothing:
+  Wakeshot must install and run as you. Every release from v0.1.0 on has `SHA256SUMS.txt`, so you can check a
+  Setup you downloaded yourself too.
 - **winget** picks the Setup for your PC, x64 or ARM64, and runs it silently. That is why Wakeshot first
   starts from the Start menu or at your next sign-in.
 - **On first start**, a notice, "Wakeshot is running", says that its icon may hide under the `^` arrow on the
@@ -50,9 +64,9 @@ starts Wakeshot right away.
 - **Not signed yet.** v1 is not code-signed, so Windows SmartScreen may stop a downloaded Setup with "Windows
   protected your PC". Click **More info**: it shows "App: HaikAsatryan.Wakeshot-win-x64-Setup.exe" (or the ARM64
   name) and "Publisher: Unknown publisher". Then click **Run anyway**. We saw this on 2026-11-05 with a local copy of
-  the Setup that carried Windows' mark for downloaded files; the download from Releases may look different. Signing
-  comes through SignPath Foundation's free program once Wakeshot has users; signed builds then show "SignPath
-  Foundation" as the publisher.
+  the Setup that carried Windows' mark for downloaded files; the download from Releases may look different. The
+  install command skips this warning: a file PowerShell downloads has no such mark. Signing comes through SignPath
+  Foundation's free program once Wakeshot has users; signed builds then show "SignPath Foundation" as the publisher.
 - **Updates.** Wakeshot updates itself, also when winget installed it, so `winget upgrade --all` skips it. More in
   [Updates and privacy](#updates-and-privacy).
 
@@ -562,6 +576,10 @@ power settings back, but a silent Setup does not start the app, so Wakeshot stay
 until you start it from the Start menu. While it is off, nothing keeps the PC awake, also not for that command. If
 winget installed Wakeshot, `winget upgrade --all` skips it, since Wakeshot updates itself. If you installed from
 GitHub, `winget pin add HaikAsatryan.Wakeshot` makes `--all` skip it too (not tested on Wakeshot yet).
+
+**The install command over a running Wakeshot ends Keep awake.** Its Setup ends Wakeshot and any running
+`wakeshot run` wrapper, as above. The command then starts Wakeshot again, so agents hold again, but Keep awake and the
+wrapper's hold are gone.
 
 **An agent not on the list.** `wakeshot run -- <agent>` holds for as long as the agent runs, idle or not; or write a
 hold file.

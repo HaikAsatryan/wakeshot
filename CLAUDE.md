@@ -10,8 +10,9 @@ from the menu), then sleeps as usual, and it can keep a closed laptop working. R
 - `crates/wakeshot-tray`: the tray exe (tray, guard and restore modes). `crates/wakeshot-cli`: the `wakeshot` command.
 - `docs/`: `product.md` (what it does and why), `architecture.md` (the design), `research.md` and `research/` (facts
   and how they were checked), `brand.md`, `hold-files.md`, `agent-hooks.md`.
-- `packaging/`: pack, smoke and end-to-end scripts, winget templates. `site/`: the GitHub Pages page. `media/`: the
-  README pictures and the promo video (Remotion, see `media/README.md`).
+- `packaging/`: pack, smoke, end-to-end and install script tests, winget templates. `site/`: the GitHub Pages page
+  and the install command's script (`install.ps1`). `media/`: the README pictures and the promo video (Remotion, see
+  `media/README.md`).
 
 ## Checks
 
@@ -32,6 +33,8 @@ cargo build --release --workspace --locked --target <t>
   cargo commands only.
 - A change to `crates/wakeshot-windows/src/tray/art.rs` is ported to `media/src/art/heldLight.ts` in the same change;
   `node media/scripts/check-art.mjs` must pass.
+- A change under `site/` must pass `python site/check_page.py site`; one to `site/install.ps1` also
+  `packaging/install-script-test.ps1` in `powershell.exe` and `pwsh`. CI runs both.
 
 ## Rules
 

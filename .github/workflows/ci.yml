@@ -34,6 +34,19 @@ jobs:
         with:
           persist-credentials: false
 
+      # The install command's script (site/install.ps1) in both shells, against a fake release on a local server; it
+      # starts nothing. The Setup it picks must match the runner's CPU (the test reads RUNNER_ARCH). Seconds, so first.
+      - name: Install script test
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/install-script-test.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'install-script-test.ps1 failed in Windows PowerShell 5.1' }
+          pwsh -NoProfile -File packaging/install-script-test.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'install-script-test.ps1 failed in PowerShell 7' }
+
+      # Pages deploys only after a release, so a broken link, or a byte past ASCII in install.ps1, shows here first.
+      - name: Check the page
+        run: python site/check_page.py site
+
       # The image's own stable does not satisfy the pin; this reads rust-toolchain.toml.
       - name: Install the pinned toolchain
         run: rustup toolchain install --no-self-update

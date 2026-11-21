@@ -30,8 +30,10 @@
       <p class="lead">Your PC stays awake while your AI agent works. Then it sleeps as usual, with your own power settings back.</p>
       <p>Keep awake on demand comes in the same menu, so you never need a second tool.</p>
       <!-- if released -->
+      <p>Install it with one line in PowerShell:</p>
+      <pre><code>irm https://haikasatryan.github.io/wakeshot/install.ps1 | iex</code></pre>
       <p class="actions">
-        <a class="button" href="https://github.com/HaikAsatryan/wakeshot/releases/latest/download/HaikAsatryan.Wakeshot-win-x64-Setup.exe">Download for Windows (x64)</a>
+        <a class="button secondary" href="https://github.com/HaikAsatryan/wakeshot/releases/latest/download/HaikAsatryan.Wakeshot-win-x64-Setup.exe">Or download the Setup (x64)</a>
         <a class="button secondary" href="https://github.com/HaikAsatryan/wakeshot#readme">Read the README</a>
       </p>
       <p class="fine">
@@ -199,11 +201,10 @@
       <!-- if not released -->
       <p class="soon"><strong>Not released yet.</strong> The first release is on its way; until then there is nothing to install. This is how it will go.</p>
       <!-- end if -->
-      <!-- if winget -->
-      <p>With winget, in a terminal:</p>
-      <pre><code>winget install HaikAsatryan.Wakeshot</code></pre>
-      <p>Then start Wakeshot once from the Start menu. From then on it starts by itself each time you sign in. Or download the Setup yourself:</p>
-      <!-- end if -->
+      <p>Paste this line into PowerShell, not as administrator:</p>
+      <pre><code>irm https://haikasatryan.github.io/wakeshot/install.ps1 | iex</code></pre>
+      <p>It picks the Setup for your PC, x64 or ARM64, downloads it from the latest release, checks it against the release's <a href="https://github.com/HaikAsatryan/wakeshot/releases/latest/download/SHA256SUMS.txt">SHA-256 list</a>, installs Wakeshot for your user and starts it. To read the script first, run the line without <code>| iex</code>, or download <a href="install.ps1">install.ps1</a>.</p>
+      <p>Or download the Setup yourself:</p>
       <ol>
         <li>Download the Setup for your PC from <a href="https://github.com/HaikAsatryan/wakeshot/releases">Releases</a>:
           <ul>
@@ -214,7 +215,12 @@
         <li>Run it. It installs for your user only and never asks for admin rights. Wakeshot starts right away, and from then on at each sign-in.</li>
         <li>Its icon may hide under the <code>^</code> arrow on the taskbar. The first notice says how to keep it in view.</li>
       </ol>
-      <p><strong>Not signed yet.</strong> v1 is not code-signed, so Windows SmartScreen may stop Setup with "Windows protected your PC". Click <strong>More info</strong>: it names the Setup file and an unknown publisher. Then click <strong>Run anyway</strong>.</p>
+      <!-- if winget -->
+      <p>Or with winget, in a terminal:</p>
+      <pre><code>winget install HaikAsatryan.Wakeshot</code></pre>
+      <p>Then start Wakeshot once from the Start menu. From then on it starts by itself each time you sign in.</p>
+      <!-- end if -->
+      <p><strong>Not signed yet.</strong> v1 is not code-signed, so Windows SmartScreen may stop a downloaded Setup with "Windows protected your PC". Click <strong>More info</strong>: it names the Setup file and an unknown publisher. Then click <strong>Run anyway</strong>. The install command skips this warning: a file PowerShell downloads has no download mark.</p>
       <p><strong>Updates.</strong> Wakeshot updates itself from GitHub Releases, and only while nothing holds, so an update never cuts your work short.</p>
       <p><strong>Uninstall</strong> from Settings &gt; Apps, like any app. It puts your power settings back if a hold was running.</p>
     </section>

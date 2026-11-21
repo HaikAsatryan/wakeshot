@@ -4,9 +4,10 @@ Fails when: an HTML file does not parse into balanced tags; a local link, image 
 the folder; a src or href leaves https://github.com/HaikAsatryan/wakeshot and the page itself; a link into the repo
 names a file the repo lacks, or a #heading its Markdown file lacks (README.md for the repo's own address); an image
 has no alt; the page has a script, an event handler attribute or an embedded frame; any text file holds an em dash
-or an emoji; a colour pair of style.css drops below WCAG 2.2 AA in the light or the dark theme (text 4.5, focus ring
-and button edge 3.0); a share tag (og:, twitter:) points outside the page's Pages address or to a missing file, has
-an image without alt text, or says a title or description other than the page's own.
+or an emoji; a PowerShell script holds anything but ASCII; a colour pair of style.css drops below WCAG 2.2 AA in the
+light or the dark theme (text 4.5, focus ring and button edge 3.0); a share tag (og:, twitter:) points outside the
+page's Pages address or to a missing file, has an image without alt text, or says a title or description other than
+the page's own.
 
 Two kinds of folder. site/ itself (it holds build_page.py): the source, every conditional block in place, and each
 media/<name> resolved where build_page.py takes it from. A folder build_page.py wrote: what goes live. --final is for
@@ -37,7 +38,7 @@ PAGES = "https://haikasatryan.github.io/wakeshot/"
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 URL_ATTRS = {"href", "src", "poster", "action", "formaction", "cite", "data"}
 BANNED_TAGS = {"script", "iframe", "frame", "object", "embed", "applet", "base"}
-TEXT_SUFFIXES = {".html", ".css", ".svg", ".py", ".txt", ".md", ".xml", ".json"}
+TEXT_SUFFIXES = {".html", ".css", ".svg", ".py", ".txt", ".md", ".xml", ".json", ".ps1"}
 # The page must stay plain text: no em dash (the project's writing style), no emoji. The emoji set is the main emoji
 # blocks plus the emoji presentation selector, the joiner and the keycap mark; a plain symbol such as (c) is allowed.
 # Built from code points, so this file passes its own text check.
@@ -291,6 +292,10 @@ def check_text(path, text):
             errors.append(f"{path.name} line {number}: em dash")
         for mark in EMOJI.findall(line):
             errors.append(f"{path.name} line {number}: emoji U+{ord(mark):04X}")
+        # Pages serves a .ps1 as application/octet-stream with no charset, and `irm` in Windows PowerShell 5.1 then
+        # reads each byte as one character, so anything past ASCII reaches `iex` garbled.
+        if path.suffix == ".ps1" and not line.isascii():
+            errors.append(f"{path.name} line {number}: not ASCII")
     return errors
 
 

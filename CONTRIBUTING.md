@@ -38,6 +38,9 @@ cargo build --release --workspace --locked --target <t>
 - CI also tests `wakeshot-core` alone on Linux, which shows it holds no Windows code. When you change the tray art in
   `crates/wakeshot-windows/src/tray/art.rs`, port it to `media/src/art/heldLight.ts` and run
   `node media/scripts/check-art.mjs` (Node 26, no `npm install`): CI fails when the two draw different pixels.
+- A change under `site/` must pass `python site/check_page.py site`. A change to `site/install.ps1`, the install
+  command's script, must also pass `packaging/install-script-test.ps1` in Windows PowerShell 5.1 and PowerShell 7.
+  CI runs both.
 - Never set `RUSTFLAGS`. It replaces the flags in `.cargo/config.toml` and drops the static CRT, so the exes would need
   the Visual C++ runtime.
 - Comments say why, not what. Every `unsafe` block needs a `// SAFETY:` comment right above it that says why it is

@@ -6,10 +6,10 @@
   holds a second copy that goes stale when the video is rendered again.
 - Keeps or drops each conditional block of the page by what is out on GitHub at build time. A block is a line
   "<!-- if released -->" (or "if not released", "if winget", "if not winget"), the lines it holds, and a line
-  "<!-- end if -->"; blocks do not nest. "released": the latest stable release has every Setup file the page links,
-  so the download links work. "winget": winget-pkgs has the package, so "winget install" works. GitHub is asked
-  unless --released and --winget give the answer; any answer but a clear yes or no stops the build, so a passing
-  hiccup never publishes a page that says the wrong thing.
+  "<!-- end if -->"; blocks do not nest. "released": the latest stable release has every file the page links from
+  it (the Setups and SHA256SUMS.txt), so the download links and the install command work. "winget": winget-pkgs has
+  the package, so "winget install" works. GitHub is asked unless --released and --winget give the answer; any answer
+  but a clear yes or no stops the build, so a passing hiccup never publishes a page that says the wrong thing.
 
 Run: python site/build_page.py [--released yes|no] [--winget yes|no] <new or empty output folder>
 GH_TOKEN, when set, signs the GitHub calls (pages.yml sets it; unsigned, GitHub allows 60 calls an hour).
@@ -111,8 +111,8 @@ def ask_github(path):
 
 
 def is_released(downloads):
-    """True when the latest stable release has every Setup file the page links. BuildError when a stable release
-    exists but lacks one: the page would offer a broken download."""
+    """True when the latest stable release has every file the page links from it. BuildError when a stable release
+    exists but lacks one: the page would offer a broken download or an install command that refuses."""
     latest = ask_github(f"/repos/{OWNER_REPO}/releases/latest")
     if latest is None:
         return False

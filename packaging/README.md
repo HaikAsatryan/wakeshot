@@ -8,6 +8,7 @@ How Wakeshot becomes a Velopack release, and how to cut one.
 | `smoke-test.ps1` | Installs a `Setup.exe` silently, checks what it left, uninstalls silently and checks that it is all gone. |
 | `e2e.ps1` | Installs, updates and uninstalls for real on a PC, with a journaled hold on a throwaway plan copy at each step, and checks that the PC is left as it was. Run it unelevated; `Get-Help ./packaging/e2e.ps1` says how. |
 | `e2e-update.ps1` | Runs the update path on a real install of debug builds: an update in a local feed waits while Keep awake holds and applies once it ends; Setup over the install and an uninstall, each during a hold, put the power values back. Run it unelevated; `Get-Help ./packaging/e2e-update.ps1` says how. |
+| `install-script-test.ps1` | Runs the install command's script, `site/install.ps1`, as `irm \| iex` does, against a fake release on a local server, in the PowerShell that runs it. It starts nothing and installs nothing. CI runs it in Windows PowerShell 5.1 and PowerShell 7 on both CPUs. |
 | `../.github/workflows/release.yml` | On a `v*` tag: build, test, pack and smoke-test both CPUs, then publish one GitHub release. By hand: the same as a dry run that uploads nothing. |
 | `winget/` | The winget manifest templates and the script that fills them from a release (`winget/README.md`). |
 
@@ -19,6 +20,10 @@ Release values: pack id `HaikAsatryan.Wakeshot`, title `Wakeshot`, authors `Haik
 - `HaikAsatryan.Wakeshot-<version>-win-<cpu>-full.nupkg`, and `-delta.nupkg` from the second release on
 - `HaikAsatryan.Wakeshot-win-<cpu>-Portable.zip`
 - `releases.win-<cpu>.json`, the index the installed app reads to find updates
+
+And one for both CPUs: `SHA256SUMS.txt`, the SHA-256 of each Setup, portable zip and package in `sha256sum`'s format.
+The install command (`site/install.ps1`) installs nothing without it. Each build job writes its CPU's part,
+`SHA256SUMS-<cpu>.txt`, so a dry run checks it too; the upload job joins the two.
 
 ## Pack on this PC
 
@@ -63,9 +68,9 @@ it moves that folder aside first.
 
    The run fails at once when the tag is not `v` plus the `Cargo.toml` version.
 5. After the run:
-   - The release page shows both `Setup.exe` files, both portable zips, both full packages (and deltas), and
-     `releases.win-x64.json` and `releases.win-arm64.json`. It is published, not a draft, and marked pre-release only
-     for an `-rc` version.
+   - The release page shows both `Setup.exe` files, both portable zips, both full packages (and deltas),
+     `releases.win-x64.json`, `releases.win-arm64.json` and `SHA256SUMS.txt`. It is published, not a draft, and
+     marked pre-release only for an `-rc` version.
    - The release text is empty: write the notes on GitHub, or add `--releaseNotes` to `pack.ps1` once there is a
      notes file per version.
    - For a normal release with `WINGET_SUBMIT` on, the winget job opens the winget-pkgs pull request

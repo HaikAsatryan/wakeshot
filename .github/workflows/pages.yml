@@ -45,9 +45,11 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
-      # The page says only what is true now: the download links once a stable release has the Setup files, "not
-      # released yet" before that, the winget line once winget has the package. build_page.py asks GitHub and stops on
-      # any answer but a clear yes or no. It also adds the media files from media/ and leaves out the repo's own files.
+      # The page says only what is true now: the download links and the install command once a stable release is out,
+      # "not released yet" while there is none, the winget line once winget has the package. build_page.py asks GitHub
+      # and stops on any answer but a clear yes or no, and when the latest stable release lacks a file the page links
+      # from it (a Setup or SHA256SUMS.txt): then the build fails instead of showing a broken link. It also adds the
+      # media files from media/ and leaves out the repo's own files.
       - name: Build the page
         env:
           GH_TOKEN: ${{ github.token }}

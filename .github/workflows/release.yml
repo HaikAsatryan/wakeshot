@@ -152,6 +152,29 @@ jobs:
 
       # SignPath goes here later too: sign Setup.exe after vpk pack; its hash is not in the release feed.
 
+      # This CPU's lines of SHA256SUMS.txt, in sha256sum's format, which the upload job joins; the install command
+      # (site/install.ps1) checks each Setup against it. Here rather than in the upload job, so a dry run checks it too.
+      # Only this version's files: the folder also holds the last release's full package, for the delta. Not the
+      # releases.*.json index: vpk upload writes its own copy of it.
+      - name: Write this CPU's checksums
+        run: |
+          $cpu = '${{ matrix.cpu }}'
+          $names = @(
+            "HaikAsatryan.Wakeshot-win-$cpu-Setup.exe"
+            "HaikAsatryan.Wakeshot-win-$cpu-Portable.zip"
+            "HaikAsatryan.Wakeshot-$env:VERSION-win-$cpu-full.nupkg"
+          )
+          $delta = "HaikAsatryan.Wakeshot-$env:VERSION-win-$cpu-delta.nupkg"
+          if (Test-Path -LiteralPath "release/$delta" -PathType Leaf) { $names += $delta }
+          $lines = foreach ($name in $names) {
+            $path = "release/$name"
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "no $name in release" }
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant(), $name
+          }
+          # LF and no BOM, as sha256sum writes it.
+          [IO.File]::WriteAllText((Join-Path $PWD "release/SHA256SUMS-$cpu.txt"), ($lines -join "`n") + "`n")
+          Get-Content "release/SHA256SUMS-$cpu.txt"
+
       - uses: actions/upload-artifact@v7
         with:
           name: release-win-${{ matrix.cpu }}
@@ -191,11 +214,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dotnet tool install exited with $LASTEXITCODE" }
           "$env:USERPROFILE\.dotnet\tools" >> $env:GITHUB_PATH
 
-      # The first upload creates a draft, which no installed app and no visitor sees; the second adds the other CPU
-      # and publishes, so the release never shows one CPU only. --pre counts only when the release is created.
+      # The build jobs wrote one part per CPU (the "Write this CPU's checksums" step); Get-Content -Raw keeps their LF.
+      - name: Join the checksum file
+        run: |
+          $text = (Get-Content -Raw -LiteralPath release-x64/SHA256SUMS-x64.txt) + (Get-Content -Raw -LiteralPath release-arm64/SHA256SUMS-arm64.txt)
+          [IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), $text)
+          Get-Content SHA256SUMS.txt
+
+      # The first upload creates a draft, which no installed app and no visitor sees. The checksum file joins the draft,
+      # and the second upload adds the other CPU and publishes, so the release never shows one CPU only or no checksum
+      # file. --pre counts only when the release is created. gh finds a draft by its tag, and vpk's --merge keeps an
+      # asset it did not upload (read in gh and in Velopack 1.2.161; not run here yet).
       - name: Upload both CPUs into one release
         env:
           VPK_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
           $tag = "v$env:VERSION"
@@ -203,6 +236,8 @@ jobs:
           $pre = @(if ($env:PRERELEASE -eq 'true') { '--pre' })
           vpk upload github --repoUrl $repo --outputDir release-x64 --channel win-x64 --tag $tag @pre
           if ($LASTEXITCODE -ne 0) { throw "vpk upload win-x64 exited with $LASTEXITCODE" }
+          gh release upload $tag SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload SHA256SUMS.txt exited with $LASTEXITCODE" }
           vpk upload github --repoUrl $repo --outputDir release-arm64 --channel win-arm64 --tag $tag --merge --publish
           if ($LASTEXITCODE -ne 0) { throw "vpk upload win-arm64 exited with $LASTEXITCODE" }
 
