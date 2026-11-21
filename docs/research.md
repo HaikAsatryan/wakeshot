@@ -4215,6 +4215,58 @@ with short notes in section 7.
 - **Not tested:** a sign-in start from the startup task; the Store's own update path; Windows 24H2 (26100); a
   Store-signed package; the alias turned off in Settings.
 
+### Store flavor in the Windows layer: package calls, the journal folder and starts (2026-11-21)
+
+Checked 2026-11-21 by `docs/tasks/p9-flavor-windows.md`: unit tests of `wakeshot-windows` run on the test laptop
+(build 26300) from an unpackaged, elevated test process, plus reads of the `windows` 0.62.2 source. Nothing here ran
+inside a package; the Store build's own run is `p9-store-e2e`'s.
+
+- **No package reads as no package.** `GetCurrentPackageFamilyName` in the test process gave
+  `APPMODEL_ERROR_NO_PACKAGE` (15700), so `package::Flavor::detect()` is the GitHub flavor with no error.
+- **`GetPackagesByPackageFamily` answers.** A well-formed family that no package has: success, count 0. A family of a
+  running packaged process: `ERROR_INSUFFICIENT_BUFFER` (122) on the size query, as the spike saw. A name that is no
+  family name ("no family here", "Haik.Wakeshot"): 87. The empty name: 234 (`ERROR_MORE_DATA`; why, not found). So a
+  bad name is an error, never "not installed".
+- **Another process's family.** `GetPackageFamilyName` on handles opened with `PROCESS_QUERY_LIMITED_INFORMATION`
+  named 40 packaged processes (Start, Settings, Windows Terminal, the Store's PowerShell, Notepad and others), each
+  with a registered family; the test process itself gave 15700. From an unelevated process: not tested.
+- **Restart registration reads back.** `RegisterApplicationRestart("--restarted", 11)`, then
+  `GetApplicationRestartSettings` on the same process: command line `--restarted`, flags 11.
+- **The `wakeshot run` start.** `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY` (0x1) and
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (copies of the three standard handles), from an unpackaged process: the exit codes
+  0, 1, 300 and 0xC000013A passed whole through two processes, and the child's stdout reached the file the middle
+  process had as its stdout. Without inheritance, or with stdout left out of the handle list, nothing reached the file.
+  With the copies in the list but no `STARTF_USESTDHANDLES`, the line still reached the file; how, not verified, so
+  the code keeps the documented flag. Whether the policy changes anything for an unpackaged parent: not verified.
+- **Start through Explorer.** `IShellDispatch2::ShellExecute` on the desktop's shell view (the spike's steps), from
+  the same process, hidden: the child's parent in the system process list was Explorer's pid.
+- **Features.** `IShellBrowser` and `IShellView` are under `Win32_System_Ole`, and the Win32 `VARIANT` needs
+  `Win32_System_Com` and `Win32_System_Ole` (the `windows` 0.62.2 source); `crates/wakeshot-windows` now has
+  `Win32_System_Ole`, with `Cargo.lock` unchanged (`--locked` passed).
+- **Folders.** `std::fs::remove_dir` deleted the empty journal folder, and failed when `journal.json.corrupt` or any
+  other file was in it, quietly, so with one of the codes the clean-up leaves unlogged (2, 3, 145); the folder was
+  there, so 145, `ERROR_DIR_NOT_EMPTY` (the code itself was not printed). A log opened by `LogWriter` (read, write
+  and delete sharing) did not stop `remove_dir_all` of its folder while the handle stayed open; a file held without
+  delete sharing did.
+- **The GitHub uninstaller on this laptop.** `HKCU\...\Uninstall\HaikAsatryan.Wakeshot` has `UninstallString`
+  `"<install folder>\Update.exe" --uninstall` and `QuietUninstallString` with `--silent` added; `Update.exe` is a GUI
+  exe (PE subsystem 2), so Explorer's show flag opens no console for it. Read 2026-11-21.
+- **From the phase file's "Facts checked"** (`docs/phases/09-store.md`, items 2, 6 and 15; the Learn pages were read
+  2026-11-21 by `p9-plan-store`, not again here):
+  - Learn, "Understanding how packaged desktop apps run on Windows" (ms.date 2026-09-30, updated 2026-10-12): on 1903
+    and later, new files and folders a packaged app makes under `AppData\Local`, `Local\Microsoft`, `Roaming` and two
+    more go to a private per-package place, "merged at runtime"; an open tries the private place first, then the real
+    path, and "If the file is opened from the real AppData location, then no virtualization for that file occurs";
+    "File deletes under AppData are allowed if user has permissions"; HKCU writes copy on write to a private place;
+    removal deletes the redirected writes.
+  - Learn, `GetPackagesByPackageFamily` (updated 2025-07-01): "Gets the packages with the specified family name for
+    the current user"; Kernel32, Windows 8 and later.
+  - In the code (re-read 2026-11-21): every v1 agent source is under the profile folder (`.claude`, `.codex`,
+    `.copilot`, `.local\share\opencode`), not under `AppData` (`app/tray_mode.rs`, `watched_sources`), so the Store
+    build's reads of them and OpenCode's `-shm` write are not virtualized. An agent's own folder variable
+    (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `XDG_DATA_HOME`) can point anywhere, `AppData` too; what a
+    packaged read sees there follows the Learn rule above (inference, not tested).
+
 ### Microsoft Store build: rules, account, updates (2026-11-21)
 
 Microsoft docs and a few read-only commands on the test laptop, 2026-11-21; nothing was signed in to or submitted.
