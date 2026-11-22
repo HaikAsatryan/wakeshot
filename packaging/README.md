@@ -9,10 +9,10 @@ How Wakeshot becomes a Velopack release, and how to cut one.
 | `e2e.ps1` | Installs, updates and uninstalls for real on a PC, with a journaled hold on a throwaway plan copy at each step, and checks that the PC is left as it was. Run it unelevated; `Get-Help ./packaging/e2e.ps1` says how. |
 | `e2e-update.ps1` | Runs the update path on a real install of debug builds: an update in a local feed waits while Keep awake holds and applies once it ends; Setup over the install and an uninstall, each during a hold, put the power values back. Run it unelevated; `Get-Help ./packaging/e2e-update.ps1` says how. |
 | `install-script-test.ps1` | Runs the install command's script, `site/install.ps1`, as `irm \| iex` does, against a fake release on a local server, in the PowerShell that runs it. It starts nothing and installs nothing. CI runs it in Windows PowerShell 5.1 and PowerShell 7 on both CPUs. |
-| `../.github/workflows/release.yml` | On a `v*` tag: build, test, pack and smoke-test both CPUs, then publish one GitHub release. By hand: the same as a dry run that uploads nothing. |
+| `../.github/workflows/release.yml` | On a `v*` tag: build, test, pack and smoke-test both CPUs, then publish one GitHub release. The `bundle` job packs the Store bundle and keeps it as the run artifact `store-bundle`; for a stable tag with `STORE_SUBMIT` on, the `store` job sends it to the Microsoft Store (`store/README.md`). By hand: the same as a dry run that uploads and publishes nothing. |
 | `winget/` | The winget manifest templates and the script that fills them from a release (`winget/README.md`). |
 | `msix/` | The Microsoft Store package: the manifest template, the logos and `pack-msix.ps1` ("Store package" below). |
-| `store/` | What goes into Partner Center by hand: the listing text, the certification notes, the screenshots, and `images/` (the listing's 300 x 300 tile). |
+| `store/` | How a release reaches the Microsoft Store, turning that on, and the manual upload (`store/README.md`); and what goes into Partner Center by hand: the listing text, the certification notes, the screenshots, and `images/` (the listing's 300 x 300 tile). |
 
 Release values: pack id `HaikAsatryan.Wakeshot`, title `Wakeshot`, authors `Haik Asatryan`, main exe
 `wakeshot-tray.exe`, channels `win-x64` and `win-arm64`, a Start menu shortcut only. Release files per CPU, with

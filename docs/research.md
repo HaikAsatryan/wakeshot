@@ -4517,6 +4517,20 @@ behavior comes from its source.
   submission" (Learn, commands page), and the CLI changes only packages, price (with `--priceId`) and rollout. So the
   listing, What's new and the publish mode carry over. The publish mode part is an inference: **not verified** in a
   real run.
+- **Changing a draft's publish mode.** `msstore publish` has no option for it. Learn's commands page shows the way to
+  change a draft (its rollout example): `publish --noCommit`, `submission get`, edit, `submission update`,
+  `submission publish`, `submission poll`. In v0.4.4: `submission get` writes the pending submission (else the last
+  published one) to stdout only, while the human lines go to stderr by default (`--output-stream`,
+  `MSSTORE_OUTPUT_STREAM`). The JSON is indented and PascalCase (`UpperCaseNamingPolicy`). No custom encoder is
+  set, so System.Text.Json escapes every non-ASCII character and the text is ASCII only. It holds `FileUploadUrl`, a
+  blob URL with its key. `TargetPublishMode` is `Immediate`, `Manual` or `SpecificDate`, and a new submission has
+  status `PendingCommit` (Learn, "Manage app submissions", updated 2026-03-10, which also lists the 15 statuses).
+  `submission update <id> <payload>` takes inline JSON, a file path, `--payload <file>` or stdin
+  (`PayloadResolver`; inline is limited to 32,767 characters on Windows), reads it into the same `DevCenterSubmission`
+  model and refuses a `Base` or empty `PriceId`. `submission publish` commits the pending submission; `submission
+  poll` waits while it is `CommitStarted` and returns -1 on `CommitFailed`. The default log level is Critical, so
+  logger lines, the upload URL among them, print only with `--verbose`. **Verified** (source and Learn); not run.
+  The `store` job uses this flow, tested only against a fake `msstore`.
 - **CI.** `CI=true` (GitHub sets it) or `TF_BUILD=true` makes the CLI skip every browser launch and its "Press Enter"
   prompt. `msstore reconfigure` asks nothing when the tenant, seller and client IDs and a secret are all given.
   **Verified** (source).

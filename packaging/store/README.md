@@ -26,18 +26,19 @@ Center takes it by hand.
    while the repository variable `STORE_SUBMIT` is `true`. Otherwise it is skipped and the run stays green. A Store
    failure never holds back or undoes the GitHub release.
 4. The job installs the Microsoft Store CLI (`msstore` 0.4.4, through `microsoft/microsoft-store-apppublisher` pinned
-   to the commit of v1.4), turns its telemetry off, signs in with the four secrets below, runs
-   `msstore publish <the bundle> -id 9P150C6R0511`, and prints `msstore submission status 9P150C6R0511`.
-5. The CLI makes a new submission from the last published one and puts the new bundle in place of the old one. The
-   rest is copied as it is: listing, What's new, screenshots, price, markets. Then certification, up to three business
-   days.
+   to the commit of v1.4), turns its telemetry off and signs in with the four secrets below.
+5. `msstore publish <the bundle> -id 9P150C6R0511 --noCommit` makes a draft submission from the last published one,
+   with the new bundle in place of the old one. The rest is copied as it is: listing, What's new, screenshots, price,
+   markets, and the publish mode.
+6. The job sets the draft to go live as soon as it passes certification (`TargetPublishMode` `Immediate`), the way
+   Learn shows for changing a draft: `msstore submission get`, then `msstore submission update` with that one value
+   changed. Only the first submission, made by hand, waits for your **Publish now** click (phase file, M4).
+7. `msstore submission publish` sends the draft in, `msstore submission poll` waits until the Store has taken it, and
+   `msstore submission status` goes into the log. Then certification, up to three business days, and the release goes
+   live by itself.
 
 Things to know:
 
-- The publish mode is copied too (not seen in a real run yet). The first submission publishes by hand (phase file,
-  Question 3), so each release from the job then waits after certification until you select **Publish now** in
-  Partner Center. To let releases go live on their own, choose to publish as soon as the submission passes
-  certification in a submission you make in Partner Center (the label was not seen by us).
 - What's new stays the text of the last submission; the job does not change it. When it matters, change it in a
   submission made in Partner Center.
 - `msstore publish` deletes a pending draft and starts again from the last published submission. Do not leave a draft
@@ -52,6 +53,8 @@ When the `store` job fails:
 | "one retry with --priceId Free" | The Store sent back a base price of `Base` or none, which the CLI refuses to send back. Wakeshot is free, so the job retried once with `Free` | Nothing, if the retry passed |
 | "An earlier Store submission is still in certification or waiting to go live" | The Store takes one submission at a time | Wait until Partner Center shows it published (or select **Publish now**), then rerun the job |
 | "these secrets are not set" | `STORE_SUBMIT` is `true` but a secret is missing | Set it ("Turn it on", step 6), then rerun the job |
+| "The draft with the new bundle stays in Partner Center" | Reading, changing or sending the draft failed; the draft is not in certification | Rerun the job (its upload deletes that draft and starts again), or finish the draft in Partner Center: publish date as soon as it passes certification, then **Submit** |
+| "msstore submission poll exited" | The Store did not take the submission in | Partner Center shows why on the submission's page |
 | anything else | The CLI's own lines above it say why | Fix it and rerun, or use the manual upload below |
 
 To rerun: GitHub > Actions > Release > the run > **Re-run jobs** > **Re-run failed jobs**. Only the failed jobs run
@@ -141,5 +144,6 @@ the age rating.
 4. Remove the old package (the earlier version's bundle) from the list, so only the new bundle is left.
 5. **Store listings** > English > **What's new in this version**: the release notes from the release's GitHub page
    (https://github.com/HaikAsatryan/wakeshot/releases), at most 1500 characters.
-6. Leave the rest as copied. **Submit**. Certification takes up to three business days; if the submission publishes
-   by hand, select **Publish now** when it passes.
+6. **Pricing and availability**: set the publish date so the submission goes live as soon as it passes certification
+   (the copy may carry the first submission's manual publish; the exact label was not seen by us).
+7. Leave the rest as copied. **Submit**. Certification takes up to three business days; then it goes live by itself.
