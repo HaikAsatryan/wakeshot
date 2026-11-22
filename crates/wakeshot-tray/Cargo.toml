@@ -11,14 +11,25 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# One flavor per exe; `main.rs` stops a build with both or neither (`docs/phases/09-store.md`, "How the flavor is made").
+# The libs have no flavor feature: their paths and rules follow the package identity the process has at run time, and a
+# lib feature would unify into both bins of a workspace build.
+[features]
+default = ["github"]
+# The GitHub build: Velopack installs it, updates it and runs its hooks.
+github = ["dep:velopack", "dep:idna_adapter"]
+# The Store build: the Store installs and updates it, so it links no updater for a Store reviewer to flag.
+store = []
+
 [dependencies]
 wakeshot-core.workspace = true
 wakeshot-windows.workspace = true
-# The tray only, and only `velo.rs` names it: it brings over 90 packages and needs clang for ARM64 (`ring`), and the
-# CLI needs none of it.
-velopack.workspace = true
+# The GitHub flavor only, and only `velo.rs` names it: it brings over 90 packages and needs clang for ARM64 (`ring`), and
+# neither the CLI nor the Store exe needs any of it. `Cargo.lock` lists optional packages whatever the features, so both
+# flavors build from the same lock.
+velopack = { workspace = true, optional = true }
 # Never named in code: only the pin matters, it picks the IDNA stub for velopack's `url` (root `Cargo.toml`).
-idna_adapter.workspace = true
+idna_adapter = { workspace = true, optional = true }
 
 # The exe calls Windows only through `wakeshot-windows`, so no feature is added here: feature unification gives it, and
 # its tests, every feature that crate turns on.

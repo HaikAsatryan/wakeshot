@@ -1,4 +1,5 @@
 //! The Velopack wiring, the only file that names the `velopack` crate (architecture section 4, tray startup step 1).
+//! Built in the `github` flavor only: the Store exe links no updater.
 
 use std::ffi::OsString;
 #[cfg(debug_assertions)]
