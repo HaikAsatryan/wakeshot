@@ -40,6 +40,7 @@ use super::art::{self, GlyphColours, Mask};
 use super::theme::{self, Theme, ThemeWatch};
 use super::{Anchor, IconIdentity, MenuView};
 use crate::WinError;
+use crate::package::Flavor;
 
 /// The icon's callback message. The window is this module's own, so any `WM_APP` value is free.
 const WM_TRAY: u32 = WM_APP + 0x10;
@@ -67,7 +68,13 @@ const CLASS: PCWSTR = w!("Wakeshot.TrayIcon");
 /// Windows keeps each one's pinned state apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IconKind {
+    /// The GitHub build's tray.
     Product,
+    /// The Store build's tray. Its own GUID: Windows moves a GUID's entry, and the pin, to each new exe path through a
+    /// package update, and Learn says a GUID used from a second path by an exe of another signer fails, which the
+    /// two builds are while both are installed (`docs/research.md`, "MSIX: startup task, alias, deferred updates,
+    /// restart, bundle and tray icon").
+    StoreProduct,
     DryRun,
     Demo,
 }
@@ -77,8 +84,17 @@ impl IconKind {
     pub const fn guid(self) -> u128 {
         match self {
             IconKind::Product => 0x7db9403e_d4b9_4165_a99e_a69b8ea56744,
+            IconKind::StoreProduct => 0x1403db9d_c481_40ca_b03d_dd7c2a70e8b2,
             IconKind::DryRun => 0xc0d07dcd_dfd4_4a9d_b139_ad1e2ce9f987,
             IconKind::Demo => 0x1e8c66d4_0fa3_4a54_95a1_61bb89b171e9,
+        }
+    }
+
+    /// The real tray's icon for the build that runs; the dry run keeps [`IconKind::DryRun`] in both.
+    pub fn product(flavor: &Flavor) -> Self {
+        match flavor {
+            Flavor::Github => IconKind::Product,
+            Flavor::Store { .. } => IconKind::StoreProduct,
         }
     }
 }
@@ -233,7 +249,7 @@ impl TrayIcon {
     pub fn show(&mut self, view: &TrayView) {
         let tip = match self.shared.kind {
             IconKind::DryRun => text::dry_run(&view.tooltip),
-            IconKind::Product | IconKind::Demo => view.tooltip.clone(),
+            IconKind::Product | IconKind::StoreProduct | IconKind::Demo => view.tooltip.clone(),
         };
         {
             let mut st = self.shared.state.borrow_mut();
@@ -1338,6 +1354,46 @@ mod tests {
         assert_eq!(add.guid, IconKind::DryRun.guid());
         assert_eq!(tray.identity().guid, IconKind::DryRun.guid());
         assert_eq!(tray.identity().hwnd, tray.hwnd.0 as isize);
+    }
+
+    /// The Store build's icon has a GUID of its own, never the GitHub build's (both can be installed), and shows the
+    /// tooltip as the GitHub build does.
+    #[test]
+    fn the_store_build_adds_its_own_guid() {
+        let kinds = [
+            IconKind::Product,
+            IconKind::StoreProduct,
+            IconKind::DryRun,
+            IconKind::Demo,
+        ];
+        for (i, a) in kinds.iter().enumerate() {
+            for b in &kinds[i + 1..] {
+                assert_ne!(a.guid(), b.guid(), "{a:?} and {b:?}");
+            }
+        }
+        // Fixed once shipped: a change would lose every user's pin.
+        assert_eq!(
+            IconKind::StoreProduct.guid(),
+            0x1403db9d_c481_40ca_b03d_dd7c2a70e8b2
+        );
+        assert_eq!(IconKind::product(&Flavor::Github), IconKind::Product);
+        let store = Flavor::Store {
+            family: crate::package::STORE_FAMILY.to_owned(),
+            full_name: "Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0".to_owned(),
+        };
+        assert_eq!(IconKind::product(&store), IconKind::StoreProduct);
+
+        let shell = FakeShell::default();
+        let mut tray = icon(
+            IconKind::StoreProduct,
+            Box::new(Recorder::default()),
+            &shell,
+        );
+        tray.show(&view(IconState::Idle, "Wakeshot\nIdle"));
+        let add = shell.calls.borrow()[0].clone();
+        assert_eq!(add.guid, IconKind::StoreProduct.guid());
+        assert_eq!(add.tip, "Wakeshot\nIdle");
+        assert_eq!(tray.identity().guid, IconKind::StoreProduct.guid());
     }
 
     #[test]

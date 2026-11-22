@@ -1036,6 +1036,27 @@ fn started_is_always_the_cores_first_event() {
     );
 }
 
+/// The Store build's first run with the GitHub build installed: the first-run notice, then the other-copy notice, whose
+/// click is the one that works when two banners come in a row. A second `OtherCopy` in the run shows nothing.
+#[test]
+fn other_copy_comes_after_started_and_its_first_run_notice() {
+    let first_run = Start {
+        first_run: true,
+        ..Start::default()
+    }
+    .into_event();
+    let w = World::new(vec![Event::OtherCopy, first_run.clone()]);
+    assert_eq!(w.fed()[..2], [first_run, Event::OtherCopy]);
+    let queued = w.queue();
+    assert_eq!(
+        notices(&queued),
+        [&Notice::FirstRun, &Notice::OtherCopy],
+        "{queued:?}"
+    );
+    w.post(Event::OtherCopy);
+    assert!(notices(&w.queue()).is_empty());
+}
+
 #[test]
 fn started_locked_updated_gives_no_notice_until_unlocked() {
     let w = World::new(vec![

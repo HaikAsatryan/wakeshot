@@ -1,8 +1,9 @@
 //! Tray startup steps 3 to 7, `Started`, the corrupt journal left by others and the panic hook.
 //!
-//! `tray_mode::run` calls these on the loop (main) thread, in this order: `Boot::new`, `take_tray`, `open_log`,
-//! `install_panic_hook`, `startup_restore`, `try_settings`, `read_config`, `remove_stale_temps`; after the window and
-//! the other threads are up, `started`, then `locked_at_start`. `add_agent_hooks` goes once the window's sink exists;
+//! `tray_mode::run` calls these on the loop (main) thread, in this order: `Boot::new`, `take_tray` (in the Store build,
+//! `take_from_github_tray` when it is taken), `open_log`, `install_panic_hook`, `startup_restore`, `try_settings`,
+//! `read_config`, `remove_stale_temps`; after the window and the other threads are up, `started`, then
+//! `locked_at_start`. `add_agent_hooks` goes once the window's sink exists;
 //! its call in `tray_mode` comes with the source's registration. The mutex locks are not `Send` (only the thread that
 //! took a mutex can release it), so the loop thread takes them and keeps them until the tray exits.
 //!
@@ -12,7 +13,7 @@
 
 use std::io::ErrorKind;
 use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -23,9 +24,12 @@ use wakeshot_core::ownership::io::PlanIo;
 use wakeshot_core::process::{FileTime, Lookup, ProcessRef};
 use wakeshot_core::settings::JournalOwner;
 
+use super::window;
 use crate::WinError;
 use crate::agent_hooks;
+use crate::handover::{self, Handed, QuitOs, Role, TrayWindow};
 use crate::log::{Level, Log, LogWriter, Proc};
+use crate::package::{self, Flavor};
 use crate::power::executor::{PowerExecutor, Startup};
 use crate::power::journal::{FileNet, GuardControl};
 use crate::process::{self, Liveness};
@@ -43,7 +47,7 @@ const JOURNAL_RETRY_MS: u64 = 500;
 /// never holds file content (architecture section 8); the start of the message says what failed.
 const PANIC_TEXT_MAX: usize = 200;
 
-/// What the later startup steps need: the data folder, the mutex names and this tray's identity.
+/// What the later startup steps need: the data folder, the mutex names, this tray's identity and its build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Boot {
     pub dir: DataDir,
@@ -53,6 +57,11 @@ pub struct Boot {
     pub tray: ProcessRef,
     /// This process's session id, for the journal owner.
     pub session: u32,
+    /// The build that runs, from the package identity (`package::Flavor::detect`).
+    pub flavor: Flavor,
+    /// The GitHub build's `config.json`, which a Store tray's first run copies Automatic from; `None` in the GitHub
+    /// build and in a dry run.
+    pub github_config: Option<PathBuf>,
 }
 
 impl Boot {
@@ -65,10 +74,22 @@ impl Boot {
         } else {
             (DataDir::real()?, Names::real())
         };
-        Self::at(dir, names, dry_run)
+        let flavor = Flavor::detect().clone();
+        // The GitHub build's real folder, never its debug override: a packaged process reads it through when it has
+        // no private copy (`docs/phases/09-store.md`, "Where the Store build keeps its files").
+        let github_config = match Role::of(&flavor, dry_run) {
+            Role::Store => Some(store::local_app_data()?.join(r"Wakeshot\config.json")),
+            Role::Github | Role::None => None,
+        };
+        Ok(Self {
+            flavor,
+            github_config,
+            ..Self::at(dir, names, dry_run)?
+        })
     }
 
-    /// Any folder and names: tests use a temp folder and `Names::test`.
+    /// Any folder and names, as the GitHub build: tests use a temp folder and `Names::test`, and set `flavor` and
+    /// `github_config` to try the Store build.
     pub fn at(dir: DataDir, names: Names, dry_run: bool) -> Result<Self, WinError> {
         Ok(Self {
             dir,
@@ -76,7 +97,14 @@ impl Boot {
             dry_run,
             tray: process::current()?,
             session: process::current_session()?,
+            flavor: Flavor::Github,
+            github_config: None,
         })
+    }
+
+    /// What the handover does in this tray.
+    pub fn role(&self) -> Role {
+        Role::of(&self.flavor, self.dry_run)
     }
 
     /// The executor's `me`: every apply writes it as the journal's owner.
@@ -104,8 +132,62 @@ impl TrayLock {
 /// Step 4. `None`: another tray of this session holds it, and the caller exits 0. No wait, so a second start ends at
 /// once. It comes before the log, so two trays that start together never roll the log under each other.
 pub fn take_tray(boot: &Boot) -> Result<Option<TrayLock>, WinError> {
+    take_tray_within(boot, 0)
+}
+
+fn take_tray_within(boot: &Boot, wait_ms: u32) -> Result<Option<TrayLock>, WinError> {
     let mutex = NamedMutex::open(&boot.names.tray)?;
-    Ok(mutex.take(0)?.map(TrayLock))
+    Ok(mutex.take(wait_ms)?.map(TrayLock))
+}
+
+/// Step 4 in the Store build when `take_tray` found the mutex taken: the quit request to a GitHub tray
+/// (`handover::take_from_github_tray`), before this tray holds the mutex for good. `None`: another tray stays, and the
+/// caller exits 0. Its lines go to the log without a roll, as the mutex failure's do: the tray that holds the mutex may
+/// be rolling it.
+pub fn take_from_github_tray(boot: &Boot) -> Result<Option<TrayLock>, WinError> {
+    let log: Box<dyn Log> = match LogWriter::open(&boot.dir.logs(), Proc::Tray) {
+        Ok(writer) => Box::new(writer),
+        Err(_) => Box::new(NoLog),
+    };
+    let os = TrayHandover {
+        boot,
+        find: window::find_tray,
+    };
+    Ok(match handover::take_from_github_tray(&os, &*log)? {
+        Handed::Go(lock) => Some(lock),
+        Handed::Stay => None,
+    })
+}
+
+/// The real [`QuitOs`]: this tray's mutex, the window found by `find`, the other process's package.
+struct TrayHandover<'a> {
+    boot: &'a Boot,
+    /// `window::find_tray` in the tray; tests look for their own class, never a real tray.
+    find: fn() -> Result<Option<TrayWindow>, WinError>,
+}
+
+impl QuitOs for TrayHandover<'_> {
+    type Lock = TrayLock;
+
+    fn take_tray(&self, wait_ms: u32) -> Result<Option<TrayLock>, WinError> {
+        take_tray_within(self.boot, wait_ms)
+    }
+
+    fn find_window(&self) -> Result<Option<TrayWindow>, WinError> {
+        (self.find)()
+    }
+
+    fn process_family(&self, pid: u32) -> Result<Option<String>, WinError> {
+        package::process_family(pid)
+    }
+
+    fn post_close(&self, window: TrayWindow) -> Result<bool, WinError> {
+        window::post_close(window.hwnd)
+    }
+
+    fn pause(&self, ms: u64) {
+        thread::sleep(Duration::from_millis(ms));
+    }
 }
 
 /// `Global\Wakeshot.Settings` (or its dry-run name), held: this tray may change power settings.
@@ -243,13 +325,21 @@ fn retry_unread<P: PlanIo, G: GuardControl>(
 }
 
 /// `config.json` at start, and whether this is the first run. `first_run` only for a missing file: the core then shows
-/// the first-run notice and writes the default. A newer file is kept for the version that wrote it, and a bad or
-/// unreadable one is left for the user to see; each means the default (Automatic on) for this run, and a log line.
+/// the first-run notice and writes the config this gives, the default, or in the Store build Automatic as the GitHub
+/// build's `config.json` has it (`handover::first_run_config`, read only). A newer file is kept for the version that
+/// wrote it, and a bad or unreadable one is left for the user to see; each means the default (Automatic on) for this
+/// run, and a log line.
 pub fn read_config(boot: &Boot, log: &dyn Log) -> (Config, bool) {
     let warn = |text: &str| log.line(Level::Warn, AREA, text);
     let bytes = match store::read_whole(&boot.dir.file(DataFile::Config)) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return (Config::default(), true),
+        Ok(None) => {
+            let config = match &boot.github_config {
+                Some(github) => handover::first_run_config(store::read_whole(github), log),
+                None => Config::default(),
+            };
+            return (config, true);
+        }
         Err(e) => {
             warn(&format!(
                 "config.json does not read: {} failed with {}; the default (Automatic on) for this run",
@@ -481,14 +571,19 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
     use std::time::Instant;
 
+    use wakeshot_core::event::SessionChange;
     use wakeshot_core::files::{JournalFile, JournalFileEntry, JournalKey};
     use wakeshot_core::ownership::fake::{FakePlans, SetBy};
     use wakeshot_core::process::Alive;
     use wakeshot_core::settings::{Guid, Journal, JournalEntry, PlanValues, SettingKey};
+    use wakeshot_core::view::MenuCommand;
+    use windows::core::{PCWSTR, w};
 
     use super::*;
+    use crate::app::{Flow, LoopHandler};
     use crate::log::MemoryLog;
     use crate::power::journal::NoGuard;
     use crate::process::FakeLiveness;
@@ -697,6 +792,10 @@ mod tests {
                 session: process::current_session().unwrap(),
             }
         );
+        // The test exe has no package: the GitHub build, which copies no config; a dry run hands nothing over.
+        assert_eq!(real.flavor, Flavor::Github);
+        assert_eq!((real.role(), dry.role()), (Role::Github, Role::None));
+        assert_eq!((real.github_config, dry.github_config), (None, None));
     }
 
     /// `take` on the thread that holds a mutex succeeds again (Windows counts per owning thread), so the second tray
@@ -805,6 +904,167 @@ mod tests {
         let unread = lines(&log);
         assert_eq!(unread.len(), 1, "{unread:?}");
         assert!(unread[0].2.contains("does not read"), "{unread:?}");
+    }
+
+    fn store_flavor() -> Flavor {
+        Flavor::Store {
+            family: package::STORE_FAMILY.to_owned(),
+            full_name: "Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0".to_owned(),
+        }
+    }
+
+    /// A Store build's boot whose GitHub config sits in `github\config.json` of the test folder.
+    fn store_boot(tag: &str) -> (TempDir, Boot, PathBuf) {
+        let (dir, boot) = boot(tag);
+        let github_dir = dir.0.join("github");
+        fs::create_dir(&github_dir).unwrap();
+        let github = github_dir.join("config.json");
+        let boot = Boot {
+            flavor: store_flavor(),
+            github_config: Some(github.clone()),
+            ..boot
+        };
+        (dir, boot, github)
+    }
+
+    /// The Store build's first run takes Automatic from the GitHub build's config.json and only reads it: the core
+    /// writes the Store build's own file (`WriteConfig`), never this step.
+    #[test]
+    fn a_store_first_run_copies_automatic_from_the_github_config_read_only() {
+        let (dir, boot, github) = store_boot("config-store-copy");
+        let bytes = b"{ \"version\": 1, \"automatic\": false }";
+        fs::write(&github, bytes).unwrap();
+        let log = MemoryLog::default();
+
+        assert_eq!(read_config(&boot, &log), (Config::new(false), true));
+        assert_eq!(fs::read(&github).unwrap(), bytes);
+        assert_eq!(names_in(&dir.0.join("github")), ["config.json"]);
+        assert!(!boot.dir.file(DataFile::Config).exists());
+        assert!(
+            lines(&log)
+                .iter()
+                .any(|(_, _, t)| t.contains("Automatic off copied")),
+            "{:?}",
+            lines(&log)
+        );
+
+        // Its own config, once there, wins: the GitHub file is not read again.
+        fs::write(
+            boot.dir.file(DataFile::Config),
+            b"{ \"version\": 1, \"automatic\": true }",
+        )
+        .unwrap();
+        assert_eq!(read_config(&boot, &log), (Config::new(true), false));
+        assert_eq!(fs::read(&github).unwrap(), bytes);
+    }
+
+    /// A newer, bad or missing GitHub config gives the default; it is still the Store build's first run.
+    #[test]
+    fn a_store_first_run_without_a_usable_github_config_takes_the_default() {
+        let (dir, boot, github) = store_boot("config-store-default");
+        for bytes in [
+            &b"{ \"version\": 2, \"automatic\": false }"[..],
+            b"{ \"version\": 1, \"automatic\": \"no\" }",
+        ] {
+            fs::write(&github, bytes).unwrap();
+            let log = MemoryLog::default();
+            assert_eq!(read_config(&boot, &log), (Config::default(), true));
+            assert_eq!(fs::read(&github).unwrap(), bytes, "never rewritten");
+        }
+        fs::remove_file(&github).unwrap();
+        let log = MemoryLog::default();
+        assert_eq!(read_config(&boot, &log), (Config::default(), true));
+        assert!(names_in(&dir.0.join("github")).is_empty(), "nothing made");
+    }
+
+    /// The GitHub build has no GitHub config to copy: a file at that place is never read.
+    #[test]
+    fn a_github_first_run_copies_nothing() {
+        let (_dir, store, github) = store_boot("config-github-first");
+        fs::write(&github, b"{ \"version\": 1, \"automatic\": false }").unwrap();
+        let boot = Boot {
+            flavor: Flavor::Github,
+            github_config: None,
+            ..store
+        };
+        assert_eq!(
+            read_config(&boot, &MemoryLog::default()),
+            (Config::default(), true)
+        );
+    }
+
+    /// A test loop window that quits on `WM_CLOSE`, as every tray takes it.
+    struct QuitOnClose;
+
+    impl LoopHandler for QuitOnClose {
+        fn event(&self, event: Event) -> Flow {
+            if event == Event::Menu(MenuCommand::Quit) {
+                Flow::Quit
+            } else {
+                Flow::Go
+            }
+        }
+
+        fn session(&self, _: SessionChange) -> Flow {
+            Flow::Go
+        }
+
+        fn timer(&self) -> Flow {
+            Flow::Go
+        }
+
+        fn next_timer_ms(&self) -> u32 {
+            60_000
+        }
+    }
+
+    fn handover_class() -> PCWSTR {
+        w!("Wakeshot.Loop.Test.Handover")
+    }
+
+    /// The quit request on real objects with test names: this unpackaged test process plays the GitHub tray, with a
+    /// test tray mutex and a loop window of a test class on another thread. The Store side finds it, sees no package,
+    /// asks it to quit and takes the mutex after it. No real tray, mutex or class is touched.
+    #[test]
+    fn the_quit_request_closes_a_github_tray_and_takes_its_mutex() {
+        let (_dir, boot) = boot("handover");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let holder_boot = boot.clone();
+        let holder = thread::spawn(move || {
+            let lock = take_tray(&holder_boot)
+                .unwrap()
+                .expect("the GitHub side takes the mutex");
+            let loop_window = window::LoopWindow::with_class(handover_class()).unwrap();
+            ready_tx.send(()).unwrap();
+            let result = loop_window.run(&QuitOnClose);
+            // As a tray's: the mutex goes last, after the loop.
+            drop(lock);
+            result
+        });
+        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            take_tray(&boot).unwrap().is_none(),
+            "the GitHub side holds it"
+        );
+
+        let os = TrayHandover {
+            boot: &boot,
+            find: || window::find_class(handover_class()),
+        };
+        let log = MemoryLog::default();
+        let handed = handover::take_from_github_tray(&os, &log).unwrap();
+
+        assert!(matches!(handed, Handed::Go(_)), "{handed:?}");
+        assert_eq!(holder.join().unwrap(), Ok(()));
+        let asked = format!(
+            "a GitHub tray runs (pid {}): asked it to quit",
+            std::process::id()
+        );
+        assert!(
+            lines(&log).iter().any(|(_, _, t)| t.contains(&asked)),
+            "{:?}",
+            lines(&log)
+        );
     }
 
     #[test]

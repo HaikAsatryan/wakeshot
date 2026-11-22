@@ -1,4 +1,5 @@
-//! The loop window: the hidden top-level window, the message pump, the one timer, `WindowSink` and `ask_quit`.
+//! The loop window: the hidden top-level window, the message pump, the one timer, `WindowSink`, `ask_quit`, and the
+//! find and post the Store tray's handover uses on another tray's window.
 //!
 //! `WindowSink` is the real `EventSink`; the window calls `LoopHandler`. The pump takes the handler shared: a nested
 //! pump calls the handler again while an outer call runs, and only shared references make that sound (the
@@ -22,15 +23,16 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetMessageW, GetWindowLongPtrW, KillTimer, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW,
+    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
 use super::{Flow, LoopHandler};
 use crate::WinError;
+use crate::handover::TrayWindow;
 use crate::session;
 use crate::sink::EventSink;
 
@@ -241,7 +243,8 @@ impl LoopWindow {
         Self::with_class(class(dry_run))
     }
 
-    fn with_class(class: PCWSTR) -> Result<LoopWindow, WinError> {
+    /// Any class: tests use their own, so a test window never meets a real tray or a tool's `ask_quit`.
+    pub(crate) fn with_class(class: PCWSTR) -> Result<LoopWindow, WinError> {
         // SAFETY: plain call; `None` names this exe.
         let module =
             unsafe { GetModuleHandleW(None) }.map_err(|e| win_error("GetModuleHandleW", &e))?;
@@ -438,7 +441,22 @@ pub fn ask_quit(dry_run: bool) -> Result<bool, WinError> {
 }
 
 fn ask_quit_class(class: PCWSTR) -> Result<bool, WinError> {
-    // SAFETY: plain calls. `FindWindowW` searches this desktop only, so it never finds another session's window.
+    match find_class(class)? {
+        Some(window) => post_close(window.hwnd),
+        None => Ok(false),
+    }
+}
+
+/// The real tray's loop window in this session (`Wakeshot.Loop`, never the dry run's), with its process, for the
+/// Store tray's handover. `None`: no such window.
+pub(crate) fn find_tray() -> Result<Option<TrayWindow>, WinError> {
+    find_class(class(false))
+}
+
+/// The first window of `class` on this desktop and its process. `FindWindowW` searches this desktop only, so it never
+/// finds another session's window.
+pub(crate) fn find_class(class: PCWSTR) -> Result<Option<TrayWindow>, WinError> {
+    // SAFETY: plain calls; the class name is a live, NUL-terminated string.
     let found = unsafe {
         SetLastError(ERROR_SUCCESS);
         FindWindowW(class, PCWSTR::null())
@@ -448,16 +466,34 @@ fn ask_quit_class(class: PCWSTR) -> Result<bool, WinError> {
         Err(e) => {
             let error = win_error("FindWindowW", &e);
             return if error.code == ERROR_SUCCESS.0 {
-                Ok(false)
+                Ok(None)
             } else {
                 Err(error)
             };
         }
     };
+    let mut pid = 0u32;
+    // SAFETY: plain call; Windows checks the handle, and `pid` is a live local.
+    if unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) } == 0 {
+        let error = last_error("GetWindowThreadProcessId");
+        // The window went between the find and the read.
+        return if error.code == ERROR_INVALID_WINDOW_HANDLE.0 {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(Some(TrayWindow {
+        hwnd: hwnd.0 as isize,
+        pid,
+    }))
+}
+
+/// Posts `WM_CLOSE` to a window found by [`find_class`]. `false`: the window went between the find and the post.
+pub(crate) fn post_close(hwnd: isize) -> Result<bool, WinError> {
     // SAFETY: plain call; Windows checks the handle.
-    match unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+    match unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
         Ok(()) => Ok(true),
-        // The window went between the find and the post.
         Err(e) if WIN32_ERROR::from_error(&e) == Some(ERROR_INVALID_WINDOW_HANDLE) => Ok(false),
         Err(e) => Err(win_error("PostMessageW", &e)),
     }
@@ -1164,6 +1200,27 @@ mod tests {
         assert!(!is_window(hwnd));
         assert_eq!(ask_quit_class(class()), Ok(false), "after the window went");
         assert_eq!(ask_quit_class(w!("Wakeshot.Loop.Test.Nobody")), Ok(false));
+    }
+
+    /// The handover finds a tray's window with the process that made it, and the find and the post say "gone" once
+    /// the window went.
+    #[test]
+    fn find_class_gives_the_window_and_its_process() {
+        fn class() -> PCWSTR {
+            w!("Wakeshot.Loop.Test.FindClass")
+        }
+        assert_eq!(find_class(class()), Ok(None), "before any window");
+        let running = start_with(class, |_| {}, quit_on_menu_quit, far_timer);
+
+        let found = find_class(class()).unwrap().expect("the window is found");
+        assert_eq!(found.hwnd, running.hwnd);
+        assert_eq!(found.pid, std::process::id());
+        assert_eq!(post_close(found.hwnd), Ok(true));
+        let done = running.finish();
+
+        assert_eq!(events(&done.records), [quit_event()]);
+        assert_eq!(find_class(class()), Ok(None), "after the window went");
+        assert_eq!(post_close(found.hwnd), Ok(false));
     }
 
     #[test]

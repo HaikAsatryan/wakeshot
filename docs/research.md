@@ -4267,6 +4267,35 @@ inside a package; the Store build's own run is `p9-store-e2e`'s.
     (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `XDG_DATA_HOME`) can point anywhere, `AppData` too; what a
     packaged read sees there follows the Learn rule above (inference, not tested).
 
+### Two builds on one PC: the handover in the tray (2026-11-22)
+
+Checked 2026-11-22 by `docs/tasks/p9-handover.md`: unit tests of `wakeshot-windows` on the test laptop (build 26300)
+from an unpackaged, elevated test process, with test mutex names, a test window class and a scratch registry key.
+Nothing here ran inside a package, touched the installed tray, read the real uninstall key or opened the Store app;
+the live run is `p9-handover-e2e`'s.
+
+- **A tray's window names its process.** `FindWindowW` on a test-class loop window, then `GetWindowThreadProcessId`,
+  gave this process's pid. After the window went, `FindWindowW` found none and `PostMessageW(WM_CLOSE)` to the old
+  handle failed with 1400, which the code reads as "gone".
+- **The quit request end to end, on test names.** One thread held a test tray mutex and ran a loop window of a test
+  class; `handover::take_from_github_tray` with the real calls found the window, read no package for the process
+  (15700, this unpackaged test process plays the GitHub tray), posted `WM_CLOSE`, which the loop took as Quit, and
+  took the mutex once that thread let it go.
+- **`RegGetValueW` with `RRF_RT_REG_SZ` under `HKCU`.** A missing key and a missing value both gave 2
+  (`ERROR_FILE_NOT_FOUND`), read as "not installed"; a value of over 600 characters read whole after the size query; a
+  `REG_DWORD` in its place gave 1630 (`ERROR_UNSUPPORTED_TYPE`), never text.
+- **Explorer's path.** `GetSystemWindowsDirectoryW` plus `explorer.exe` names a file that exists.
+- **Velopack's silent flag** is the documented global `-s, --silent`, and its `QuietUninstallString` is the
+  `UninstallString` plus `--silent` (`docs/research/distribution.md`, section 1, and "The GitHub uninstaller on this
+  laptop" above), so the click runs the command with `--silent` added unless it has it.
+- **Two banners in a row.** Only the later banner's click works ("Balloon on Windows 11", "Pair"), so the tray feeds
+  `OtherCopy` after `Started` and its first-run notice.
+- **Not verified:** that `explorer.exe shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App` started by a GitHub tray
+  starts the Store tray (the install command does the same; no Store package was installed here); how long a GitHub
+  tray takes from `WM_CLOSE` to letting its mutex go (the code waits 20 s); how long a starting tray takes to make
+  its window at sign-in (the code looks for 10 s); `OpenProcess` and `PostMessageW` from a Medium Store tray to an
+  elevated GitHub tray (UIPI should refuse the post; the code then exits and logs).
+
 ### Microsoft Store build: rules, account, updates (2026-11-21)
 
 Microsoft docs and a few read-only commands on the test laptop, 2026-11-21; nothing was signed in to or submitted.
@@ -4368,6 +4397,49 @@ release.
 - **Not verified:** that `Get-Process` shows the `WindowsApps` path of a packaged full-trust process to an unpackaged
   Medium shell (the script's "it runs" check for the Store build relies on it), and that a start through `explorer.exe
   shell:AppsFolder\<family>!App` counts as the first launch that turns on the startup task.
+
+### MSIX package logos, listing images and the pack script (2026-11-22)
+
+For `packaging/msix/` and `packaging/store/images/` (`docs/tasks/p9-msix-package.md`). Learn read 2026-11-21 UTC
+(2026-11-22 local); the rest seen on the test laptop (Windows 11 26H2, build 26300.9974; Windows SDK 10.0.26100.9457).
+
+- **App icon files** ("Construct your Windows app's icon", ms.date 2026-07-21, updated 2026-08-05): the manifest's
+  `Square44x44Logo` and `Square150x150Logo` are base names; the files carry qualifiers. Target sizes for the app list
+  icon: 16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96 and 256, each in three forms, plain, `_altform-unplated`
+  (dark theme) and `_altform-lightunplated` (light theme): "Separate files for all three theme variations ... are
+  required, even if the icon is the same. If you do not provide these files, your icon will appear on a system icon
+  plate". Scale table at 100, 125, 150, 200, 250, 300 and 400%: `Square44x44Logo` 44, 55, 66, 88, 110, 132, 176;
+  `Square150x150Logo` 150, 188, 225, 300, 375, 450, 600; `StoreLogo` 50, 63, 75, 100, 125, 150, 200. The file lists
+  name scale-100, 125, 150, 200 and 400. "Windows 11 does not use the tile assets, but currently at minimum the Medium
+  tile assets at 100% are required to publish to the Microsoft Store"; the package logo (`StoreLogo`) at those scales
+  is "required to publish". **Read.**
+- **Listing images** ("App screenshots, images, and trailers for MSIX app", ms.date 2025-01-24, updated
+  2026-08-24): the 1:1 app tile icon, 300 x 300 PNG, is "strongly recommended", and "the Store will prioritize this
+  image over the one included in your app package". The 2:3 poster art and the 1:1 box art (1080 or 2160 square) are
+  for games: "This does not apply to apps". This replaces "1:1 box art required" in `research/launch.md` section 3.
+  **Read.**
+- **resources.pri** ("Generating MSIX package components", updated 2026-04-15): qualified asset names need a PRI file,
+  made with `makepri createconfig /cf priconfig.xml /dq en-US` and `makepri new /pr <folder> /cf <config>`. The page
+  says makepri has no ARM version; the SDK on the test laptop has `bin\10.0.26100.0\arm64\makepri.exe` and
+  `makeappx.exe`. **Read**, and the ARM64 tools **seen**.
+- **Logo file size**: Visual Studio's packaging refuses a manifest logo over 204,800 bytes (error APPX3207; a Microsoft
+  Q&A thread and an Intel forum post, found by web search); the old Windows 8 tile page gives the same 200 KB. No
+  current MSIX page states it, and whether makeappx or the Store checks it was not tried. **Not verified.** The largest
+  Wakeshot logo is 108,015 bytes; a golden test keeps each under the limit.
+- **The real package, packed** (`packaging/msix/pack-msix.ps1`, version 1.0.0, the default-feature exes): makepri
+  "Successfully Completed" with 6 named resources and 60 candidates; makeappx
+  pack and bundle with no warning line. x64 package 2,692,097 bytes, ARM64 2,553,273, bundle 5,247,332. `makeappx
+  unbundle` and `unpack` gave the manifests back with the exact identity, `1.0.0.0`, `MinVersion` 10.0.26100.0, the
+  startup task, the alias, `defer` and only `runFullTrust`. makeappx also packs `0.1.0.0`; Learn's rule that the first
+  number cannot be 0 is the Store's (section "Other things that could block a Store build" of
+  `research/distribution.md`). Not installed. **Tested.**
+- **makepri output**: written as UTF-16 when its output goes to a pipe (PowerShell reads it as UTF-8 with a NUL after
+  each letter); makeappx writes plain text. **Seen.**
+- **Deleting a test certificate with its key**: in PowerShell 7 and in Windows PowerShell 5.1, `Get-ChildItem
+  Cert:\CurrentUser\My | Where-Object Thumbprint -eq $t | Remove-Item -DeleteKey` fails with "A parameter cannot be
+  found that matches parameter name 'DeleteKey'" and leaves the certificate. `Remove-Item -Path
+  Cert:\CurrentUser\My\<thumbprint> -DeleteKey` works in PowerShell 7: the certificate and its key file under
+  `%APPDATA%\Microsoft\Crypto\Keys` were gone. **Tested.**
 
 ### Velopack checks for Wakeshot
 

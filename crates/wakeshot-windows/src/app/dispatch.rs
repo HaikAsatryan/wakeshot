@@ -462,14 +462,17 @@ impl<R: LoopRunners> Dispatcher<R> {
     }
 }
 
-/// Where an event of `first` goes (`event.rs`, "The core may rely on").
+/// Where an event of `first` goes (`event.rs`, "The core may rely on"). `OtherCopy` comes last, after `Started` and
+/// its first-run notice: of two banners in a row only the later one's click works (research, "Balloon on Windows
+/// 11", "Pair"), and the click is what the other-copy notice is for.
 fn first_rank(event: &Event) -> u8 {
     match event {
         Event::Started { .. } => 0,
         Event::Session(SessionChange::Locked) => 1,
         Event::JournalCorrupt => 2,
         Event::Updated { .. } => 3,
-        _ => 4,
+        Event::OtherCopy => 4,
+        _ => 5,
     }
 }
 

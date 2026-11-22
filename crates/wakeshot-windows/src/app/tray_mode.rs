@@ -1,7 +1,9 @@
 //! The composition root: the real objects, thread starts, startup and shutdown order, `RealRunners`.
 //!
-//! `run` follows architecture section 4, "Tray startup", steps 3 to 8: the data folder, the tray mutex, the log and
-//! the panic hook, the startup restore before any other thread starts, the settings mutex, then in `serve`:
+//! `run` follows architecture section 4, "Tray startup", steps 3 to 8: the data folder, the tray mutex (the Store build
+//! asks a GitHub tray that holds it to quit, `handover`), the log and the panic hook, the startup restore before any
+//! other thread starts (then a GitHub tray hands over to an installed Store build and exits), the settings mutex, then
+//! in `serve`:
 //!
 //! 1. The loop window, the menu, the tray icon, the notifier, the sound player and the session and power
 //!    notifications, all on the loop thread.
@@ -52,10 +54,12 @@ use super::{Ack, Flow, LoopHandler};
 use crate::WinError;
 use crate::clock::{self, SystemClock};
 use crate::diagnostics;
+use crate::handover::{self, Launch, RealLaunch, Role};
 use crate::io_queue::IoQueue;
 use crate::localtime::SystemZone;
 use crate::log::{self, Level, Log, LogWriter, Proc};
 use crate::notify::BalloonNotifier;
+use crate::package::{self, Flavor, STORE_FAMILY};
 use crate::power::executor::PowerExecutor;
 use crate::power::hibernate::{
     DryRunHibernate, HibernateDeps, Win32Hibernate, run_hibernate, run_sleep_check,
@@ -134,8 +138,12 @@ pub fn run(dry_run: bool, updates: Updates) -> ExitCode {
     let Ok(boot) = Boot::new(dry_run) else {
         return ExitCode::from(EXIT_FAILED);
     };
-    // Step 4.
-    let tray_lock = match startup::take_tray(&boot) {
+    // Step 4. The Store build asks a GitHub tray that holds the mutex to quit, and takes the mutex after it.
+    let taken = match startup::take_tray(&boot) {
+        Ok(None) if boot.role() == Role::Store => startup::take_from_github_tray(&boot),
+        other => other,
+    };
+    let tray_lock = match taken {
         Ok(Some(lock)) => lock,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
@@ -172,10 +180,24 @@ pub fn run(dry_run: bool, updates: Updates) -> ExitCode {
     let liveness: Arc<dyn Liveness> = Arc::new(SystemLiveness);
     // The dry run drops `updates` even if given: run from an installed copy, an apply would end that copy's real tray
     // and run its hooks, which write the real Run value and Path.
-    let code = if dry_run {
+    let ended = if dry_run {
         dry_run_tray(&boot, &log, liveness)
     } else {
         real_tray(&boot, &log, liveness, updates)
+    };
+    let code = match ended {
+        Ended::Code(code) => code,
+        Ended::Yield => {
+            // The mutex goes before the open, so the Store tray that opens can take it.
+            handover::hand_over_to_store(
+                tray_lock,
+                handover::explorer_exe(),
+                &RealLaunch(&boot.flavor),
+                &*log,
+            );
+            log.line(Level::Info, AREA, "Wakeshot ends with code 0");
+            return ExitCode::SUCCESS;
+        }
     };
     log.line(
         Level::Info,
@@ -184,6 +206,14 @@ pub fn run(dry_run: bool, updates: Updates) -> ExitCode {
     );
     drop(tray_lock);
     ExitCode::from(code)
+}
+
+/// How `serve` ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Code(u8),
+    /// The GitHub build found the Store build installed after its startup restore: the tray hands over to it.
+    Yield,
 }
 
 /// The start header: one line per fact of this PC (`diagnostics::machine_facts`), area `start`, so the rest of the log
@@ -199,21 +229,23 @@ fn log_start_header(log: &dyn Log) {
 }
 
 /// Every Windows object that writes, locks or hibernates comes in a real and a dry-run form (architecture section 4,
-/// "Tray startup" step 3).
+/// "Tray startup" step 3); the icon and the handover also follow the build that runs.
 struct Picks {
     requests: Box<dyn RequestApi>,
     locker: Box<dyn Locker>,
     hibernate: Arc<dyn HibernateDeps>,
     icon: IconKind,
+    role: Role,
 }
 
 impl Picks {
-    fn real() -> Self {
+    fn real(flavor: &Flavor) -> Self {
         Self {
             requests: Box::new(PowerRequests::new()),
             locker: Box::new(Win32Locker),
             hibernate: Arc::new(Win32Hibernate),
-            icon: IconKind::Product,
+            icon: IconKind::product(flavor),
+            role: Role::of(flavor, false),
         }
     }
 
@@ -223,12 +255,29 @@ impl Picks {
             locker: Box::new(DryRunLocker::new(Arc::clone(log))),
             hibernate: Arc::new(DryRunHibernate::new(Arc::clone(log))),
             icon: IconKind::DryRun,
+            role: Role::None,
         }
     }
 }
 
+/// The line that says how this tray gets updates; `None` when the update thread's start says it.
+fn updates_line(flavor: &Flavor, feed: bool) -> Option<&'static str> {
+    match (flavor, feed) {
+        (Flavor::Store { .. }, _) => Some("the Microsoft Store updates Wakeshot"),
+        (Flavor::Github, false) => {
+            Some("Wakeshot is not installed, so it does not check for updates")
+        }
+        (Flavor::Github, true) => None,
+    }
+}
+
 /// The real executor: plan writes, RunOnce and a guard; updates when installed.
-fn real_tray(boot: &Boot, log: &Arc<dyn Log>, liveness: Arc<dyn Liveness>, updates: Updates) -> u8 {
+fn real_tray(
+    boot: &Boot,
+    log: &Arc<dyn Log>,
+    liveness: Arc<dyn Liveness>,
+    updates: Updates,
+) -> Ended {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -236,7 +285,7 @@ fn real_tray(boot: &Boot, log: &Arc<dyn Log>, liveness: Arc<dyn Liveness>, updat
                 "the tray exe path does not read ({e}), so no guard or RunOnce value could name it; the tray stops"
             );
             log.line(Level::Error, AREA, &text);
-            return EXIT_FAILED;
+            return Ended::Code(EXIT_FAILED);
         }
     };
     let guard = TrayGuard::new(exe.clone(), boot.tray, Arc::clone(log));
@@ -256,18 +305,21 @@ fn real_tray(boot: &Boot, log: &Arc<dyn Log>, liveness: Arc<dyn Liveness>, updat
         Arc::clone(&liveness),
         Arc::clone(log),
     );
-    if updates.feed.is_none() {
-        log.line(
-            Level::Info,
-            AREA,
-            "Wakeshot is not installed, so it does not check for updates",
-        );
+    if let Some(text) = updates_line(&boot.flavor, updates.feed.is_some()) {
+        log.line(Level::Info, AREA, text);
     }
-    serve(boot, log, liveness, executor, Picks::real(), updates)
+    serve(
+        boot,
+        log,
+        liveness,
+        executor,
+        Picks::real(&boot.flavor),
+        updates,
+    )
 }
 
 /// The dry run: real reads, logged writes, its own journal, no RunOnce and no guard.
-fn dry_run_tray(boot: &Boot, log: &Arc<dyn Log>, liveness: Arc<dyn Liveness>) -> u8 {
+fn dry_run_tray(boot: &Boot, log: &Arc<dyn Log>, liveness: Arc<dyn Liveness>) -> Ended {
     let executor = PowerExecutor::new(
         DryRunPower::new(Win32Power::new(Arc::clone(log)), Arc::clone(log)),
         FileNet::dry_run(boot.dir.clone(), Arc::clone(log)),
@@ -287,7 +339,8 @@ fn dry_run_tray(boot: &Boot, log: &Arc<dyn Log>, liveness: Arc<dyn Liveness>) ->
     )
 }
 
-/// Steps 6 to 8 for either executor. Returns the exit code.
+/// Steps 6 to 8 for either executor. Returns the exit code, or `Yield` for a GitHub tray that hands over to the Store
+/// build right after its own startup restore.
 fn serve<P, G>(
     boot: &Boot,
     log: &Arc<dyn Log>,
@@ -295,13 +348,19 @@ fn serve<P, G>(
     mut executor: PowerExecutor<P, FileNet<G>>,
     picks: Picks,
     updates: Updates,
-) -> u8
+) -> Ended
 where
     P: PlanIo + Send + 'static,
     G: GuardControl + Send + 'static,
 {
     // Step 6, before any other thread starts.
     let restored = startup::startup_restore(&mut executor, &**log);
+    // Before step 7 and the window: a tray that yields leaves no settings owner and no icon behind.
+    if picks.role == Role::Github
+        && handover::store_installed(package::family_registered(STORE_FAMILY), &**log)
+    {
+        return Ended::Yield;
+    }
     // Step 7.
     let mut settings = Settings::new(boot.names.settings.clone());
     if let Some((level, text)) = settings.try_take() {
@@ -313,19 +372,19 @@ where
     // Step 8.
     let window = match LoopWindow::new(boot.dry_run) {
         Ok(window) => window,
-        Err(e) => return fatal(&**log, "the loop window", e),
+        Err(e) => return Ended::Code(fatal(&**log, "the loop window", e)),
     };
     let sink: Arc<dyn EventSink> = window.sink();
     let io = Arc::new(IoQueue::new());
     let loop_log: Arc<dyn Log> = Arc::new(QueuedLog(Arc::clone(&io)));
     let mut menu = match OwnerDrawnMenu::new(Arc::clone(&sink)) {
         Ok(menu) => menu,
-        Err(e) => return fatal(&**log, "the menu window", e),
+        Err(e) => return Ended::Code(fatal(&**log, "the menu window", e)),
     };
     menu.on_note(menu_notes(Arc::clone(&loop_log)));
     let mut icon = match TrayIcon::new(picks.icon, Box::new(menu)) {
         Ok(icon) => icon,
-        Err(e) => return fatal(&**log, "the tray icon window", e),
+        Err(e) => return Ended::Code(fatal(&**log, "the tray icon window", e)),
     };
     let notifier = Arc::new(BalloonNotifier::new(icon.identity()).with_log(Arc::clone(log)));
     icon.on_note(icon_notes(
@@ -360,7 +419,7 @@ where
         Arc::clone(log),
     ) {
         Ok(watch) => watch,
-        Err(e) => return fatal(&**log, "the watch thread", e),
+        Err(e) => return Ended::Code(fatal(&**log, "the watch thread", e)),
     };
     // Not fatal: without updates the tray still does all its work.
     let updater = Updater::start(updates.feed, Arc::clone(&sink), log, Arc::clone(&loop_log));
@@ -371,11 +430,14 @@ where
     }
     let owner = settings.held();
     let started = startup::started(boot, config.clone(), first_run, &restored, owner, &**log);
+    let other_copy = picks.role == Role::Store
+        && handover::github_installed(handover::read_uninstall_command(), &**log);
     let first = first_events(
         started,
         startup::locked_at_start(&**log),
         restored.corrupt,
         updates.restarted,
+        other_copy,
     );
     let ack = Ack::new();
     let runners = RealRunners {
@@ -422,7 +484,7 @@ where
             // Nothing was applied: applies run only on that thread. The rest goes in the shutdown order.
             let code = fatal(&**log, "the IO thread", e);
             dispatcher.into_runners().shut_down();
-            return code;
+            return Ended::Code(code);
         }
     };
 
@@ -448,16 +510,18 @@ where
     // update thread first.
     io_thread.finish(FINISH_MS);
     dispatcher.into_runners().shut_down();
-    code
+    Ended::Code(code)
 }
 
 /// The events `Dispatcher::new` feeds before any other, in the order `event.rs` promises the core: `Started`, then
-/// `Session(Locked)`, `JournalCorrupt` and `Updated`, each only when it applies. The dispatcher sorts them again.
+/// `Session(Locked)`, `JournalCorrupt` and `Updated`, then `OtherCopy` (the Store build found the GitHub build
+/// installed), each only when it applies. The dispatcher sorts them again.
 fn first_events(
     started: Event,
     locked: bool,
     corrupt: bool,
     updated: Option<String>,
+    other_copy: bool,
 ) -> Vec<Event> {
     let mut first = vec![started];
     if locked {
@@ -467,6 +531,9 @@ fn first_events(
         first.push(Event::JournalCorrupt);
     }
     first.extend(updated.map(|version| Event::Updated { version }));
+    if other_copy {
+        first.push(Event::OtherCopy);
+    }
     first
 }
 
@@ -693,22 +760,66 @@ fn menu_notes(log: Arc<dyn Log>) -> menu::NoteHook {
     })
 }
 
-/// What a balloon click opens, and how the log names it (never the path, which holds the user's name).
-fn click_target(click: NoticeClick, log_file: &Path) -> Option<(OsString, &'static str)> {
-    match click {
-        NoticeClick::Nothing => None,
-        NoticeClick::OpenLog => Some((log_file.as_os_str().to_owned(), "the log")),
-        NoticeClick::OpenTaskbarSettings => {
-            Some((OsString::from(TASKBAR_SETTINGS), "taskbar settings"))
+/// What a balloon click does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClickAction {
+    /// Opens the target with its default app; the text names it in the log (never the path, which holds the user's
+    /// name).
+    Open(OsString, &'static str),
+    /// Runs the GitHub build's uninstaller (`handover::remove_github`), outside the package.
+    RemoveGithub,
+}
+
+impl ClickAction {
+    fn what(&self) -> &'static str {
+        match self {
+            Self::Open(_, what) => what,
+            Self::RemoveGithub => "the GitHub build's uninstaller",
         }
-        // No tray sends `Notice::OtherCopy` yet; the handover work wires the uninstaller here, which needs a start
-        // outside the package, not an open.
-        NoticeClick::RemoveOtherCopy => None,
     }
 }
 
-/// The balloon click hook, on the loop thread. The open runs on a short thread of its own, which logs the result:
-/// `open_with_default_app` can wait 10 s for the shell, and the loop never waits.
+/// What a balloon click does.
+fn click_target(click: NoticeClick, log_file: &Path) -> Option<ClickAction> {
+    match click {
+        NoticeClick::Nothing => None,
+        NoticeClick::OpenLog => Some(ClickAction::Open(
+            log_file.as_os_str().to_owned(),
+            "the log",
+        )),
+        NoticeClick::OpenTaskbarSettings => Some(ClickAction::Open(
+            OsString::from(TASKBAR_SETTINGS),
+            "taskbar settings",
+        )),
+        NoticeClick::RemoveOtherCopy => Some(ClickAction::RemoveGithub),
+    }
+}
+
+/// The GitHub build's uninstall command: `handover::read_uninstall_command` in the tray, a fixed answer in tests.
+type ReadCommand = fn() -> Result<Option<String>, WinError>;
+
+/// Runs a click's action and logs the result, on the click's own thread. The uninstall command is read again here, so
+/// a GitHub update or removal since the start is seen.
+fn run_click(action: ClickAction, launch: &dyn Launch, read_command: ReadCommand, log: &dyn Log) {
+    match action {
+        ClickAction::Open(target, what) => match launch.open(&target) {
+            Ok(()) => log.line(Level::Info, AREA, &format!("notice click opened {what}")),
+            Err(e) => {
+                let text = format!(
+                    "notice click: {what} not opened: {} failed with {}",
+                    e.call, e.code
+                );
+                log.line(Level::Warn, AREA, &text);
+            }
+        },
+        ClickAction::RemoveGithub => {
+            handover::remove_github(read_command(), launch, log);
+        }
+    }
+}
+
+/// The balloon click hook, on the loop thread. The action runs on a short thread of its own, which logs the result:
+/// `open_with_default_app` and a start through Explorer can each wait 10 s for the shell, and the loop never waits.
 fn balloon_click(
     notifier: Arc<BalloonNotifier>,
     log_file: PathBuf,
@@ -716,23 +827,21 @@ fn balloon_click(
     loop_log: Arc<dyn Log>,
 ) -> Box<dyn FnMut()> {
     Box::new(move || {
-        let Some((target, what)) = click_target(notifier.take_click(), &log_file) else {
+        let Some(action) = click_target(notifier.take_click(), &log_file) else {
             return;
         };
+        let what = action.what();
         let thread_log = Arc::clone(&log);
         let spawned = thread::Builder::new()
             .name("wakeshot-open".to_owned())
-            .spawn(move || match shell::open_with_default_app(&target) {
-                Ok(()) => {
-                    thread_log.line(Level::Info, AREA, &format!("notice click opened {what}"))
-                }
-                Err(e) => {
-                    let text = format!(
-                        "notice click: {what} not opened: {} failed with {}",
-                        e.call, e.code
-                    );
-                    thread_log.line(Level::Warn, AREA, &text);
-                }
+            .spawn(move || {
+                let launch = RealLaunch(Flavor::detect());
+                run_click(
+                    action,
+                    &launch,
+                    handover::read_uninstall_command,
+                    &*thread_log,
+                );
             });
         if let Err(e) = spawned {
             let text = format!("notice click: {what} not opened, no thread: {e}");
@@ -1722,11 +1831,11 @@ mod tests {
         };
         let v = || Some("1.1.0".to_owned());
         assert_eq!(
-            first_events(started.clone(), false, false, v()),
+            first_events(started.clone(), false, false, v(), false),
             [started.clone(), updated.clone()]
         );
         assert_eq!(
-            first_events(started.clone(), true, false, v()),
+            first_events(started.clone(), true, false, v(), false),
             [
                 started.clone(),
                 Event::Session(SessionChange::Locked),
@@ -1734,11 +1843,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            first_events(started.clone(), false, true, v()),
+            first_events(started.clone(), false, true, v(), false),
             [started.clone(), Event::JournalCorrupt, updated.clone()]
         );
         assert_eq!(
-            first_events(started.clone(), true, true, v()),
+            first_events(started.clone(), true, true, v(), false),
             [
                 started.clone(),
                 Event::Session(SessionChange::Locked),
@@ -1747,10 +1856,51 @@ mod tests {
             ]
         );
         assert_eq!(
-            first_events(started.clone(), false, false, None),
+            first_events(started.clone(), false, false, None, false),
             [started],
             "no restart, no Updated"
         );
+    }
+
+    /// The Store build that found the GitHub build installed tells the core among the first events, after `Started`.
+    #[test]
+    fn other_copy_is_among_the_first_events_after_started() {
+        let started = Start::default().into_event();
+        assert_eq!(
+            first_events(started.clone(), false, false, None, true),
+            [started.clone(), Event::OtherCopy]
+        );
+        assert_eq!(
+            first_events(started.clone(), true, true, None, true),
+            [
+                started,
+                Event::Session(SessionChange::Locked),
+                Event::JournalCorrupt,
+                Event::OtherCopy
+            ]
+        );
+    }
+
+    #[test]
+    fn the_updates_line_names_the_build() {
+        let store = Flavor::Store {
+            family: STORE_FAMILY.to_owned(),
+            full_name: "Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0".to_owned(),
+        };
+        assert_eq!(
+            updates_line(&store, false),
+            Some("the Microsoft Store updates Wakeshot")
+        );
+        assert_eq!(
+            updates_line(&store, true),
+            Some("the Microsoft Store updates Wakeshot")
+        );
+        assert_eq!(
+            updates_line(&Flavor::Github, false),
+            Some("Wakeshot is not installed, so it does not check for updates")
+        );
+        // The update thread's start says it when installed.
+        assert_eq!(updates_line(&Flavor::Github, true), None);
     }
 
     #[test]
@@ -2170,18 +2320,102 @@ mod tests {
     }
 
     #[test]
-    fn balloon_clicks_open_the_log_or_taskbar_settings() {
+    fn balloon_clicks_open_the_log_or_taskbar_settings_or_remove_the_github_build() {
         let log_file = Path::new(r"C:\data\logs\wakeshot.log");
         assert_eq!(click_target(NoticeClick::Nothing, log_file), None);
         assert_eq!(
             click_target(NoticeClick::OpenLog, log_file),
-            Some((OsString::from(r"C:\data\logs\wakeshot.log"), "the log"))
+            Some(ClickAction::Open(
+                OsString::from(r"C:\data\logs\wakeshot.log"),
+                "the log"
+            ))
         );
         assert_eq!(
             click_target(NoticeClick::OpenTaskbarSettings, log_file),
-            Some((OsString::from("ms-settings:taskbar"), "taskbar settings"))
+            Some(ClickAction::Open(
+                OsString::from("ms-settings:taskbar"),
+                "taskbar settings"
+            ))
         );
-        assert_eq!(click_target(NoticeClick::RemoveOtherCopy, log_file), None);
+        assert_eq!(
+            click_target(NoticeClick::RemoveOtherCopy, log_file),
+            Some(ClickAction::RemoveGithub)
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Launched {
+        Start(PathBuf, OsString),
+        Open(OsString),
+    }
+
+    #[derive(Default)]
+    struct FakeLaunch(Mutex<Vec<Launched>>);
+
+    impl Launch for FakeLaunch {
+        fn start_outside(
+            &self,
+            exe: &Path,
+            args: &std::ffi::OsStr,
+        ) -> Result<crate::process::Started, WinError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Launched::Start(exe.to_path_buf(), args.to_owned()));
+            Ok(crate::process::Started::ByExplorer)
+        }
+
+        fn open(&self, target: &std::ffi::OsStr) -> Result<(), WinError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Launched::Open(target.to_owned()));
+            Ok(())
+        }
+    }
+
+    /// The other-copy notice's click starts the uninstall command the key holds when clicked; an open click opens.
+    #[test]
+    fn the_other_copy_click_starts_the_uninstaller_the_key_names() {
+        fn command() -> Result<Option<String>, WinError> {
+            Ok(Some(r#""C:\gh\Update.exe" --uninstall"#.to_owned()))
+        }
+        fn no_read() -> Result<Option<String>, WinError> {
+            panic!("an open click reads no key")
+        }
+        let launch = FakeLaunch::default();
+        let log = MemoryLog::default();
+        run_click(ClickAction::RemoveGithub, &launch, command, &log);
+        run_click(
+            ClickAction::Open(OsString::from("ms-settings:taskbar"), "taskbar settings"),
+            &launch,
+            no_read,
+            &log,
+        );
+        assert_eq!(
+            *launch.0.lock().unwrap(),
+            [
+                Launched::Start(
+                    PathBuf::from(r"C:\gh\Update.exe"),
+                    OsString::from("--uninstall --silent")
+                ),
+                Launched::Open(OsString::from("ms-settings:taskbar")),
+            ]
+        );
+        assert_eq!(
+            lines(&log),
+            [
+                (
+                    Level::Info,
+                    "notice click: the GitHub build's uninstaller started through Explorer"
+                        .to_owned()
+                ),
+                (
+                    Level::Info,
+                    "notice click opened taskbar settings".to_owned()
+                ),
+            ]
+        );
     }
 
     #[test]
