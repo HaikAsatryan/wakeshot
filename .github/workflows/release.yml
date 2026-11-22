@@ -2,8 +2,9 @@ name: Release
 
 # A pushed v* tag builds, tests, packs and smoke-tests both CPUs, then publishes them as one GitHub release. A version
 # with a pre-release part (v0.1.0-rc.1) becomes a GitHub pre-release, which Velopack's GitHub feed skips unless the app
-# asks for pre-releases, and which never goes to winget. A manual run is a dry run: the same build, pack and smoke
-# test, and nothing is uploaded. packaging/README.md says how to cut a release.
+# asks for pre-releases, and which never goes to winget or the Store. Every run also packs the Microsoft Store bundle
+# and keeps it as the run artifact store-bundle. A manual run is a dry run: the same build, pack, smoke test and
+# bundle, and nothing is uploaded or published. packaging/README.md says how to cut a release.
 on:
   push:
     tags: ['v*']
@@ -104,8 +105,16 @@ jobs:
       - name: Release build
         run: cargo build --release --workspace --locked --target ${{ matrix.target }}
 
-      # The same check as ci.yml: the exes must run on a PC without the Visual C++ runtime. The pwsh wrapper checks
-      # only the last exit code, so each failure throws.
+      # The Microsoft Store flavor (docs/phases/09-store.md): the tray without Velopack, and the command, in a folder
+      # of their own, target/store, so they never mix with the exes Velopack packs. Both flavors at once fail on
+      # purpose, so never --all-features. Built here rather than after the pack, so the check below covers all four.
+      - name: Store release build
+        run: >-
+          cargo build --release --locked --target ${{ matrix.target }} --target-dir target/store
+          -p wakeshot-tray -p wakeshot-cli --no-default-features --features wakeshot-tray/store
+
+      # The same check as ci.yml, on both flavors: the exes must run on a PC without the Visual C++ runtime. The pwsh
+      # wrapper checks only the last exit code, so each failure throws.
       - name: Check the exes need no Visual C++ runtime
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -115,13 +124,16 @@ jobs:
           $dumpbin = $all | Where-Object { $_ -like "*\$hostDir\*" } | Select-Object -First 1
           if (-not $dumpbin) { $dumpbin = $all | Select-Object -First 1 }
           if (-not $dumpbin) { throw 'dumpbin.exe not found' }
-          foreach ($exe in 'wakeshot.exe', 'wakeshot-tray.exe') {
-            $out = & $dumpbin /nologo /dependents "target/${{ matrix.target }}/release/$exe"
-            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $exe" }
-            $out
-            if (-not ($out -match 'Image has the following dependencies')) { throw "no import list for $exe" }
-            $crt = $out -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt-'
-            if ($crt) { throw "$exe imports the Visual C++ runtime: $($crt.Trim() -join ', ')" }
+          foreach ($dir in 'target', 'target/store') {
+            foreach ($exe in 'wakeshot.exe', 'wakeshot-tray.exe') {
+              $path = "$dir/${{ matrix.target }}/release/$exe"
+              $out = & $dumpbin /nologo /dependents $path
+              if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $path" }
+              $out
+              if (-not ($out -match 'Image has the following dependencies')) { throw "no import list for $path" }
+              $crt = $out -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt-'
+              if ($crt) { throw "$path imports the Visual C++ runtime: $($crt.Trim() -join ', ')" }
+            }
           }
 
       # v1 ships unsigned. SignPath goes here later: sign wakeshot-tray.exe and wakeshot.exe before vpk pack, because
@@ -182,8 +194,70 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # Not in release/: the upload job hands that folder to vpk, and the Store exes must never become release assets.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: store-exes-win-${{ matrix.cpu }}
+          path: |
+            target/store/${{ matrix.target }}/release/wakeshot.exe
+            target/store/${{ matrix.target }}/release/wakeshot-tray.exe
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Smoke test
         run: ./packaging/smoke-test.ps1 -Setup release/HaikAsatryan.Wakeshot-win-${{ matrix.cpu }}-Setup.exe -Version $env:VERSION
+
+  # The Microsoft Store package: one .msix per CPU and the bundle of both, which Partner Center takes and the Store
+  # signs. Both CPUs pack on one x64 runner: packing reads the exes and never runs them, and only this image is known
+  # to carry the SDK tools. The bundle is kept as the run artifact store-bundle, never as a release asset: it is
+  # unsigned, so no user could install it. Runs on a dry run too. The GitHub release does not wait for it.
+  bundle:
+    name: Pack the Store bundle
+    needs: [version, build]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: store-exes-win-x64
+          path: store-exes-x64
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: store-exes-win-arm64
+          path: store-exes-arm64
+
+      # pack-msix.ps1 ends with `exit 1` on any failure, which ends only the script, so each call is checked.
+      - name: Pack one .msix per CPU
+        run: |
+          foreach ($cpu in 'x64', 'arm64') {
+            ./packaging/msix/pack-msix.ps1 -Version $env:VERSION -Cpu $cpu -ExeDir "store-exes-$cpu" -OutDir "msix-$cpu"
+            if ($LASTEXITCODE -ne 0) { throw "pack-msix.ps1 -Cpu $cpu exited with $LASTEXITCODE" }
+          }
+
+      - name: Bundle both
+        run: |
+          $packages = foreach ($cpu in 'x64', 'arm64') {
+            $found = @(Get-ChildItem -LiteralPath "msix-$cpu" -Filter '*.msix' -File)
+            if ($found.Count -ne 1) { throw "msix-$cpu holds $($found.Count) .msix files, not 1" }
+            $found[0].FullName
+          }
+          ./packaging/msix/pack-msix.ps1 -Version $env:VERSION -Bundle $packages -OutDir store-bundle
+          if ($LASTEXITCODE -ne 0) { throw "pack-msix.ps1 -Bundle exited with $LASTEXITCODE" }
+
+      # 90 days, so the manual fallback (packaging/store/README.md) can still take a release's bundle long after it.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: store-bundle
+          path: store-bundle/*.msixbundle
+          if-no-files-found: error
+          retention-days: 90
 
   # The only job that can write to the repository, and only for a pushed tag.
   upload:
@@ -277,3 +351,85 @@ jobs:
         run: |
           & $env:WINGETCREATE submit --prtitle "New version: HaikAsatryan.Wakeshot version $env:VERSION" --no-open winget-manifest
           if ($LASTEXITCODE -ne 0) { throw "wingetcreate submit exited with $LASTEXITCODE" }
+
+  # Sends the Store bundle to Microsoft Store for a stable release, through the msstore CLI. The first submission goes
+  # in by hand in Partner Center (Microsoft requires it, with the age rating); once it is live, the maintainer adds the
+  # four STORE_* secrets and sets the repository variable STORE_SUBMIT to true. Until then this job is skipped. It runs
+  # after the GitHub release is published, so a Store failure never holds back or undoes that release.
+  # packaging/store/README.md has the details and the manual fallback.
+  store:
+    name: Publish to Microsoft Store
+    needs: [version, upload, bundle]
+    if: needs.version.outputs.prerelease == 'false' && vars.STORE_SUBMIT == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # Wakeshot's Store ID in Partner Center (docs/phases/09-store.md); public.
+      STORE_APP_ID: 9P150C6R0511
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: store-bundle
+          path: store-bundle
+
+      # The action only puts msstore on PATH. By default it takes the newest CLI, with no hash check, so the CLI
+      # version is pinned too; --priceId below is in the source of 0.4.4, not of 0.4.0.
+      - name: Install the Microsoft Store CLI
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+        with:
+          version: v0.4.4
+
+      # First, so no later command sends usage data.
+      - name: Turn off the CLI's telemetry
+        run: |
+          msstore settings --enableTelemetry false
+          if ($LASTEXITCODE -ne 0) { throw "msstore settings exited with $LASTEXITCODE" }
+
+      # The only step that sees the secrets. msstore keeps them on this throwaway runner for the steps below.
+      - name: Sign the CLI in to Partner Center
+        env:
+          STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID }}
+          STORE_SELLER_ID: ${{ secrets.STORE_SELLER_ID }}
+          STORE_CLIENT_ID: ${{ secrets.STORE_CLIENT_ID }}
+          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
+        run: |
+          $missing = @('STORE_TENANT_ID', 'STORE_SELLER_ID', 'STORE_CLIENT_ID', 'STORE_CLIENT_SECRET' |
+              Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
+          if ($missing) { throw "STORE_SUBMIT is true, but these secrets are not set: $($missing -join ', ') (packaging/store/README.md)" }
+          msstore reconfigure --tenantId $env:STORE_TENANT_ID --sellerId $env:STORE_SELLER_ID --clientId $env:STORE_CLIENT_ID --clientSecret $env:STORE_CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) { throw "msstore reconfigure exited with $LASTEXITCODE" }
+
+      # The bundle goes as it is. In msstore 0.4.4 the package is the path argument (.msix, .msixbundle or
+      # .msixupload), and the CLI zips it for the upload itself; -i is a folder option, whatever Learn says. The old
+      # package of the same type is marked for deletion, so the submission keeps one bundle, the new one.
+      - name: Publish the bundle
+        run: |
+          $bundle = @(Get-ChildItem -LiteralPath store-bundle -Filter '*.msixbundle' -File)
+          if ($bundle.Count -ne 1) { throw "store-bundle holds $($bundle.Count) .msixbundle files, not 1" }
+          # Shows msstore's lines as they come and keeps them for the checks below.
+          function Invoke-Msstore([string[]] $MsstoreArgs) {
+            $lines = @(& msstore @MsstoreArgs 2>&1 | ForEach-Object { $line = "$_"; Write-Host $line; $line })
+            [pscustomobject] @{ Code = $LASTEXITCODE; Text = $lines -join "`n" }
+          }
+          $publish = @('publish', $bundle[0].FullName, '-id', $env:STORE_APP_ID)
+          $run = Invoke-Msstore $publish
+          # msstore stops when the Store sends back a base price of Base or none, rather than risk making a paid app
+          # free. Wakeshot is free, so Free is its true price: one retry says so.
+          if ($run.Code -ne 0 -and $run.Text -match "preserve (this|the) product's price") {
+            Write-Host 'The Store sent back no base price the CLI can return. Wakeshot is free: one retry with --priceId Free.'
+            $run = Invoke-Msstore ($publish + @('--priceId', 'Free'))
+          }
+          if ($run.Code -ne 0) {
+            # The Store takes one submission at a time, and one in certification or waiting to go live cannot be
+            # replaced; that is the likely cause.
+            $status = Invoke-Msstore @('submission', 'status', $env:STORE_APP_ID)
+            if ($status.Text -match 'Submission Status = (CommitStarted|PreProcessing|Certification|Release|PendingPublication|Publishing)\b') {
+              throw "An earlier Store submission is still in certification or waiting to go live (status $($Matches[1])). Rerun this job once Partner Center shows it published."
+            }
+            throw "msstore publish exited with $($run.Code); the lines above say why. packaging/store/README.md has the manual fallback."
+          }
+
+      # For the log only: the publish has already succeeded, so a failed read must not turn the run red.
+      - name: Submission status
+        continue-on-error: true
+        run: msstore submission status $env:STORE_APP_ID

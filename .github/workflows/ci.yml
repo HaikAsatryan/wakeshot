@@ -75,8 +75,30 @@ jobs:
       - name: Clippy as shipped
         run: cargo clippy --workspace --locked --target ${{ matrix.target }} -- -D warnings
 
+      # The Microsoft Store flavor of the tray (docs/phases/09-store.md): `store` instead of the default `github`, which
+      # links Velopack. The workspace runs check only the default flavor, and both features at once fail on purpose,
+      # so never --all-features. No clang needed on ARM64: only Velopack's tree builds `ring`.
+      - name: Clippy, Store flavor
+        run: cargo clippy -p wakeshot-tray --no-default-features --features store --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+
+      - name: Clippy as shipped, Store flavor
+        run: cargo clippy -p wakeshot-tray --no-default-features --features store --locked --target ${{ matrix.target }} -- -D warnings
+
+      # A Store reviewer must find no updater in the Store exe. cargo tree's default edges take in dev and build
+      # dependencies too, so Velopack coming back by any path fails here.
+      - name: The Store tray has no Velopack
+        run: |
+          $tree = @(cargo tree -p wakeshot-tray --no-default-features --features store --locked --target ${{ matrix.target }} --prefix none)
+          if ($LASTEXITCODE -ne 0) { throw "cargo tree exited with $LASTEXITCODE" }
+          $hits = @($tree | Where-Object { $_ -match '^velopack\b' } | Sort-Object -Unique)
+          if ($hits) { throw "the Store tray depends on Velopack: $($hits -join ', ')" }
+          Write-Host "no velopack in $($tree.Count) lines of the Store tray's tree"
+
       - name: Test
         run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Test, Store flavor
+        run: cargo test -p wakeshot-tray --no-default-features --features store --locked --target ${{ matrix.target }}
 
       # No --all-targets here: the exes must be built without `test-support`, which only dev-dependencies turn on.
       - name: Release build

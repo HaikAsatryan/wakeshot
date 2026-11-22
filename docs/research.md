@@ -4477,6 +4477,63 @@ For `packaging/msix/` and `packaging/store/images/` (`docs/tasks/p9-msix-package
   Cert:\CurrentUser\My\<thumbprint> -DeleteKey` works in PowerShell 7: the certificate and its key file under
   `%APPDATA%\Microsoft\Crypto\Keys` were gone. **Tested.**
 
+### Publishing to the Store from CI: the msstore CLI, its action, the runners (2026-11-22)
+
+For `.github/workflows/release.yml` (`docs/tasks/p9-release-store.md`). Read 2026-11-22 with `gh api` on the public
+repos (source at the tags named) and on Learn. The CLI was never downloaded or run here, so everything about its
+behavior comes from its source.
+
+- **The action** `microsoft/microsoft-store-apppublisher`: releases v1 (2023-03-21), v1.1, v1.2, v1.3 and v1.4
+  (2026-07-21). v1.4 is a lightweight tag on commit `cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0`. Its `action.yml` has
+  one input, `version`, default `latest`, and runs on node24. `src/msstoreconfigurator.ts` downloads
+  `https://github.com/microsoft/msstore-cli/releases/<latest/download | download/<version>>/MSStoreCLI-win-<arch>.zip`,
+  unzips it into `%USERPROFILE%\<user>\msstorecli` and adds that to `PATH`, with no hash check. **Verified** (source).
+- **msstore-cli releases**: the newest is v0.4.4 (2026-11-02); each release has a zip and a `.sha256.txt` per
+  platform. **Verified** (`gh api`).
+- **`-i` is a folder, not the package.** In the source of v0.3.0, v0.3.9, v0.4.0 and v0.4.4, `msstore publish`'s `-i`
+  is `--inputDirectory` (a `DirectoryInfo`; a path that is not a folder fails with "Input directory does not exist.").
+  Learn's "Microsoft Store Developer CLI (preview) Commands (MSIX)" (ms.date 2026-10-05) calls it `-i, --inputFile`,
+  "The path to the '.msix' or '.msixupload' file", which does not match the code. The package goes as the
+  `pathOrUrl` argument, as in Learn's GitHub Actions example (`msstore publish '<path>/package.msix' -id <id>`, page
+  ms.date 2026-08-30). Other options in v0.4.4: `-id/--appId`, `-nc/--noCommit`, `-f/--flightId`,
+  `-prp/--packageRolloutPercentage`, `-pid/--priceId`, `-ut/--uploadTimeout` (default 100 s). `--priceId` is in
+  v0.4.4 and not in v0.4.0. **Verified** (source); not run.
+- **A bundle goes as it is.** `MSIXProjectPublisher` (v0.4.4) takes a `pathOrUrl` whose extension is `.msix`,
+  `.msixbundle` or `.msixupload` (ordinal compare, so lower case). It copies that one file into a folder, zips the
+  folder as `Upload.zip` (the submission API's upload) and marks the first existing package with the same extension
+  `PendingDelete`. So `Wakeshot_<v>_x64_arm64.msixbundle` needs no `.msixupload` around it, and replaces the earlier
+  bundle in the submission. It refuses a first submission ("We don't support first submission loose MSIX files").
+  **Verified** (source); not run.
+- **Price.** Without `--priceId`, a submission whose `Pricing.PriceId` is `Base` or empty stops the publish: the CLI
+  prints "Could not preserve this product's price.", logs "Cannot preserve the product's price: ...", deletes the
+  submission it made and returns -1. `--priceId Free` replaces the price. Learn's commands page says the same.
+  **Verified** (source and Learn).
+- **A pending submission.** When the app has a published submission and a pending one, publish deletes the pending
+  one first and fails (-1) when that delete fails. What the Store answers for a submission in certification or waiting
+  for its Publish click was **not verified**; the workflow reads `msstore submission status` after a failure.
+  `submission status` prints `Submission Status = <status>` for the pending submission, else the last published one.
+  **Verified** (source).
+- **Copied from the last published submission.** The publish makes its submission "from the last published
+  submission" (Learn, commands page), and the CLI changes only packages, price (with `--priceId`) and rollout. So the
+  listing, What's new and the publish mode carry over. The publish mode part is an inference: **not verified** in a
+  real run.
+- **CI.** `CI=true` (GitHub sets it) or `TF_BUILD=true` makes the CLI skip every browser launch and its "Press Enter"
+  prompt. `msstore reconfigure` asks nothing when the tenant, seller and client IDs and a secret are all given.
+  **Verified** (source).
+- **Telemetry.** The CLI builds its telemetry client before a command runs, on when unset; so `msstore settings
+  --enableTelemetry false` still sends that one command's event, and later commands send none. **Verified** (source);
+  not run.
+- **Runners.** `actions/runner-images` Windows 2025 readme (image 20261116.335.1, `windows-latest`): Windows SDK
+  10.0.26100.0, PowerShell 7.6.10. `actions/partner-runner-images` arm-windows-11 readme (image 20260105.41.1):
+  SDKs 10.0.19041.0, 10.0.22621.0 and 10.0.26100.0, PowerShell 7.4.13. Neither readme says whether `makeappx.exe`
+  and `makepri.exe` are in the SDK: **not verified** on either runner. So the release packs both CPUs on
+  `windows-latest` only.
+- **Local runs of the workflow's Store steps** (this laptop, the steps' scripts taken from the parsed YAML and run
+  the way GitHub's pwsh shell runs them): Store release builds of both exes with no clang on `PATH`, x64
+  `wakeshot.exe` 886,784 and `wakeshot-tray.exe` 1,643,520 bytes, ARM64 845,824 and 1,491,456; packs x64 1,809,603
+  and ARM64 1,727,225 bytes; bundle 3,538,791 bytes (version 1.0.0). PowerShell 7.7: a native command's stderr lines
+  taken with `2>&1` do not stop a script under `$ErrorActionPreference = 'stop'`. **Seen.**
+
 ### Velopack checks for Wakeshot
 
 Checked 2026-11-03 between 21:50 and 22:15 on the test laptop. A throwaway

@@ -77,6 +77,8 @@ it moves that folder aside first.
      notes file per version.
    - For a normal release with `WINGET_SUBMIT` on, the winget job opens the winget-pkgs pull request
      (`winget/README.md`).
+   - Every run keeps the Store bundle as the run artifact `store-bundle`; for a normal release with `STORE_SUBMIT` on,
+     the store job sends it to the Microsoft Store (`store/README.md`, which also has the manual upload).
 
 If the run fails after the x64 upload, a draft release with that tag is left. Delete the draft (not the tag) on the
 releases page, then re-run the failed jobs: an upload without `--merge` refuses a release that already exists.
@@ -125,14 +127,16 @@ differs from the art, and while `msix/Assets/` holds a file the art does not wri
 Needs the Windows SDK (makeappx and makepri; the script takes the newest SDK that has both).
 
 ```powershell
-cargo build --release --locked --target x86_64-pc-windows-msvc -p wakeshot-tray -p wakeshot-cli
-cargo build --release --locked --target aarch64-pc-windows-msvc -p wakeshot-tray -p wakeshot-cli
-./packaging/msix/pack-msix.ps1 -Version 1.0.0 -Cpu x64 -ExeDir target/x86_64-pc-windows-msvc/release -OutDir <new folder x64>
-./packaging/msix/pack-msix.ps1 -Version 1.0.0 -Cpu arm64 -ExeDir target/aarch64-pc-windows-msvc/release -OutDir <new folder arm64>
+cargo build --release --locked --target x86_64-pc-windows-msvc --target-dir target/store -p wakeshot-tray -p wakeshot-cli --no-default-features --features wakeshot-tray/store
+cargo build --release --locked --target aarch64-pc-windows-msvc --target-dir target/store -p wakeshot-tray -p wakeshot-cli --no-default-features --features wakeshot-tray/store
+./packaging/msix/pack-msix.ps1 -Version 1.0.0 -Cpu x64 -ExeDir target/store/x86_64-pc-windows-msvc/release -OutDir <new folder x64>
+./packaging/msix/pack-msix.ps1 -Version 1.0.0 -Cpu arm64 -ExeDir target/store/aarch64-pc-windows-msvc/release -OutDir <new folder arm64>
 ./packaging/msix/pack-msix.ps1 -Version 1.0.0 -Bundle <x64>/Wakeshot_1.0.0.0_x64.msix, <arm64>/Wakeshot_1.0.0.0_arm64.msix -OutDir <new folder>
 ```
 
-- The ARM64 build needs the Build Tools' `VC\Tools\Llvm\x64\bin` on `PATH` (`CONTRIBUTING.md`).
+- The builds are the Store flavor: the tray without Velopack (`docs/phases/09-store.md`), in a folder of their own,
+  `target/store`, so they never replace the GitHub build's exes. Both flavors at once fail on purpose, so never
+  `--all-features`. The Store flavor needs no clang for ARM64: only Velopack's tree builds `ring`.
 - `X.Y.Z` packs as `X.Y.Z.0`: the Store keeps the fourth number. A pre-release such as `1.0.0-rc.1` packs as
   `1.0.0.0` too, and a version that starts with `0` packs as it is; both print a warning and must never go to the
   Store.
@@ -144,10 +148,10 @@ cargo build --release --locked --target aarch64-pc-windows-msvc -p wakeshot-tray
 - `-Sign <thumbprint>` signs the output with a certificate from `Cert:\CurrentUser\My` whose subject is the
   manifest's Publisher, for a local sideload test only (`docs/research/distribution.md`, section 6, has the
   self-signed certificate commands). For a sideload of the bundle, sign only the bundle. It refuses to run in CI.
-- The Store package should hold the tray built without Velopack (`-p wakeshot-tray --no-default-features --features
-  store`, `docs/phases/09-store.md`). Until that feature exists, the default build above packs the same way.
 
-CI packs and bundles on each release (`.github/workflows/release.yml`), once the release card wires it in.
+CI checks the Store flavor on both CPUs (`.github/workflows/ci.yml`: clippy, tests, no `velopack` in its tree). Every
+Release run builds it, packs and bundles it the same way, and keeps the bundle as the run artifact `store-bundle`
+(`store/README.md`).
 
 ## Signing
 
