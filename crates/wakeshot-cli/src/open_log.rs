@@ -87,6 +87,23 @@ mod tests {
         assert!(text.trim_end().ends_with("cli: log: opened"), "{text}");
     }
 
+    /// The Store layout: the log is LocalState's, the folder the tray, the guard and the CLI all write to.
+    #[test]
+    fn the_store_build_opens_the_log_of_its_data_folder() {
+        let data = TempData::store("log-store");
+        let path = data.dir.root().join(r"logs\wakeshot.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let asked = RefCell::new(Vec::new());
+        let answer = run(&data.dir, &|p| {
+            asked.borrow_mut().push(p.to_owned());
+            Ok(())
+        });
+        assert_eq!(answer.code, 0, "{answer:?}");
+        assert_eq!(*asked.borrow(), [path.as_os_str().to_owned()]);
+        assert!(!data.dir.journal_dir().exists());
+    }
+
     #[test]
     fn a_failed_open_names_the_file() {
         let data = TempData::new("log-fail");

@@ -126,4 +126,15 @@ mod tests {
             assert_eq!(config(&data), Read::Value(Config::new(false)));
         }
     }
+
+    /// The Store layout: `config.json` goes to LocalState, where the Store tray reads it; the journal folder is never
+    /// made.
+    #[test]
+    fn the_store_build_writes_the_config_in_its_data_folder() {
+        let data = TempData::store("auto-store");
+        assert_eq!(automatic(&data, false).0, Answer::ok("Automatic is off."));
+        let written = std::fs::read(data.dir.root().join("config.json")).unwrap();
+        assert_eq!(files::read(&written), Read::Value(Config::new(false)));
+        assert!(!data.dir.journal_dir().exists());
+    }
 }

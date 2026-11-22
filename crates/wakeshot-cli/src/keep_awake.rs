@@ -329,6 +329,29 @@ mod tests {
         assert_eq!(log, ["keep-awake off: there was no hold file"]);
     }
 
+    /// The Store layout: the tray's `state.json` is read from LocalState and `holds\keep-awake.json` goes there, where
+    /// the Store tray reads it; off deletes it there; the journal folder is never made.
+    #[test]
+    fn the_store_build_keeps_its_hold_in_its_data_folder() {
+        let data = TempData::store("ka-store");
+        assert_eq!(
+            keep_awake(&data, KeepAwake::Minutes(60), false).0.code,
+            1,
+            "no state.json: not running"
+        );
+        data.write(DataFile::State, &state_json(me(), true, &[], &[], false));
+        assert_eq!(keep_awake(&data, KeepAwake::UntilOff, false).0.code, 0);
+        let file = data.dir.root().join(r"holds\keep-awake.json");
+        assert!(file.is_file());
+        assert_eq!(hold(&data).expires, None);
+        assert_eq!(
+            keep_awake(&data, KeepAwake::Off, false).0,
+            Answer::ok("Keep awake is off.")
+        );
+        assert!(!file.exists());
+        assert!(!data.dir.journal_dir().exists());
+    }
+
     /// Off needs no tray: a file left by a tray that ended holds nothing, and it goes.
     #[test]
     fn off_works_without_the_tray() {

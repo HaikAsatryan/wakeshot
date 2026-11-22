@@ -549,6 +549,48 @@ mod tests {
         );
     }
 
+    /// The Store layout: the journal is read from `profile\.wakeshot`, never from LocalState, and the restore deletes
+    /// it and its folder; a live owner is asked through `restore-request.json` in LocalState, where the tray looks.
+    #[test]
+    fn the_store_build_restores_from_its_journal_folder() {
+        let data = TempData::store("restore-store");
+        let owner = dead();
+        // In LocalState the journal is no journal: the Store build never writes it there.
+        let stray = data.dir.root().join("journal.json");
+        std::fs::write(&stray, journal(owner)).unwrap();
+        let none = restore(&data, plans(), &SystemLiveness);
+        assert_eq!(none.answer, Answer::ok(NOTHING));
+        assert!(stray.is_file());
+
+        data.write(DataFile::Journal, &journal(owner));
+        assert!(
+            data.dir
+                .file(DataFile::Journal)
+                .starts_with(data.dir.journal_dir())
+        );
+        let run = restore(&data, plans(), &SystemLiveness);
+        assert_eq!(run.answer, Answer::ok(RESTORED));
+        assert_eq!(
+            run.plans.state().stored(BALANCED, SettingKey::LidDc),
+            Some(SLEEP)
+        );
+        assert!(!data.dir.journal_dir().exists(), "the empty folder goes");
+        assert!(!data.dir.root().join("restore-request.json").exists());
+
+        data.write(DataFile::Journal, &journal(me()));
+        let tray = fake_tray(&data, Duration::ZERO, &[]);
+        let asked = restore(&data, plans(), &SystemLiveness);
+        assert!(tray.join().unwrap(), "no request within {REQUEST_LIMIT:?}");
+        assert_eq!(asked.answer, Answer::ok(RESTORED));
+        assert!(
+            data.dir
+                .file(DataFile::RestoreRequest)
+                .starts_with(data.dir.root())
+        );
+        // The tray restores, so the journal stays for it.
+        assert!(data.read(DataFile::Journal).is_some());
+    }
+
     /// A journal whose owner is not the one read before the lock: another tray took it over; nothing is written.
     #[test]
     fn a_journal_taken_over_meanwhile_is_left_alone() {

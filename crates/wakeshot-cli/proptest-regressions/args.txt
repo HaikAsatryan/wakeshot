@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 703a8f24e7f9a2b42f71c454ba9d6cf7f82758e2946a1b3f9ce46d5dee210ee7 # shrinks to pid = 0, start = 0, folders = Some(("\"", "C")), child = [("", false, false, " ")]

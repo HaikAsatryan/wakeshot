@@ -231,20 +231,40 @@ pub(crate) mod fixture {
     /// A fresh folder under the temp folder, removed on drop.
     pub(crate) struct TempData {
         pub dir: DataDir,
+        base: PathBuf,
     }
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
 
     impl TempData {
+        /// The GitHub layout: one folder for everything.
         pub(crate) fn new(tag: &str) -> Self {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let root: PathBuf =
-                std::env::temp_dir().join(format!("wakeshot-cli-{tag}-{}-{n}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
+            let base = Self::base(tag);
+            Self {
+                dir: DataDir::at(base.clone()),
+                base,
+            }
+        }
+
+        /// The Store layout: the data in `LocalState`, which the install makes, and the journal files in
+        /// `profile\.wakeshot`, which exists only while one of them does, so it is not made here.
+        pub(crate) fn store(tag: &str) -> Self {
+            let base = Self::base(tag);
+            let root = base.join("LocalState");
             std::fs::create_dir_all(&root).unwrap();
             Self {
-                dir: DataDir::at(root),
+                dir: DataDir::split(root, base.join(r"profile\.wakeshot")),
+                base,
             }
+        }
+
+        fn base(tag: &str) -> PathBuf {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let base: PathBuf =
+                std::env::temp_dir().join(format!("wakeshot-cli-{tag}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            base
         }
 
         pub(crate) fn path(&self, file: DataFile) -> PathBuf {
@@ -264,7 +284,7 @@ pub(crate) mod fixture {
 
     impl Drop for TempData {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.dir.root());
+            let _ = std::fs::remove_dir_all(&self.base);
         }
     }
 
@@ -491,6 +511,23 @@ mod tests {
         assert_eq!((state.pid, state.proc_start), (tray.pid, tray.start));
         assert_eq!(state.overridden[0].key, SettingKey::LidAc);
         assert!(state.stepped_back);
+    }
+
+    /// The Store layout: `state.json` is read from LocalState, and the journal folder is never made.
+    #[test]
+    fn the_store_build_reads_state_json_from_its_data_folder() {
+        let data = TempData::store("status-store");
+        assert_eq!(status(&data).0, Answer::ok("Wakeshot is not running."));
+        data.write(DataFile::State, &state_json(me(), true, &[], &[], false));
+        assert!(data.dir.file(DataFile::State).starts_with(data.dir.root()));
+        let (answer, _) = status(&data);
+        assert!(
+            answer
+                .text
+                .starts_with("Wakeshot is running.\nAutomatic is on."),
+            "{answer:?}"
+        );
+        assert!(!data.dir.journal_dir().exists());
     }
 
     /// The `--dry-run` checks through each command's `main`, as the exe runs them. Uses the real dry-run folder with

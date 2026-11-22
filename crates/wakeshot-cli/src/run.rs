@@ -1,4 +1,10 @@
 //! `wakeshot run -- <command>`: hold the PC awake while a command runs (decision 10; architecture section 4, "CLI").
+//!
+//! The Store build runs as a package, and a command its own process starts could run inside the package too, its
+//! writes going to Wakeshot's private storage. So there `run` takes two hops (`docs/research.md`, "MSIX: children,
+//! named objects, LocalState and reset"): it starts its own exe as `--run-helper`, with the policy that puts the
+//! helper's children outside the package, and only waits; the helper runs the steps below and exits with the
+//! command's code, which the first process passes on. The GitHub build runs them in its one process.
 
 use std::ffi::OsStr;
 use std::io::Write;
@@ -8,10 +14,13 @@ use std::sync::Arc;
 
 use wakeshot_core::files::{self, Config, HoldFile, Read};
 use wakeshot_core::holds::file::render;
+use wakeshot_core::process::ProcessRef;
 use wakeshot_windows::WinError;
 use wakeshot_windows::child::{self, Resolved};
-use wakeshot_windows::log::{Level, Log};
+use wakeshot_windows::log::{Level, Log, Proc};
+use wakeshot_windows::package::{self, Flavor};
 use wakeshot_windows::process::{self, Liveness, SystemLiveness};
+use wakeshot_windows::recovery;
 use wakeshot_windows::store::{self, DataDir, DataFile};
 
 use crate::args;
@@ -28,11 +37,16 @@ const NOT_RUNNING: &str =
 const AUTOMATIC_OFF: &str = "Automatic is off, so this command does not keep the PC awake. Turn it on with \
                              'wakeshot automatic on'.";
 
+/// Read only in debug builds: an unpackaged `run` then takes the Store build's two hops all the same, so the exe tests
+/// run both ways (`tests/run.rs`). A release exe ignores it.
+const TWO_HOPS_ENV: &str = "WAKESHOT_TEST_TWO_HOPS";
+
 pub fn main(global: &Global) -> ExitCode {
     // From the raw command line, not `args_os`, so the child gets its text exactly as typed.
-    let Some((program, rest)) =
-        args::run_tail(&child::command_line()).and_then(|tail| args::split_program(&tail))
-    else {
+    let Some((tail, program, rest)) = args::run_tail(&child::command_line()).and_then(|tail| {
+        let (program, rest) = args::split_program(&tail)?;
+        Some((tail, program, rest))
+    }) else {
         return args::bad("cannot find the command after 'run --'");
     };
     let mut stderr = std::io::stderr();
@@ -46,21 +60,176 @@ pub fn main(global: &Global) -> ExitCode {
             (None, Arc::new(NoLog))
         }
     };
+    let flavor = Flavor::detect();
+    let forced = cfg!(debug_assertions) && std::env::var_os(TWO_HOPS_ENV).is_some();
+    if two_hops(flavor, forced) {
+        let hop = Hop {
+            flavor,
+            log: &*log,
+            ignore_ctrl_c: child::ignore_ctrl_c,
+        };
+        if let Some(code) = through_helper(&hop, dir.as_ref(), &mut stderr, &tail, &program) {
+            std::process::exit(code)
+        }
+    }
     let parts = Parts {
         liveness: &SystemLiveness,
         log: &*log,
         ignore_ctrl_c: child::ignore_ctrl_c,
+        child_family: None,
     };
     let code = run(dir.as_ref(), &parts, &mut stderr, &program, &rest);
     // `ExitCode` holds 0 to 255 only; a code such as 0xC000013A (ended by Ctrl+C) must pass through whole.
     std::process::exit(code)
 }
 
+/// `--run-helper`, which [`main`] starts in the Store build: today's `run`, in the folders the first process gives,
+/// for a command that now starts outside the package. The answer to any other use is the unknown option error, as
+/// before this form existed: a line not of the exact form, or a process it names that is not this one's parent.
+pub fn helper_main() -> ExitCode {
+    let refused = || args::bad(&format!("unknown option '{}'", args::HELPER));
+    let Some(line) = args::helper_line(&child::command_line()) else {
+        return refused();
+    };
+    if !from_outer(line.outer, &SystemLiveness, std::process::id()) {
+        return refused();
+    }
+    let Some((program, rest)) = args::split_program(&line.tail) else {
+        return refused();
+    };
+    // The first process already said so when it found no data folder.
+    let log: Arc<dyn Log> = match &line.dir {
+        Some(dir) => recovery::open_log(dir, Proc::Cli),
+        None => Arc::new(NoLog),
+    };
+    let parts = Parts {
+        liveness: &SystemLiveness,
+        log: &*log,
+        ignore_ctrl_c: child::ignore_ctrl_c,
+        child_family: Some(package::process_family),
+    };
+    let code = run(
+        line.dir.as_ref(),
+        &parts,
+        &mut std::io::stderr(),
+        &program,
+        &rest,
+    );
+    std::process::exit(code)
+}
+
+/// The Store build always; the GitHub build only when a debug test asks ([`TWO_HOPS_ENV`]).
+fn two_hops(flavor: &Flavor, forced: bool) -> bool {
+    flavor.is_store() || forced
+}
+
+/// Whether `outer` started this process (`me`): the system list names it as the parent, with that start time, so a
+/// reused pid does not pass. A list that cannot be read lets the helper run: the line had the exact form, and a
+/// refusal would leave the user's command unrun.
+fn from_outer(outer: ProcessRef, liveness: &dyn Liveness, me: u32) -> bool {
+    let Ok(list) = liveness.list() else {
+        return true;
+    };
+    let parent = list.iter().find(|e| e.pid == me).map(|e| e.parent);
+    parent == Some(outer.pid)
+        && list
+            .iter()
+            .any(|e| e.pid == outer.pid && e.start == outer.start)
+}
+
+/// What the first of the two hops works with: the real ones in [`main`], fakes in tests.
+pub(crate) struct Hop<'a> {
+    pub flavor: &'a Flavor,
+    pub log: &'a dyn Log,
+    /// `child::ignore_ctrl_c`; tests pass one that leaves the test process as it is.
+    pub ignore_ctrl_c: fn() -> Result<(), WinError>,
+}
+
+/// Starts this exe as the helper with this process's pid and start time, its folders and `tail`. `None`: no helper
+/// started, so the caller runs the command itself.
+fn through_helper(
+    hop: &Hop,
+    dir: Option<&DataDir>,
+    warn: &mut dyn Write,
+    tail: &OsStr,
+    program: &OsStr,
+) -> Option<i32> {
+    let me = process::current().map_err(status::error_text);
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"));
+    let (me, exe) = match (me, exe) {
+        (Ok(me), Ok(exe)) => (me, exe),
+        (Err(why), _) | (_, Err(why)) => {
+            not_started(hop.log, &why);
+            return None;
+        }
+    };
+    outer(hop, &exe, &args::helper_args(me, dir, tail), warn, program)
+}
+
+/// Starts `exe` with the argument text `line` on this console with these standard handles, with the Store build's
+/// policy that puts its children outside the package ([`process::spawn_outside_package`]), then waits and gives its
+/// exit code, all 32 bits. `None`: it did not start, so nothing has run yet.
+fn outer(
+    hop: &Hop,
+    exe: &Path,
+    line: &OsStr,
+    warn: &mut dyn Write,
+    program: &OsStr,
+) -> Option<i32> {
+    let helper = match process::spawn_outside_package(hop.flavor, exe, line) {
+        Ok(helper) => helper,
+        Err(e) => {
+            not_started(hop.log, &status::error_text(e));
+            return None;
+        }
+    };
+    let pid = helper.process().pid;
+    // Only now, as in `run`: a Ctrl+C before the helper exists still ends this process, as the user meant.
+    if let Err(e) = (hop.ignore_ctrl_c)() {
+        let text = format!("run: Ctrl+C handler not set, {}", status::error_text(e));
+        hop.log.line(Level::Warn, AREA, &text);
+    }
+    hop.log.line(
+        Level::Info,
+        AREA,
+        &format!("run: helper started, pid {pid}"),
+    );
+    match helper.wait_exit_code() {
+        // The whole 32 bits as the helper's own `exit` gave them, such as 0xC000013A.
+        Ok(code) => Some(code as i32),
+        Err(e) => {
+            // The helper may still run; it deletes the hold file once the command ends.
+            let text = format!("run: lost the helper, pid {pid}: {}", status::error_text(e));
+            hop.log.line(Level::Error, AREA, &text);
+            let text = format!(
+                "lost track of '{}': {}",
+                shown(program),
+                status::error_text(e)
+            );
+            say(warn, &text);
+            Some(FAILED)
+        }
+    }
+}
+
+/// Plain children of the Store build ran outside the package in every case `p9-spike-processes` tried but one (a
+/// first process started with desktop app policy 0x2), so running the command here beats not running it.
+fn not_started(log: &dyn Log, why: &str) {
+    let text = format!("run: helper not started, {why}; the command runs in this process");
+    log.line(Level::Warn, AREA, &text);
+}
+
+/// A process's package family by pid, `None` for no package: `package::process_family`, or a fake in tests.
+pub(crate) type FamilyOf = fn(u32) -> Result<Option<String>, WinError>;
+
 pub(crate) struct Parts<'a> {
     pub liveness: &'a dyn Liveness,
     pub log: &'a dyn Log,
     /// `child::ignore_ctrl_c`; tests pass one that leaves the test process as it is.
     pub ignore_ctrl_c: fn() -> Result<(), WinError>,
+    /// In the helper, to check that the command runs outside the package; `None` in the GitHub build, which has no
+    /// package.
+    pub child_family: Option<FamilyOf>,
 }
 
 /// Runs the child and gives the code to exit with. `warn` gets the lines for the user. No `dir`: no hold, no warning.
@@ -112,6 +281,9 @@ pub(crate) fn run(
         &format!("run: {name} started, pid {}", child.id()),
     );
     let hold = dir.and_then(|dir| write_hold(dir, &child, &name, log, warn));
+    if let Some(family_of) = parts.child_family {
+        check_outside(family_of, child.id(), &name, log);
+    }
     let status = match child.wait() {
         Ok(status) => status,
         Err(e) => {
@@ -133,6 +305,17 @@ pub(crate) fn run(
     let text = format!("run: {name} exited with {}", code_text(code));
     log.line(Level::Info, AREA, &text);
     code
+}
+
+/// After the hold file, so the check never delays it. `p9-spike-processes` saw the helper's children outside the
+/// package in every case, so one that is not, or cannot be read, is worth one line in a field log; the command runs on.
+fn check_outside(family_of: FamilyOf, pid: u32, name: &str, log: &dyn Log) {
+    let text = match family_of(pid) {
+        Ok(None) => return,
+        Ok(Some(family)) => format!("run: {name} runs inside package {family}"),
+        Err(e) => format!("run: package of {name} not read, {}", status::error_text(e)),
+    };
+    log.line(Level::Warn, AREA, &text);
 }
 
 /// `run` always runs; it only says when nothing will hold the PC awake for it (`product.md`, UX).
@@ -264,8 +447,9 @@ mod tests {
 
     use wakeshot_core::holds::HoldKind;
     use wakeshot_core::holds::file::{Parsed, kind_of, parse};
-    use wakeshot_core::process::{Alive, ProcessRef};
+    use wakeshot_core::process::{Alive, FileTime};
     use wakeshot_windows::log::MemoryLog;
+    use wakeshot_windows::process::{FakeLiveness, ProcessEntry};
 
     use super::*;
     use crate::status::fixture::{TempData, dead, me, state_json};
@@ -293,11 +477,22 @@ mod tests {
         program: &str,
         rest: &str,
     ) -> Ran {
+        run_checked(dir, ignore_ctrl_c, None, program, rest)
+    }
+
+    fn run_checked(
+        dir: Option<&DataDir>,
+        ignore_ctrl_c: fn() -> Result<(), WinError>,
+        child_family: Option<FamilyOf>,
+        program: &str,
+        rest: &str,
+    ) -> Ran {
         let log = MemoryLog::default();
         let parts = Parts {
             liveness: &SystemLiveness,
             log: &log,
             ignore_ctrl_c,
+            child_family,
         };
         let mut said = Vec::new();
         let code = run(
@@ -628,6 +823,22 @@ mod tests {
         );
     }
 
+    /// The Store layout: `state.json` is read from LocalState and the hold file is written there, never in the
+    /// journal folder.
+    #[test]
+    fn the_store_build_holds_in_its_data_folder() {
+        let data = TempData::store("run-store");
+        let missing = run_with(Some(&data.dir), leave_ctrl_c, "cmd", "/d /c exit 0");
+        assert_eq!(missing.said, format!("wakeshot: {NOT_RUNNING}\n"));
+        tray_running(&data, None);
+        let ran = ran(&data, "cmd", "/d /c exit 6");
+        assert_eq!((ran.code, ran.said.as_str()), (6, ""));
+        // The hold file came and went: its folder stays.
+        assert!(data.dir.root().join("holds").is_dir());
+        assert_eq!(hold_files(&data), Vec::<String>::new());
+        assert!(!data.dir.journal_dir().exists());
+    }
+
     #[test]
     fn no_data_folder_still_runs_the_command() {
         let none = run_with(None, leave_ctrl_c, "cmd", "/d /c exit 4");
@@ -647,6 +858,265 @@ mod tests {
                 "run: Ctrl+C handler not set, SetConsoleCtrlHandler failed with 6".into()
             )
         );
+    }
+
+    fn no_package(_: u32) -> Result<Option<String>, WinError> {
+        Ok(None)
+    }
+
+    fn in_package(_: u32) -> Result<Option<String>, WinError> {
+        Ok(Some("Haik.Wakeshot_ys8fx5e73rvh0".into()))
+    }
+
+    fn unreadable(_: u32) -> Result<Option<String>, WinError> {
+        Err(WinError {
+            call: "OpenProcess",
+            code: 5,
+        })
+    }
+
+    #[test]
+    fn the_helper_says_when_its_command_is_not_outside_the_package() {
+        let data = TempData::new("run-family");
+        tray_running(&data, None);
+        for (family, want) in [
+            (no_package as FamilyOf, None),
+            (
+                in_package,
+                Some("run: cmd runs inside package Haik.Wakeshot_ys8fx5e73rvh0"),
+            ),
+            (
+                unreadable,
+                Some("run: package of cmd not read, OpenProcess failed with 5"),
+            ),
+        ] {
+            let ran = run_checked(
+                Some(&data.dir),
+                leave_ctrl_c,
+                Some(family),
+                "cmd",
+                "/d /c exit 4",
+            );
+            assert_eq!((ran.code, ran.said.as_str()), (4, ""), "{want:?}");
+            let warned: Vec<&str> = ran
+                .log
+                .iter()
+                .filter(|(level, _)| *level == Level::Warn)
+                .map(|(_, text)| text.as_str())
+                .collect();
+            assert_eq!(warned, want.into_iter().collect::<Vec<_>>());
+        }
+        // The helper's real check: this test's child has no package (it may have ended by then).
+        let real = run_checked(
+            Some(&data.dir),
+            leave_ctrl_c,
+            Some(package::process_family),
+            "cmd",
+            "/d /c exit 0",
+        );
+        assert!(
+            real.log.iter().all(|(level, _)| *level == Level::Info),
+            "{:?}",
+            real.log
+        );
+        assert_eq!(hold_files(&data), Vec::<String>::new());
+    }
+
+    fn store() -> Flavor {
+        Flavor::Store {
+            family: "Haik.Wakeshot_ys8fx5e73rvh0".into(),
+            full_name: "Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0".into(),
+        }
+    }
+
+    #[test]
+    fn only_the_store_build_takes_two_hops_unless_a_test_asks() {
+        assert!(!two_hops(&Flavor::Github, false));
+        assert!(two_hops(&Flavor::Github, true));
+        assert!(two_hops(&store(), false));
+        assert!(two_hops(&store(), true));
+        // This test process has no package, so it is the GitHub build.
+        assert!(!two_hops(Flavor::detect(), false));
+    }
+
+    struct Hopped {
+        code: Option<i32>,
+        said: String,
+        log: Vec<(Level, String)>,
+    }
+
+    fn hop_with(
+        flavor: &Flavor,
+        ignore_ctrl_c: fn() -> Result<(), WinError>,
+        exe: &Path,
+        line: &str,
+    ) -> Hopped {
+        let log = MemoryLog::default();
+        let hop = Hop {
+            flavor,
+            log: &log,
+            ignore_ctrl_c,
+        };
+        let mut said = Vec::new();
+        let code = outer(&hop, exe, OsStr::new(line), &mut said, OsStr::new("npm"));
+        Hopped {
+            code,
+            said: String::from_utf8(said).unwrap(),
+            log: log
+                .lines
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .map(|(level, _, text)| (level, text))
+                .collect(),
+        }
+    }
+
+    fn cmd_exe() -> PathBuf {
+        match child::resolve(OsStr::new("cmd.exe")) {
+            Resolved::Exe(path) => path,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `cmd` stands in for the helper: the first process only starts it, waits, and gives its code, whatever it is.
+    #[test]
+    fn the_outer_side_passes_the_helpers_whole_code() {
+        for flavor in [Flavor::Github, store()] {
+            for code in [
+                0,
+                7,
+                125,
+                126,
+                127,
+                255,
+                256,
+                300,
+                70_000,
+                -2,
+                0xC000_013A_u32 as i32,
+            ] {
+                let hopped = hop_with(
+                    &flavor,
+                    leave_ctrl_c,
+                    &cmd_exe(),
+                    &format!("/d /c exit {code}"),
+                );
+                assert_eq!(hopped.code, Some(code), "{flavor:?}");
+                assert_eq!(hopped.said, "");
+                match &hopped.log[..] {
+                    [(Level::Info, text)] => {
+                        let pid = text.strip_prefix("run: helper started, pid ").unwrap();
+                        assert!(pid.parse::<u32>().is_ok(), "{text}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    fn ctrl_c_not_expected() -> Result<(), WinError> {
+        panic!("Ctrl+C turned off with no helper running")
+    }
+
+    #[test]
+    fn a_helper_that_does_not_start_leaves_the_command_to_this_process() {
+        let data = TempData::new("run-no-helper");
+        let missing = data.dir.root().join("missing.exe");
+        let hopped = hop_with(&store(), ctrl_c_not_expected, &missing, "x");
+        assert_eq!(hopped.code, None);
+        assert_eq!(hopped.said, "");
+        assert_eq!(
+            hopped.log,
+            [(
+                Level::Warn,
+                // 0x80070002: `process` keeps the HRESULT of a missing file.
+                "run: helper not started, CreateProcessW failed with 2147942402; the command runs in this process"
+                    .into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_failed_ctrl_c_handler_in_the_outer_side_is_logged_and_the_code_comes_back() {
+        let hopped = hop_with(&store(), handler_fails, &cmd_exe(), "/d /c exit 3");
+        assert_eq!(hopped.code, Some(3));
+        assert_eq!(
+            hopped.log[0],
+            (
+                Level::Warn,
+                "run: Ctrl+C handler not set, SetConsoleCtrlHandler failed with 6".into()
+            )
+        );
+    }
+
+    fn listed(pid: u32, parent: u32, start: u64) -> ProcessEntry {
+        ProcessEntry {
+            pid,
+            parent,
+            start: FileTime(start),
+            image: "wakeshot.exe".into(),
+        }
+    }
+
+    #[test]
+    fn the_helper_runs_only_for_its_parent() {
+        let outer = ProcessRef {
+            pid: 10,
+            start: FileTime(100),
+        };
+        let liveness = FakeLiveness::default();
+        *liveness.processes.lock().unwrap() =
+            vec![listed(4, 0, 1), listed(10, 4, 100), listed(20, 10, 150)];
+        assert!(from_outer(outer, &liveness, 20));
+        // A live process, but not the parent: a user who copied a running helper's line.
+        let other = ProcessRef {
+            pid: 4,
+            start: FileTime(1),
+        };
+        assert!(!from_outer(other, &liveness, 20));
+        // The parent's pid with another start time: a reused pid.
+        let reused = ProcessRef {
+            pid: 10,
+            start: FileTime(101),
+        };
+        assert!(!from_outer(reused, &liveness, 20));
+        // This process missing from the list.
+        assert!(!from_outer(outer, &liveness, 30));
+        // The parent gone from the list.
+        *liveness.processes.lock().unwrap() = vec![listed(20, 10, 150)];
+        assert!(!from_outer(outer, &liveness, 20));
+        // No list at all: the line had the exact form, so the command runs.
+        *liveness.list_error.lock().unwrap() = Some(WinError {
+            call: "CreateToolhelp32Snapshot",
+            code: 5,
+        });
+        assert!(from_outer(outer, &liveness, 20));
+    }
+
+    /// The real list: this test process is no child of a process with a start time no process has.
+    #[test]
+    fn the_real_list_names_this_processs_parent() {
+        let list = SystemLiveness.list().unwrap();
+        let me = std::process::id();
+        let parent = list.iter().find(|e| e.pid == me).unwrap().parent;
+        let start = list.iter().find(|e| e.pid == parent).map(|e| e.start);
+        if let Some(start) = start {
+            assert!(from_outer(
+                ProcessRef { pid: parent, start },
+                &SystemLiveness,
+                me
+            ));
+            let wrong = FileTime(start.0 + 1);
+            assert!(!from_outer(
+                ProcessRef {
+                    pid: parent,
+                    start: wrong
+                },
+                &SystemLiveness,
+                me
+            ));
+        }
     }
 
     #[test]

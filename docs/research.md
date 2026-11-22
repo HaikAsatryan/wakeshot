@@ -4296,6 +4296,42 @@ the live run is `p9-handover-e2e`'s.
   its window at sign-in (the code looks for 10 s); `OpenProcess` and `PostMessageW` from a Medium Store tray to an
   elevated GitHub tray (UIPI should refuse the post; the code then exits and logs).
 
+### `wakeshot run` in two hops: the CLI side (2026-11-22)
+
+Checked 2026-11-22 by `docs/tasks/p9-cli-store.md`: the CLI's unit tests and `tests/run.rs` on the test laptop
+(build 26300), debug build, unpackaged, elevated test process, data folders in `%TEMP%`. The debug-only switch
+`WAKESHOT_TEST_TWO_HOPS` makes the unpackaged exe take the Store build's path (it starts itself as `--run-helper`,
+which starts the command). Nothing here ran inside a package; the packaged run is `p9-store-e2e`'s.
+
+- **Exit codes pass whole through two processes**: 7, 125, 126, 127, 300, 70000 and 0xC000013A from `cmd /d /c exit
+  <n>` reached the test as the outer `wakeshot.exe`'s own code (the helper exits with `std::process::exit`, the outer
+  reads it with `GetExitCodeProcess` and exits the same way). A missing program gave 127 and a `.ps1` 126, with the
+  helper's message on the shared stderr.
+- **The process tree**: with one hop the command's parent in the system list was `wakeshot.exe` itself; with two hops
+  it was a second `wakeshot.exe` whose parent was the first, and the hold file named the command (`cmd.exe`), not the
+  helper.
+- **Ctrl+C with two hops**, in a console with no window (the method of "`wakeshot run`: finding, quoting and stopping
+  the child"): `GetConsoleProcessList` listed four processes, the test's console helper, `wakeshot.exe`, the run
+  helper and the command; `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)` ended the command, both `wakeshot.exe` lived on
+  to delete the hold file, and the outer exited with 0xC000013A.
+- **The helper refuses a line its parent did not write**: started by the test process with a token naming another
+  process (a dead pid, or the test's own pid with its start time plus 1) or a malformed line, it printed `wakeshot:
+  unknown option '--run-helper'. Run 'wakeshot --help'.` and exited 2, and started nothing. With the test's own pid
+  and start time (the test is then the real parent) it ran the command, and wrote the hold file and the log into the
+  folders on its line, not into the one `WAKESHOT_DATA_DIR` named.
+- **A failed start of the helper** (a missing exe) comes back from `process::spawn_outside_package` as
+  `CreateProcessW failed with 2147942402` (the HRESULT 0x80070002, not the Win32 code 2).
+- **`package::process_family` on the command right after its start** gave no package for an unpackaged `cmd.exe`,
+  also for one that may already have ended (the CLI still held its handle).
+- **Not verified**: the helper's identity inside a real package (the spike saw it inside, so its own data folder would
+  be LocalState too; the outer passes its folders, so the hold file does not depend on it); that a command started by
+  the packaged helper has no identity and real writes; a real key press; Windows 24H2 (26100).
+- **`wakeshot log` from a packaged CLI** (inference, not tested): `ShellExecuteExW` starts an unpackaged default app as a
+  plain child of the CLI, which the spike saw run outside the package in every case but a CLI started with desktop app
+  policy 0x2; a packaged default app (Windows Notepad here) runs in its own package. `diagnostics` asks the shell to
+  show the file (`SHOpenFolderAndSelectItems`); that the running Explorer opens the window in its own process, so no
+  process of the package starts it, is inference too.
+
 ### Microsoft Store build: rules, account, updates (2026-11-21)
 
 Microsoft docs and a few read-only commands on the test laptop, 2026-11-21; nothing was signed in to or submitted.
@@ -5968,6 +6004,34 @@ builds with `--locked`.
 - **Both features leave `Cargo.lock` as it was.** With both in `crates/wakeshot-windows/Cargo.toml`, `cargo clippy`
   and `cargo build --release` of `wakeshot-core` and `wakeshot-windows` with `--locked` passed on x64 and ARM64. No
   code calls these APIs yet, so an import of each was not compiled: not verified until the cards that call them.
+
+### The tray's Store flavor: features, tree, size and restart errors
+
+Checked 2026-11-22 by `p9-tray-bin-store`: builds of `-p wakeshot-tray` with `--locked` in a build folder of its own,
+no `RUSTFLAGS`, while other cards edited `wakeshot-windows` (numbers from one tree that had been quiet for 10
+minutes), and Microsoft Learn.
+
+- **Optional `velopack` and `idna_adapter` leave `Cargo.lock` as it was.** Features `default = ["github"]`, `github =
+  ["dep:velopack", "dep:idna_adapter"]`, `store = []`: every `--locked` command of both flavors passed, and the
+  lock's sha256 was the same before and after. **Verified** (builds, hash).
+- **The Store tree has no updater.** `cargo tree -p wakeshot-tray --no-default-features --features store --locked
+  --target x86_64-pc-windows-msvc`: no `velopack`, `ring`, `ureq`, `rustls` or `idna` line, all edges. Normal and
+  build edges: 44 packages against 112 for the default (both counts include the three workspace crates).
+  **Verified** (run).
+- **The ARM64 Store flavor needs no clang.** With no `clang` on `PATH`, `cargo clippy` of the Store flavor for
+  `aarch64-pc-windows-msvc`, with and without `--all-targets`, exit 0, and `ring` was not compiled. The default
+  flavor still needs the Build Tools `VC\Tools\Llvm\x64\bin` folder on `PATH` (`ring` 0.17.14 compiled with it).
+  **Verified** (runs).
+- **Release x64 sizes, bytes:** default (`github`) 3,224,576; Store 1,643,520, 49.0% smaller. In the Store exe the
+  only "Velopack" bytes are two log texts from `wakeshot-windows`, and no `rustls` or `ring` text is left (the
+  default exe has 18). **Verified** (builds, byte search of the exes).
+- **Both features, or neither, stop the build with one error.** `--features store` (default kept): only "builds one
+  flavor per exe"; `--no-default-features`: only "needs a flavor". **Verified** (runs).
+- **`RegisterApplicationRestart` has two documented errors:** `E_FAIL` (internal error) and `E_INVALIDARG` (command
+  line too long, over `RESTART_MAX_CMD_LINE`). The command line holds the arguments only; Windows adds the exe name.
+  Windows restarts only a process that ran at least 60 s. Learn, "RegisterApplicationRestart function (winbase.h)",
+  read 2026-11-22. The 11-character `--restarted` is far under the limit, so a failure is not expected; the size of
+  `RESTART_MAX_CMD_LINE` was not read (**not verified**).
 
 ## Rivals and launch
 

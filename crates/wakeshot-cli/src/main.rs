@@ -20,6 +20,7 @@ fn main() -> ExitCode {
     let (global, command) = args::parse(&argv);
     match command {
         Command::Run => run::main(&global),
+        Command::RunHelper => run::helper_main(),
         Command::KeepAwake { choice, screen } => keep_awake::main(&global, choice, screen),
         Command::Automatic(on) => automatic::main(&global, on),
         Command::Status => status::main(&global),

@@ -124,6 +124,8 @@ mod tests {
     use wakeshot_windows::log::{LogWriter, Proc};
     use wakeshot_windows::process::FakeLiveness;
 
+    use wakeshot_windows::store::DataFile;
+
     use super::*;
     use crate::status::fixture::TempData;
 
@@ -167,6 +169,48 @@ mod tests {
         assert!(text.contains("\r\nWindows: Windows "), "{text}");
         let log_text = std::fs::read_to_string(data.dir.logs().join("wakeshot.log")).unwrap();
         assert!(log_text.contains("cli: diagnostics: saved, "), "{log_text}");
+    }
+
+    /// The Store layout: the bundle holds LocalState's files and log and the journal from `profile\.wakeshot`, and a
+    /// stray `journal.json` in LocalState is not taken for it.
+    #[test]
+    fn the_store_build_bundles_its_data_folder_and_its_journal() {
+        let data = TempData::store("diag-store");
+        data.write(DataFile::Config, r#"{"version":1,"automatic":false}"#);
+        data.write(DataFile::Journal, r#"{"journal":"profile"}"#);
+        std::fs::write(
+            data.dir.root().join("journal.json"),
+            r#"{"journal":"stray"}"#,
+        )
+        .unwrap();
+        let out = data.dir.root().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let log = LogWriter::open(&data.dir.logs(), Proc::Cli).unwrap();
+        let shown = RefCell::new(Vec::new());
+        let answer = run(
+            &data.dir,
+            Some(&out),
+            &FakeLiveness::default(),
+            &log,
+            &|p| {
+                shown.borrow_mut().push(p.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(answer.code, 0, "{answer:?}");
+        let text = std::fs::read_to_string(&shown.borrow()[0]).unwrap();
+        assert!(text.contains("== config.json =="), "{text}");
+        assert!(
+            text.contains(r#"{"version":1,"automatic":false}"#),
+            "{text}"
+        );
+        assert!(text.contains("== journal.json =="), "{text}");
+        assert!(text.contains(r#"{"journal":"profile"}"#), "{text}");
+        assert!(!text.contains("stray"), "{text}");
+        assert!(
+            text.contains("cli: diagnostics: making the bundle"),
+            "{text}"
+        );
     }
 
     /// The bundle of this PC's real data folder, written to the folder `WAKESHOT_DIAG_OUT` names, with no Explorer

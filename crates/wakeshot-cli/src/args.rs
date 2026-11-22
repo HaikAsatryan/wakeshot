@@ -3,9 +3,12 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use wakeshot_core::process::{FileTime, ProcessRef};
 use wakeshot_core::view::KeepAwake;
+use wakeshot_windows::store::DataDir;
 
 use crate::command::{Command, Global};
 
@@ -33,6 +36,8 @@ Test aid:
 const DRY_RUN: &str = "--dry-run";
 const RUN: &str = "run";
 const HOOK: &str = "hook";
+/// The Store build's `wakeshot run` helper (`Command::RunHelper`); only `run` writes it, as the first argument.
+pub const HELPER: &str = "--run-helper";
 const CHECKED: &str = "--checked";
 /// After a command as well as in its place, so `wakeshot status --help` helps instead of failing.
 const HELP_FLAGS: [&str; 3] = ["--help", "-h", "/?"];
@@ -45,6 +50,11 @@ const RUN_FORM: &str = "such as 'wakeshot run -- npm test'";
 /// never read here.
 pub fn parse(args: &[OsString]) -> (Global, Command) {
     let mut global = Global { dry_run: false };
+    // Only first, exactly as `run` writes it: anywhere else it is an unknown option. Its own line is read and checked
+    // by `run::helper_main`, which refuses it as one too.
+    if args.first().is_some_and(|a| a == HELPER) {
+        return (global, Command::RunHelper);
+    }
     let mut at = 0;
     while args.get(at).is_some_and(|a| is(a, DRY_RUN)) {
         global.dry_run = true;
@@ -277,6 +287,100 @@ pub fn split_program(tail: &OsStr) -> Option<(OsString, OsString)> {
         OsString::from_wide(&program),
         OsString::from_wide(&units[rest..]),
     ))
+}
+
+/// What the Store build's `wakeshot run` gives its helper (`run::helper_main`): its own pid and start time, so the
+/// helper can tell its parent from a user who typed the form; its data folders, or none when it found none; and the
+/// child's text after `run --`, unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperLine {
+    pub outer: ProcessRef,
+    pub dir: Option<DataDir>,
+    pub tail: OsString,
+}
+
+/// The helper's arguments: `--run-helper <pid>:<start> <data folder> <journal folder> -- <tail>`. The folders are
+/// quoted so the C runtime's rules split them back whole, a trailing backslash too, and are empty for none. The tail
+/// goes last and as it is, so the helper reads it back exactly as the user typed it.
+pub fn helper_args(outer: ProcessRef, dir: Option<&DataDir>, tail: &OsStr) -> OsString {
+    let mut units: Vec<u16> = format!("{HELPER} {}:{} ", outer.pid, outer.start.0)
+        .encode_utf16()
+        .collect();
+    let (root, journal) = dir.map_or((OsStr::new(""), OsStr::new("")), |dir| {
+        (dir.root().as_os_str(), dir.journal_dir().as_os_str())
+    });
+    push_quoted(&mut units, root);
+    units.push(SPACE);
+    push_quoted(&mut units, journal);
+    units.extend(" -- ".encode_utf16());
+    units.extend(tail.encode_wide());
+    OsString::from_wide(&units)
+}
+
+/// [`helper_args`] read back from the helper's raw command line (`GetCommandLineW`). `None` for any other shape: a
+/// word missing or another word first, a token that is not `<pid>:<start>` in digits, one folder without the other,
+/// or no command after `--`.
+pub fn helper_line(raw: &OsStr) -> Option<HelperLine> {
+    let units: Vec<u16> = raw.encode_wide().collect();
+    let mut at = program_end(&units);
+    let mut words = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let (word, end) = next_arg(&units, at)?;
+        words.push(word);
+        at = end;
+    }
+    let [helper, token, root, journal, dashes]: [Vec<u16>; 5] = words.try_into().ok()?;
+    if !helper.iter().copied().eq(HELPER.encode_utf16()) || dashes != [b'-' as u16; 2] {
+        return None;
+    }
+    let outer = token_of(&token)?;
+    let folder = |units: &[u16]| PathBuf::from(OsString::from_wide(units));
+    let dir = match (root.is_empty(), journal.is_empty()) {
+        (true, true) => None,
+        (false, false) => Some(DataDir::split(folder(&root), folder(&journal))),
+        _ => return None,
+    };
+    let start = skip_blanks(&units, at);
+    (start < units.len()).then(|| HelperLine {
+        outer,
+        dir,
+        tail: OsString::from_wide(&units[start..]),
+    })
+}
+
+/// `<pid>:<start>`, both plain decimal digits, as [`helper_args`] writes them.
+fn token_of(token: &[u16]) -> Option<ProcessRef> {
+    let text = String::from_utf16(token).ok()?;
+    let (pid, start) = text.split_once(':')?;
+    // `u32::from_str` takes a leading '+', which `helper_args` never writes.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(pid) || !digits(start) {
+        return None;
+    }
+    Some(ProcessRef {
+        pid: pid.parse().ok()?,
+        start: FileTime(start.parse().ok()?),
+    })
+}
+
+/// `arg` in quotes, by the rules [`next_arg`] reads: backslashes before a quote are doubled, the closing quote
+/// included, and a quote inside is escaped. Always quoted, so an empty `arg` is still one argument.
+fn push_quoted(units: &mut Vec<u16>, arg: &OsStr) {
+    units.push(QUOTE);
+    let mut backslashes = 0;
+    for unit in arg.encode_wide() {
+        match unit {
+            BACKSLASH => backslashes += 1,
+            QUOTE => {
+                units.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        units.push(unit);
+    }
+    units.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+    units.push(QUOTE);
 }
 
 /// Where the program name ends. Its own rule: a quote only toggles quoting, with no escapes, since a path cannot
@@ -686,6 +790,144 @@ mod tests {
         assert!(USAGE.lines().all(|line| line.chars().count() <= 80));
         // An agent's command, not the user's.
         assert!(!USAGE.contains(HOOK) && !USAGE.contains(CHECKED));
+        // `run`'s own helper, not the user's.
+        assert!(!USAGE.contains(HELPER) && !USAGE.contains("helper"));
+    }
+
+    /// Only first and exact gives `RunHelper`, whose own checks then refuse a user; anywhere else it is an unknown
+    /// option, an argument of another command, or the child's own word after `run --`.
+    #[test]
+    fn the_helper_word_counts_only_first_and_exact() {
+        assert_eq!(parse(&args(&[HELPER])), (PLAIN, Command::RunHelper));
+        assert_eq!(
+            parse(&args(&[HELPER, "1:2", "a", "b", "--", "x"])),
+            (PLAIN, Command::RunHelper)
+        );
+        for list in [
+            &["--RUN-HELPER", "1:2", "a", "b", "--", "x"][..],
+            &["--run-helper=1:2"],
+            &["--dry-run", HELPER, "1:2", "a", "b", "--", "x"],
+        ] {
+            let word = list.iter().find(|w| !is(OsStr::new(w), DRY_RUN)).unwrap();
+            assert_eq!(
+                bad_text(list),
+                format!("unknown option '{word}'"),
+                "{list:?}"
+            );
+        }
+        assert_eq!(bad_text(&["status", HELPER]), "'status' takes no arguments");
+        assert_eq!(parsed(&["run", "--", HELPER]), Command::Run);
+        assert_eq!(parsed(&["hook", HELPER]), hook(HELPER, "", &[]));
+    }
+
+    const EXE: &str =
+        r#""C:\Program Files\WindowsApps\Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0\wakeshot.exe""#;
+    const OUTER: ProcessRef = ProcessRef {
+        pid: 4242,
+        start: FileTime(134_381_211_391_959_336),
+    };
+
+    fn store_dir() -> DataDir {
+        DataDir::split(
+            PathBuf::from(
+                r"C:\Users\Ann Lee\AppData\Local\Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState",
+            ),
+            PathBuf::from(r"C:\Users\Ann Lee\.wakeshot"),
+        )
+    }
+
+    fn helper(raw: &str) -> Option<HelperLine> {
+        helper_line(OsStr::new(raw))
+    }
+
+    #[test]
+    fn the_helper_line_carries_the_outer_process_its_folders_and_the_tail_as_typed() {
+        let tail = r#""C:\Program Files\nodejs\npm.cmd" run "build  it" a\"b"#;
+        let dir = store_dir();
+        let line = helper_args(OUTER, Some(&dir), OsStr::new(tail));
+        assert_eq!(
+            line.to_str().unwrap(),
+            format!(
+                r#"--run-helper 4242:134381211391959336 "{}" "{}" -- {tail}"#,
+                dir.root().display(),
+                dir.journal_dir().display()
+            )
+        );
+        let raw = format!("{EXE} {}", line.to_str().unwrap());
+        assert_eq!(
+            helper(&raw),
+            Some(HelperLine {
+                outer: OUTER,
+                dir: Some(dir),
+                tail: tail.into(),
+            })
+        );
+        let none = helper_args(OUTER, None, OsStr::new("x"));
+        assert_eq!(
+            none.to_str().unwrap(),
+            r#"--run-helper 4242:134381211391959336 "" "" -- x"#
+        );
+        assert_eq!(
+            helper(&format!("{EXE} {}", none.to_str().unwrap())),
+            Some(HelperLine {
+                outer: OUTER,
+                dir: None,
+                tail: "x".into(),
+            })
+        );
+        // Not a `run` form: the outer process never mistakes the helper's line for its own.
+        assert_eq!(run_tail(OsStr::new(&raw)), None);
+    }
+
+    #[test]
+    fn a_folder_with_a_trailing_backslash_comes_back_whole() {
+        let dir = DataDir::split(
+            PathBuf::from(r"D:\data\"),
+            PathBuf::from(r"\\server\share\j\\"),
+        );
+        let line = helper_args(OUTER, Some(&dir), OsStr::new("x y"));
+        let read = helper(&format!("wakeshot.exe {}", line.to_str().unwrap())).unwrap();
+        assert_eq!(read.dir, Some(dir));
+        assert_eq!(read.tail, "x y");
+    }
+
+    #[test]
+    fn any_other_helper_shape_is_none() {
+        let good = r#"w.exe --run-helper 1:2 "C:\d" "C:\j" -- x"#;
+        assert!(helper(good).is_some());
+        for raw in [
+            "w.exe",
+            "w.exe --run-helper",
+            r#"w.exe --run-helper 1:2 "C:\d" "C:\j" --"#,
+            r#"w.exe --run-helper 1:2 "C:\d" "C:\j" --   "#,
+            r#"w.exe --run-helper 1:2 "C:\d" "C:\j" x"#,
+            r#"w.exe --run-helper 1:2 "C:\d" "C:\j" --- x"#,
+            r#"w.exe --run-helper 1:2 "C:\d" -- x"#,
+            r#"w.exe --run-helper 1:2 "C:\d" "" -- x"#,
+            r#"w.exe --run-helper 1:2 "" "C:\j" -- x"#,
+            r#"w.exe --RUN-HELPER 1:2 "C:\d" "C:\j" -- x"#,
+            r#"w.exe --dry-run --run-helper 1:2 "C:\d" "C:\j" -- x"#,
+            r#"w.exe run -- --run-helper 1:2 "C:\d" "C:\j" -- x"#,
+            r#"w.exe --run-helper 1 "C:\d" "C:\j" -- x"#,
+            r#"w.exe --run-helper 1: "C:\d" "C:\j" -- x"#,
+            r#"w.exe --run-helper :2 "C:\d" "C:\j" -- x"#,
+            r#"w.exe --run-helper +1:2 "C:\d" "C:\j" -- x"#,
+            r#"w.exe --run-helper 1:-2 "C:\d" "C:\j" -- x"#,
+            r#"w.exe --run-helper 1:2:3 "C:\d" "C:\j" -- x"#,
+            r#"w.exe --run-helper a:2 "C:\d" "C:\j" -- x"#,
+            r#"w.exe --run-helper 4294967296:2 "C:\d" "C:\j" -- x"#,
+            r#"w.exe --run-helper 1:18446744073709551616 "C:\d" "C:\j" -- x"#,
+        ] {
+            assert_eq!(helper(raw), None, "{raw}");
+        }
+        assert_eq!(
+            helper(r#"w.exe --run-helper 4294967295:18446744073709551615 "C:\d" "C:\j" -- x"#)
+                .map(|line| line.outer),
+            Some(ProcessRef {
+                pid: u32::MAX,
+                start: FileTime(u64::MAX)
+            })
+        );
     }
 
     #[test]
@@ -895,7 +1137,65 @@ mod tests {
             .prop_map(|chars| chars.into_iter().collect())
     }
 
+    /// Any text but empty, with the characters quoting is about, even those no path holds.
+    fn a_folder() -> impl Strategy<Value = String> {
+        proptest::collection::vec(
+            prop::sample::select(vec![
+                'C',
+                ':',
+                '\\',
+                ' ',
+                '\t',
+                '"',
+                'a',
+                '\u{561}',
+                '\u{1F600}',
+            ]),
+            1..10,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    /// The child's arguments, each quoted the MSVC way, joined by their blanks.
+    fn child_text(child: &[(String, bool, bool, String)]) -> String {
+        let mut text = String::new();
+        for (i, (arg, force, doubled, sep)) in child.iter().enumerate() {
+            if i > 0 {
+                text.push_str(sep);
+            }
+            text.push_str(&quote(arg, *force, *doubled));
+        }
+        text
+    }
+
     proptest! {
+        #[test]
+        fn helper_args_read_back_whole(
+            pid in any::<u32>(),
+            start in any::<u64>(),
+            folders in proptest::option::of((a_folder(), a_folder())),
+            child in proptest::collection::vec((an_arg(), any::<bool>(), any::<bool>(), a_blank()), 1..6),
+        ) {
+            let tail = child_text(&child);
+            let outer = ProcessRef { pid, start: FileTime(start) };
+            let dir = folders.map(|(root, journal)| DataDir::split(root.into(), journal.into()));
+            let line = helper_args(outer, dir.as_ref(), OsStr::new(&tail));
+            let raw = format!("{EXE} {}", line.to_str().unwrap());
+            prop_assert_eq!(helper(&raw), Some(HelperLine { outer, dir, tail: tail.into() }), "{}", raw);
+        }
+
+        #[test]
+        fn a_quoted_word_reads_back_as_itself(word in proptest::option::of(a_folder())) {
+            let word = word.unwrap_or_default();
+            let mut units = Vec::new();
+            push_quoted(&mut units, OsStr::new(&word));
+            units.extend(" next".encode_utf16());
+            let (read, end) = next_arg(&units, 0).unwrap();
+            prop_assert_eq!(String::from_utf16(&read).unwrap(), word);
+            prop_assert_eq!(next_arg(&units, end).map(|(w, _)| w), Some("next".encode_utf16().collect()));
+        }
+
+
         #[test]
         fn run_tail_returns_exactly_the_quoted_child_part(
             program in prop::sample::select(vec![
@@ -911,13 +1211,7 @@ mod tests {
             child in proptest::collection::vec((an_arg(), any::<bool>(), any::<bool>(), a_blank()), 1..6),
             blank in a_blank(),
         ) {
-            let mut child_part = String::new();
-            for (i, (arg, force, doubled, sep)) in child.iter().enumerate() {
-                if i > 0 {
-                    child_part.push_str(sep);
-                }
-                child_part.push_str(&quote(arg, *force, *doubled));
-            }
+            let child_part = child_text(&child);
             let flag = if dry_run { format!("--dry-run{blank}") } else { String::new() };
             let raw = format!("{program}{blank}{flag}{run_word}{blank}{dashes}{blank}{child_part}");
 

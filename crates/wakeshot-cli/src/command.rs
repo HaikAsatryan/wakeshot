@@ -18,9 +18,16 @@ pub struct Global {
 /// give `Hook`, never `Bad` or `Help`, since an exit 2 would block the agent's prompt. `values`: the words after
 /// `--checked`, empty without it. A missing word is empty; any other shape gives empty words. An agent no table knows
 /// does nothing.
+///
+/// `RunHelper`: `wakeshot --run-helper <pid>:<start> <data folder> <journal folder> -- <command>`, which only the Store
+/// build's `wakeshot run` writes, to start the command outside the package (`run::helper_main`); not in the help.
+/// Unlike `hook` it is no promise to anyone: the outer process and its helper are the same exe, so the form may change
+/// in any version. A user who types it gets the unknown option error, because the helper runs only for the process its
+/// pid and start time name, and only when that process is its parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Run,
+    RunHelper,
     KeepAwake {
         choice: KeepAwake,
         screen: bool,
