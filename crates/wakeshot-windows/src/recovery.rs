@@ -62,21 +62,41 @@ const POLL_MS: u32 = 1_000;
 /// Stop event names `TrayGuard` tries before it reports the start as failed.
 const NAME_TRIES: u32 = 8;
 
-/// The guard's command line after `--guard`: the tray's pid and start time, and the guard's own stop event.
+/// The guard's command line after `--guard`: the tray's pid and start time, the guard's own stop event, and the
+/// tray's data and journal folders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuardArgs {
     pub tray: ProcessRef,
     pub stop_event: String,
+    /// The tray's folders, so the guard restores the journal the tray wrote whatever its own package identity says
+    /// (review `p9-power-safety`, finding 1). `None`: a tray of an older version started this guard, which then uses
+    /// its own `DataDir::real`, as before.
+    pub dir: Option<DataDir>,
 }
 
 impl GuardArgs {
-    /// `<pid> <start> <stop event>`: all three, nothing more. `Err` says what is wrong, for the log.
+    /// `<pid> <start> <stop event> [<data folder> <journal folder>]`: three or five, nothing more; both folders full
+    /// paths. `Err` says what is wrong, for the log.
     pub fn parse(args: &[OsString]) -> Result<Self, String> {
-        let [pid, start, event] = args else {
-            return Err(format!(
-                "expected 3 arguments (pid, start time, stop event), got {}",
-                args.len()
-            ));
+        let (pid, start, event, dir) = match args {
+            [pid, start, event] => (pid, start, event, None),
+            [pid, start, event, root, journal] => {
+                let full = |path: &OsString| {
+                    let path = PathBuf::from(path);
+                    path.is_absolute().then_some(path)
+                };
+                let (Some(root), Some(journal)) = (full(root), full(journal)) else {
+                    return Err("the data and journal folders must be full paths".to_owned());
+                };
+                (pid, start, event, Some(DataDir::split(root, journal)))
+            }
+            _ => {
+                return Err(format!(
+                    "expected 3 arguments (pid, start time, stop event) or 5 (and the data and journal folders), \
+                     got {}",
+                    args.len()
+                ));
+            }
         };
         let pid = decimal(pid)
             .and_then(|pid| u32::try_from(pid).ok())
@@ -97,17 +117,32 @@ impl GuardArgs {
                 start: FileTime(start),
             },
             stop_event,
+            dir,
         })
     }
 
     /// The arguments that start a guard, `--guard` first; `parse` takes back what follows it.
     pub fn command(&self) -> Vec<OsString> {
-        vec![
+        let mut line: Vec<OsString> = vec![
             "--guard".into(),
             self.tray.pid.to_string().into(),
             self.tray.start.0.to_string().into(),
             self.stop_event.clone().into(),
-        ]
+        ];
+        if let Some(dir) = &self.dir {
+            line.push(dir.root().into());
+            line.push(dir.journal_dir().into());
+        }
+        line
+    }
+}
+
+/// The guard's folders: the ones the tray passed on its command line (`args` is what follows `--guard`), else its own
+/// [`DataDir::real`]. A command line that does not parse falls back too; `GuardArgs::parse` then logs why.
+pub fn guard_data_dir(args: &[OsString]) -> Result<DataDir, WinError> {
+    match GuardArgs::parse(args).ok().and_then(|args| args.dir) {
+        Some(dir) => Ok(dir),
+        None => DataDir::real(),
     }
 }
 
@@ -451,6 +486,9 @@ impl TrayGuard {
         let args = GuardArgs {
             tray: self.tray,
             stop_event: name,
+            // Read here, not once in `new`: a test harness sets its data folder just before it asks for a guard. A
+            // folder that does not read leaves the guard its own, as an older tray would.
+            dir: DataDir::real().ok(),
         };
         let mut line = self.lead.clone();
         line.extend(args.command());
@@ -546,7 +584,9 @@ pub enum Recovered {
     /// Restore mode: the journal's owner runs, so it is a tray of this sign-in and restores itself.
     OwnerAlive(JournalOwner),
     /// The journal does not parse. Restore mode moved it to `journal.json.corrupt` (`set_aside`). The guard leaves
-    /// it: its owner cannot be read, and the RunOnce value still set brings restore mode at the next sign-in.
+    /// it: its owner cannot be read. The GitHub build's RunOnce value, still set, brings restore mode at the next
+    /// sign-in; the Store build has none, so its next tray start does it (the startup task, or when the user opens
+    /// Wakeshot).
     Corrupt { set_aside: bool },
     /// Every try failed for 2 minutes; then the give-up step.
     GaveUp(GiveUp),
@@ -1116,6 +1156,7 @@ mod tests {
         GuardArgs {
             tray,
             stop_event: format!("{STOP_EVENT_PREFIX}{}.1", tray.pid),
+            dir: None,
         }
     }
 
@@ -1395,16 +1436,40 @@ mod tests {
                 start: FileTime(134_381_211_391_959_336),
             },
             stop_event: event.to_owned(),
+            dir: None,
         };
         assert_eq!(good, want);
         let command = good.command();
         assert_eq!(command[0], "--guard");
-        assert_eq!(GuardArgs::parse(&command[1..]), Ok(want));
+        assert_eq!(command.len(), 4);
+        assert_eq!(GuardArgs::parse(&command[1..]), Ok(want.clone()));
 
-        let bad: [&[&str]; 15] = [
+        // A tray of this version passes its folders; the Store layout has two.
+        let root = r"C:\Users\A B\AppData\Local\Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState";
+        let journal = r"C:\Users\A B\.wakeshot";
+        let with =
+            GuardArgs::parse(&os(&["9120", "134381211391959336", event, root, journal])).unwrap();
+        let split = DataDir::split(PathBuf::from(root), PathBuf::from(journal));
+        assert_eq!(
+            with,
+            GuardArgs {
+                dir: Some(split.clone()),
+                ..want.clone()
+            }
+        );
+        let command = with.command();
+        assert_eq!(command.len(), 6);
+        assert_eq!(GuardArgs::parse(&command[1..]), Ok(with.clone()));
+        assert_eq!(guard_data_dir(&command[1..]), Ok(split));
+
+        let bad: [&[&str]; 19] = [
             &[],
             &["1", "2"],
             &["1", "2", event, "x"],
+            &["1", "2", event, root],
+            &["1", "2", event, "relative", journal],
+            &["1", "2", event, root, ""],
+            &["1", "2", event, root, journal, "x"],
             &["", "2", event],
             &["+1", "2", event],
             &["-1", "2", event],
@@ -1441,6 +1506,7 @@ mod tests {
         let args = GuardArgs {
             tray: me,
             stop_event: name,
+            dir: None,
         };
         let run = Run::new(TestOs::default());
         let setter = thread::spawn(move || {
@@ -1480,6 +1546,7 @@ mod tests {
         let args = GuardArgs {
             tray,
             stop_event: name,
+            dir: None,
         };
         let run = Run::new(TestOs::default());
         let ender = thread::spawn(move || {
@@ -2167,12 +2234,13 @@ mod tests {
     const ROLE_TRAY_GONE: u32 = 11;
     const ROLE_BAD_ARGS: u32 = 12;
     const ROLE_NO_EVENT: u32 = 13;
+    const ROLE_NO_FOLDERS: u32 = 14;
     /// How long the guard role lingers after its stop, so a test sees it leaving.
     const ROLE_LINGER_MS: u64 = 500;
 
     /// The child role. Started with `role_lead()` and then `wakeshot-recovery-sleep-ms=<ms>`, it sleeps; with
-    /// `--guard <pid> <start> <event>`, it is a guard that waits as the real one does and exits with its wake as the
-    /// code. Started any other way it ends at once.
+    /// `--guard <pid> <start> <event> <data folder> <journal folder>`, it is a guard that waits as the real one does
+    /// and exits with its wake as the code. Started any other way it ends at once.
     #[test]
     #[ignore = "a child role for the other tests of this module"]
     fn child_role() {
@@ -2190,6 +2258,10 @@ mod tests {
         let Ok(guard) = GuardArgs::parse(&args[at + 1..]) else {
             std::process::exit(ROLE_BAD_ARGS as i32);
         };
+        // The tray passes its own folders, which this process, with the same environment, reads the same.
+        if guard.dir.is_none() || guard.dir != DataDir::real().ok() {
+            std::process::exit(ROLE_NO_FOLDERS as i32);
+        }
         if StopEvent::open(&guard.stop_event).is_err() {
             std::process::exit(ROLE_NO_EVENT as i32);
         }

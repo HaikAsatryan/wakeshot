@@ -248,7 +248,7 @@ fn read_command_line(process: HANDLE, search: impl Fn(&[u16]) -> bool) -> Result
         let Some(raw) = at.checked_add(len).and_then(|end| view.get(at..end)) else {
             return Err(WinError {
                 call: CALL,
-                code: hresult(E_INVALIDARG),
+                code: win32_code(E_INVALIDARG),
             });
         };
         let (pairs, _) = raw.as_chunks::<2>();
@@ -299,7 +299,7 @@ fn integrity_rid(token: HANDLE) -> Result<u32, WinError> {
         match *GetSidSubAuthorityCount(sid) {
             0 => Err(WinError {
                 call: CALL,
-                code: hresult(E_INVALIDARG),
+                code: win32_code(E_INVALIDARG),
             }),
             count => Ok(*GetSidSubAuthority(sid, u32::from(count) - 1)),
         }
@@ -337,7 +337,7 @@ impl ProcessHandle {
                 Ok(Some(Self { handle, process }))
             }
             Ok(_) => Ok(None),
-            Err(e) if e.call == "OpenProcess" && e.code == hresult(E_INVALIDARG) => Ok(None),
+            Err(e) if e.call == "OpenProcess" && e.code == win32_code(E_INVALIDARG) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -644,7 +644,7 @@ fn start_through_explorer(exe: &Path, args: &OsStr, show: SHOW_WINDOW_CMD) -> Re
     if file.contains(&0) || args.contains(&0) {
         return Err(WinError {
             call: "ShellExecute",
-            code: hresult(E_INVALIDARG),
+            code: win32_code(E_INVALIDARG),
         });
     }
     let (answer, wait) = mpsc::channel();
@@ -655,7 +655,7 @@ fn start_through_explorer(exe: &Path, args: &OsStr, show: SHOW_WINDOW_CMD) -> Re
         })
         .map_err(|_| WinError {
             call: "CreateThread",
-            code: hresult(E_INVALIDARG),
+            code: win32_code(E_INVALIDARG),
         })?;
     match wait.recv_timeout(Duration::from_millis(EXPLORER_WAIT_MS)) {
         Ok(result) => result,
@@ -665,7 +665,7 @@ fn start_through_explorer(exe: &Path, args: &OsStr, show: SHOW_WINDOW_CMD) -> Re
         }),
         Err(RecvTimeoutError::Disconnected) => Err(WinError {
             call: "ShellExecute",
-            code: hresult(E_INVALIDARG),
+            code: win32_code(E_INVALIDARG),
         }),
     }
 }
@@ -678,7 +678,7 @@ fn explorer_shell_execute(file: &[u16], args: &[u16], show: i32) -> Result<(), W
     if init.is_err() {
         return Err(WinError {
             call: "CoInitializeEx",
-            code: hresult(init),
+            code: win32_code(init),
         });
     }
     let result = (|| -> Result<(), WinError> {
@@ -963,12 +963,18 @@ fn duplicate(handle: HANDLE) -> Result<HANDLE, WinError> {
 fn failed(call: &'static str, e: &windows::core::Error) -> WinError {
     WinError {
         call,
-        code: hresult(e.code()),
+        code: win32_code(e.code()),
     }
 }
 
-fn hresult(code: windows::core::HRESULT) -> u32 {
-    code.0 as u32
+/// The Win32 code when the HRESULT wraps one (0x8007xxxx), as `store`, `recovery` and `package` report codes, so a log
+/// line says 2 for a missing file, not 2147942402; any other HRESULT whole.
+fn win32_code(code: windows::core::HRESULT) -> u32 {
+    let hresult = code.0 as u32;
+    match hresult & 0xFFFF_0000 == 0x8007_0000 {
+        true => hresult & 0xFFFF,
+        false => hresult,
+    }
 }
 
 /// One record of the system process list, with the fields this module reads. An open handle does not keep an ended
@@ -1237,7 +1243,7 @@ fn raw_command_line(exe: &OsStr, args: &OsStr) -> Result<Vec<u16>, WinError> {
     if line.contains(&0) {
         return Err(WinError {
             call: "CreateProcessW",
-            code: hresult(E_INVALIDARG),
+            code: win32_code(E_INVALIDARG),
         });
     }
     line.push(0);
@@ -1258,7 +1264,7 @@ fn command_line(exe: &OsStr, args: &[OsString]) -> Result<Vec<u16>, WinError> {
     if line.contains(&0) {
         return Err(WinError {
             call: "CreateProcessW",
-            code: hresult(E_INVALIDARG),
+            code: win32_code(E_INVALIDARG),
         });
     }
     line.push(0);
@@ -1714,7 +1720,7 @@ mod tests {
     fn denied_open_falls_back_to_list() {
         let denied = WinError {
             call: "OpenProcess",
-            code: hresult(E_ACCESSDENIED),
+            code: win32_code(E_ACCESSDENIED),
         };
         let locked = start_locked();
         let child = locked.0.process();
@@ -2305,6 +2311,32 @@ mod tests {
         }
     }
 
+    /// A failed start says the Win32 code, 2 for a missing file, as the other modules' errors do, never the HRESULT
+    /// that wraps it (2147942402).
+    #[test]
+    fn a_failed_start_gives_the_win32_code() {
+        let missing = std::env::temp_dir().join(format!(
+            "wakeshot-process-missing-{}.exe",
+            std::process::id()
+        ));
+        for flavor in [Flavor::Github, store_flavor()] {
+            assert_eq!(
+                spawn_outside_package(&flavor, &missing, OsStr::new("")).map(|h| h.process()),
+                Err(WinError {
+                    call: "CreateProcessW",
+                    code: ERROR_FILE_NOT_FOUND.0
+                })
+            );
+        }
+        assert_eq!(
+            spawn_outside_tree(&missing, &[]).map(|s| s.outside_tree),
+            Err(WinError {
+                call: "CreateProcessW",
+                code: ERROR_FILE_NOT_FOUND.0
+            })
+        );
+    }
+
     #[test]
     fn raw_command_line_keeps_the_text_as_typed() {
         let line = |exe: &str, args: &str| {
@@ -2444,7 +2476,7 @@ mod tests {
         let nul = [OsString::from("a\0b")];
         assert_eq!(
             command_line(exe, &nul).unwrap_err().code,
-            hresult(E_INVALIDARG)
+            win32_code(E_INVALIDARG)
         );
     }
 

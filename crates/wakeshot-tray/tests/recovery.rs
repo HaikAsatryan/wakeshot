@@ -13,6 +13,7 @@ use wakeshot_core::process::{Lookup, ProcessRef};
 use wakeshot_windows::power::journal::GuardControl;
 use wakeshot_windows::process::{self, Liveness, SystemLiveness};
 use wakeshot_windows::recovery::{GuardArgs, STOP_EVENT_PREFIX, StopEvent, TrayGuard};
+use wakeshot_windows::store::DataDir;
 use wakeshot_windows::testing::MemoryLog;
 
 const TRAY_EXE: &str = env!("CARGO_BIN_EXE_wakeshot-tray");
@@ -107,7 +108,7 @@ impl Kid {
         Self::start(Command::new(exe).args(args), "sleeping tray")
     }
 
-    /// The tray exe as a guard, with `dir` as its data folder.
+    /// The tray exe as a guard, with `dir` as its own data folder (`WAKESHOT_DATA_DIR`).
     fn guard(args: &GuardArgs, dir: &TempDir) -> Self {
         let mut command = Command::new(TRAY_EXE);
         command.args(args.command()).env(DATA_DIR_ENV, &dir.0);
@@ -174,14 +175,18 @@ fn guard_exits_when_its_tray_dies() {
         return;
     }
     let dir = TempDir::new("tray-dies");
+    // The guard's own folder. The tray's folders on its command line win over it, so the journal the tray wrote is
+    // found whatever the guard's own package identity says (review `p9-power-safety`, finding 1).
+    let own = TempDir::new("tray-dies-own");
     let mut tray = Kid::sleeping();
     let name = event_name();
     let _event = StopEvent::create(&name).unwrap().expect("a new name");
     let args = GuardArgs {
         tray: tray.process(),
         stop_event: name,
+        dir: Some(DataDir::at(dir.0.clone())),
     };
-    let mut guard = Kid::guard(&args, &dir);
+    let mut guard = Kid::guard(&args, &own);
     dir.wait_for_line("guard started for tray pid");
     // Time to open the tray and its event, so the guard sees the end rather than a tray already gone.
     thread::sleep(Duration::from_millis(300));
@@ -202,6 +207,14 @@ fn guard_exits_when_its_tray_dies() {
     assert!(!log.contains("is not running"), "{log}");
     assert!(log.contains(" guard "), "the process column: {log}");
     dir.assert_only_logs();
+    let left: Vec<OsString> = fs::read_dir(&own.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the guard's own folder stays empty: {left:?}"
+    );
 }
 
 #[test]
@@ -213,9 +226,11 @@ fn guard_exits_stopped_when_its_event_is_set() {
     let tray = Kid::sleeping();
     let name = event_name();
     let event = StopEvent::create(&name).unwrap().expect("a new name");
+    // No folders: the three-argument form a tray of an older version starts, so the guard uses its own.
     let args = GuardArgs {
         tray: tray.process(),
         stop_event: name,
+        dir: None,
     };
     let mut guard = Kid::guard(&args, &dir);
     dir.wait_for_line("guard started for tray pid");

@@ -9,11 +9,12 @@ use wakeshot_windows::power::journal::FileNet;
 use wakeshot_windows::power::plan::Win32Power;
 use wakeshot_windows::process::SystemLiveness;
 use wakeshot_windows::recovery::{self, GuardArgs, RecoveryDeps, Win32Recovery};
-use wakeshot_windows::store::{AutoStart, DataDir, Names};
+use wakeshot_windows::store::{AutoStart, Names};
 
-/// `args`: what follows `--guard` (the tray's pid, start time and the stop event).
+/// `args`: what follows `--guard` (the tray's pid, start time and the stop event, then the tray's folders).
 pub fn run(args: &[OsString]) -> ExitCode {
-    let Ok(dir) = DataDir::real() else {
+    // The tray's folders, never this process's own identity, decide where the journal is.
+    let Ok(dir) = recovery::guard_data_dir(args) else {
         return ExitCode::from(recovery::EXIT_FAILED);
     };
     let log = recovery::open_log(&dir, Proc::Guard);

@@ -1030,8 +1030,8 @@ mod tests {
             hopped.log,
             [(
                 Level::Warn,
-                // 0x80070002: `process` keeps the HRESULT of a missing file.
-                "run: helper not started, CreateProcessW failed with 2147942402; the command runs in this process"
+                // 2: `process` gives the Win32 code of a missing file, as the other modules do.
+                "run: helper not started, CreateProcessW failed with 2; the command runs in this process"
                     .into()
             )]
         );

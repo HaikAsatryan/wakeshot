@@ -36,9 +36,9 @@ the active plan and its values if they differ from BEFORE, deletes the copy and 
 never names the real plan, so no step can change it unless a hook writes the wrong plan.
 
 Run it unelevated (Medium), as users run Wakeshot: an elevated run installs with a token no user has. -AllowElevated
-is for a CI runner, where every process is elevated. It refuses while a Wakeshot tray runs, Wakeshot is installed, a
-journal exists (the GitHub build's, or any file in the Store build's %USERPROFILE%\.wakeshot), or a "Wakeshot test
-e2e" plan is active.
+is for a CI runner, where every process is elevated. It refuses while a Wakeshot tray runs, Wakeshot is installed
+(the GitHub build, or the Store build's package), a journal exists (the GitHub build's, or any file in the Store
+build's %USERPROFILE%\.wakeshot), or a "Wakeshot test e2e" plan is active.
 
 Where the terminal opens elevated (the test laptop's does), a .cmd opened with explorer.exe runs at Medium
 (research.md, "Medium launches through Explorer and console stop events"); the second example is such a .cmd. Write
@@ -93,6 +93,8 @@ $Journal = Join-Path $DataDir 'journal.json'
 # The Store build's journal folder (store.rs, DataDir and RealPlaces): it holds only journal files, and only while
 # that build may own power settings.
 $StoreJournalDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.wakeshot'
+# The Store build's package family (package.rs, STORE_FAMILY).
+$StoreFamily = 'Haik.Wakeshot_ys8fx5e73rvh0'
 $HookLog = Join-Path $DataDir 'logs\wakeshot.log'
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Wakeshot.lnk'
 $VeloTemp = Join-Path ([IO.Path]::GetTempPath()) "velopack_$PackId"
@@ -590,6 +592,34 @@ function Test-MutexExists([string] $Name) {
     }
 }
 
+# GetPackagesByPackageFamily, as power_check reads it (package.rs, family_registered): no Appx module, so it works the
+# same in Windows PowerShell and PowerShell 7.
+if (-not ('WakeshotE2e.Package' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+namespace WakeshotE2e {
+    public static class Package {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetPackagesByPackageFamily(string family, ref uint count, IntPtr fullNames, ref uint bufferLength, IntPtr buffer);
+
+        // true: a package of the family is installed for this user. A size query: 0 with a count of 0 is none, 122
+        // (the names would need a buffer) is at least one, anything else is an error.
+        public static bool Registered(string family) {
+            uint count = 0;
+            uint length = 0;
+            int rc = GetPackagesByPackageFamily(family, ref count, IntPtr.Zero, ref length, IntPtr.Zero);
+            if (rc == 0) return count > 0;
+            if (rc == 122) return true;
+            throw new Win32Exception(rc);
+        }
+    }
+}
+'@
+}
+
 # ---- Refusals: nothing has changed yet.
 
 # First the places a real Wakeshot leaves its marks, the ones power_check reads (store.rs RealPlaces): a running
@@ -642,6 +672,18 @@ if (Test-Path -LiteralPath $StoreJournalDir) {
 }
 if ($storeJournals) {
     Say "e2e: refused: $($storeJournals[0].FullName) exists, so the Store build of Wakeshot may own power settings now. Open it, or run ``wakeshot restore`` from it, first."
+    exit 2
+}
+# An installed Store build can start its tray during the run: its startup task at a sign-in, or a GitHub tray that
+# hands over to it.
+try {
+    $storeInstalled = [WakeshotE2e.Package]::Registered($StoreFamily)
+} catch {
+    Say "e2e: refused: whether the Store build of Wakeshot is installed cannot be read ($($_.Exception.Message))."
+    exit 2
+}
+if ($storeInstalled) {
+    Say "e2e: refused: the Store build of Wakeshot is installed (package $StoreFamily). Remove it first (Settings > Apps > Installed apps > Wakeshot > Uninstall)."
     exit 2
 }
 $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'wakeshot*' })

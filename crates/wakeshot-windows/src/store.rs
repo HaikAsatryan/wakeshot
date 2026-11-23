@@ -59,11 +59,11 @@ pub enum DataFile {
 
 /// The data folder and the journal's folder. The GitHub build keeps both in `%LocalAppData%\Wakeshot`. The Store
 /// build keeps its data in its package's LocalState and `journal.json` and `journal.json.corrupt` in
-/// `%USERPROFILE%\.wakeshot`, a real folder outside the package, which exists only while one of them does: Windows
-/// deletes LocalState at removal and at a Store reset, and the journal must outlive both so a guard or a reinstall can
-/// still restore. `journal.json.corrupt.seen` only records a notice shown, so it stays in the data folder, which a
-/// removal deletes; after a reset the notice shows once more. `--dry-run` uses a `dry-run` folder under each; tests use
-/// any folders.
+/// `%USERPROFILE%\.wakeshot`, a real, hidden folder outside the package, which exists only while one of them does:
+/// Windows deletes LocalState at removal and at a Store reset, and the journal must outlive both so a guard or a
+/// reinstall can still restore. `journal.json.corrupt.seen`, the last copy of a corrupt journal's bytes after its
+/// notice showed, stays in the data folder, and goes with a removal or a reset. `--dry-run` uses a `dry-run` folder
+/// under each; tests use any folders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataDir {
     root: PathBuf,
@@ -135,6 +135,16 @@ impl DataDir {
         self.root.join("logs")
     }
 
+    /// Every folder whose files `write_atomic` writes, so a stale temp clean-up looks in each: the data folder,
+    /// `holds\`, and the journal folder when it is a folder of its own.
+    pub fn written_folders(&self) -> Vec<PathBuf> {
+        let mut folders = vec![self.root.clone(), self.holds()];
+        if self.journal != self.root {
+            folders.push(self.journal.clone());
+        }
+        folders
+    }
+
     /// `over` is the `WAKESHOT_DATA_DIR` value. An empty one counts as unset: it would name the working folder.
     fn real_for(flavor: &Flavor, over: Option<OsString>) -> Result<Self, WinError> {
         if let Some(root) = over.filter(|root| !root.is_empty()) {
@@ -199,6 +209,18 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), WinError> {
 /// The target's file name when `name` is a temp file name of [`write_atomic`], `<target>.<pid>.<n>.<16 hex>.tmp`;
 /// `None` for any other name, so a cleanup deletes only those (`docs/agent-hooks.md`, "The hook command" step 5).
 pub fn temp_target(name: &str) -> Option<&str> {
+    temp_parts(name).map(|(target, _)| target)
+}
+
+/// The writer's pid in a temp file name of [`write_atomic`] (the same shape as [`temp_target`]); `None` for any other
+/// name, or a pid above `u32`. The stale temp clean-up asks with it whether the writer still runs.
+pub fn temp_pid(name: &str) -> Option<u32> {
+    temp_parts(name).and_then(|(_, pid)| pid.parse().ok())
+}
+
+/// The target and the pid text of a temp file name of [`write_atomic`]: one parser for both readers, so they cannot
+/// drift from `temp_name` apart.
+fn temp_parts(name: &str) -> Option<(&str, &str)> {
     let mut parts = name.strip_suffix(".tmp")?.rsplitn(4, '.');
     let random = parts.next()?;
     let n = parts.next()?;
@@ -209,7 +231,7 @@ pub fn temp_target(name: &str) -> Option<&str> {
         && random
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    (hex && digits(n) && digits(pid)).then_some(target)
+    (hex && digits(n) && digits(pid)).then_some((target, pid))
 }
 
 /// A fresh temp name for the file `name`. The random part keeps another process from guessing the next name to block
@@ -440,6 +462,39 @@ fn read_to_end(file: HANDLE) -> Result<Vec<u8>, WinError> {
         }
         out.extend_from_slice(&buf[..read as usize]);
     }
+}
+
+/// Sets the hidden attribute of `path`, a file or folder, and keeps the attributes it has. `true`: it was not hidden.
+pub fn hide(path: &Path) -> Result<bool, WinError> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+        FILE_ATTRIBUTE_TEMPORARY, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
+        INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+    // The attributes `SetFileAttributesW` takes (Microsoft, SetFileAttributesW); a folder's own bit is not one.
+    const SETTABLE: u32 = FILE_ATTRIBUTE_ARCHIVE.0
+        | FILE_ATTRIBUTE_HIDDEN.0
+        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0
+        | FILE_ATTRIBUTE_OFFLINE.0
+        | FILE_ATTRIBUTE_READONLY.0
+        | FILE_ATTRIBUTE_SYSTEM.0
+        | FILE_ATTRIBUTE_TEMPORARY.0;
+    let name = wide("GetFileAttributesW", path.as_os_str())?;
+    // SAFETY: `name` is NUL-terminated and lives for the call.
+    let now = unsafe { GetFileAttributesW(PCWSTR(name.as_ptr())) };
+    if now == INVALID_FILE_ATTRIBUTES {
+        // SAFETY: plain call, right after the failed one.
+        return Err(win32("GetFileAttributesW", unsafe { GetLastError() }));
+    }
+    if now & FILE_ATTRIBUTE_HIDDEN.0 != 0 {
+        return Ok(false);
+    }
+    let attributes = FILE_FLAGS_AND_ATTRIBUTES((now & SETTABLE) | FILE_ATTRIBUTE_HIDDEN.0);
+    // SAFETY: `name` is NUL-terminated and lives for the call.
+    unsafe { SetFileAttributesW(PCWSTR(name.as_ptr()), attributes) }
+        .map_err(|e| core_error("SetFileAttributesW", &e))?;
+    Ok(true)
 }
 
 /// `true`: the file existed and is gone now.
@@ -879,6 +934,9 @@ pub enum RealSign {
     InstallFolder { path: PathBuf },
     /// Velopack's uninstall key, under `HKCU`.
     UninstallKey { key: String },
+    /// The Store build's package is installed for this user: its startup task, or a GitHub tray that hands over to
+    /// it, can start its tray during a run.
+    StorePackage { family: String },
     /// The Run value, and no switch value that says off: Windows starts it at the next sign-in.
     StartsAtLogin { command: String },
     /// `journal.json` in the GitHub build's data folder, or any file in the Store build's journal folder, which holds
@@ -903,6 +961,8 @@ pub struct RealPlaces {
     pub data_dir: DataDir,
     /// The Store build's journal folder, `%USERPROFILE%\.wakeshot`.
     pub store_journal_dir: PathBuf,
+    /// The Store build's package family (`package::STORE_FAMILY`).
+    pub store_family: String,
     /// The Run value `Wakeshot`, its switch value and the RunOnce value `WakeshotRestore`.
     pub auto: AutoStart,
 }
@@ -921,6 +981,7 @@ impl RealPlaces {
             ),
             data_dir: DataDir::at(local.join("Wakeshot")),
             store_journal_dir: profile()?.join(JOURNAL_FOLDER),
+            store_family: package::STORE_FAMILY.to_owned(),
             auto: AutoStart::real(),
         })
     }
@@ -957,6 +1018,16 @@ impl RealPlaces {
             Ok(false) => {}
             Err(e) => signs.push(unread(
                 format!(r"the uninstall key HKCU\{}", self.uninstall_key),
+                e,
+            )),
+        }
+        match package::family_registered(&self.store_family) {
+            Ok(true) => signs.push(RealSign::StorePackage {
+                family: self.store_family.clone(),
+            }),
+            Ok(false) => {}
+            Err(e) => signs.push(unread(
+                format!("the Store package {}", self.store_family),
                 e,
             )),
         }
@@ -1714,7 +1785,87 @@ mod tests {
             ),
         ] {
             assert_eq!(temp_target(&name), target, "{name}");
+            // One parser: the pid reads exactly where the target does.
+            assert_eq!(temp_pid(&name).is_some(), target.is_some(), "{name}");
         }
+    }
+
+    /// The stale temp clean-up's pid comes from the name `temp_name` makes now (review `p9-power-safety`, finding 5:
+    /// `app/startup.rs` parsed an older shape); whatever the random part, digits only or not.
+    #[test]
+    fn temp_pid_reads_the_names_write_atomic_makes() {
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let name = temp_name(OsStr::new("journal.json")).into_string().unwrap();
+            assert_eq!(temp_pid(&name), Some(pid), "{name}");
+        }
+        assert_eq!(
+            temp_pid("run-77.json.4242.3.0123456789012345.tmp"),
+            Some(4242)
+        );
+        assert_eq!(
+            temp_pid("x.json.4294967296.0.0123456789abcdef.tmp"),
+            None,
+            "above u32"
+        );
+        assert_eq!(temp_pid("config.json.1234.0.tmp"), None, "the old shape");
+    }
+
+    #[test]
+    fn written_folders_take_the_journal_folder_when_apart() {
+        let one = DataDir::at(PathBuf::from(r"C:\data"));
+        assert_eq!(
+            one.written_folders(),
+            [PathBuf::from(r"C:\data"), PathBuf::from(r"C:\data\holds")]
+        );
+        let split = DataDir::split(PathBuf::from(r"C:\ls"), PathBuf::from(r"C:\home\.wakeshot"));
+        assert_eq!(
+            split.written_folders(),
+            [
+                PathBuf::from(r"C:\ls"),
+                PathBuf::from(r"C:\ls\holds"),
+                PathBuf::from(r"C:\home\.wakeshot")
+            ]
+        );
+    }
+
+    #[test]
+    fn hide_sets_the_hidden_attribute_once_and_keeps_the_rest() {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+        };
+
+        let dir = TempDir::new("hide");
+        let folder = dir.0.join(".wakeshot");
+        fs::create_dir(&folder).unwrap();
+        let attributes = |path: &Path| fs::metadata(path).unwrap().file_attributes();
+        assert_eq!(attributes(&folder) & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        assert_eq!(hide(&folder), Ok(true));
+        assert_ne!(attributes(&folder) & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        assert_ne!(attributes(&folder) & FILE_ATTRIBUTE_DIRECTORY.0, 0);
+        assert_eq!(hide(&folder), Ok(false), "already hidden");
+        // A hidden folder still empties and goes as any other.
+        fs::remove_dir(&folder).unwrap();
+
+        let file = dir.0.join("ro.txt");
+        fs::write(&file, b"x").unwrap();
+        let writable = fs::metadata(&file).unwrap().permissions();
+        let mut perms = writable.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+        assert_eq!(hide(&file), Ok(true));
+        assert_ne!(
+            attributes(&file) & FILE_ATTRIBUTE_READONLY.0,
+            0,
+            "read-only kept"
+        );
+        // Writable again, so the temp folder's clean-up can delete it.
+        fs::set_permissions(&file, writable).unwrap();
+
+        let missing = hide(&dir.0.join("missing")).unwrap_err();
+        assert_eq!(missing.call, "GetFileAttributesW");
+        assert_eq!(missing.code, ERROR_FILE_NOT_FOUND.0);
     }
 
     /// Hard-link support is per file system: NTFS has it (`%TEMP%` was on NTFS on the test laptop).
@@ -2075,6 +2226,7 @@ mod tests {
                 uninstall_key: format!(r"{}\Uninstall\{PACK_ID}", key.path()),
                 data_dir: DataDir::at(dir.0.join("Wakeshot")),
                 store_journal_dir: dir.0.join(".wakeshot"),
+                store_family: "Wakeshot.NoSuchPackage_0000000000000".to_owned(),
                 auto: AutoStart::at(key.path()),
             };
             Self {
@@ -2136,6 +2288,7 @@ mod tests {
         // Not `DataDir::real`, which a debug build moves with `WAKESHOT_DATA_DIR`.
         assert_eq!(real.data_dir.root(), local.join("Wakeshot"));
         assert_eq!(real.store_journal_dir, profile().unwrap().join(".wakeshot"));
+        assert_eq!(real.store_family, "Haik.Wakeshot_ys8fx5e73rvh0");
         assert_eq!(real.auto, AutoStart::real());
     }
 
@@ -2299,6 +2452,40 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The Store package is a sign; a family nobody installed is none, and one that does not read is `Unread`. The
+    /// rig's family is installed nowhere, so the other tests see no package.
+    #[test]
+    fn real_signs_a_store_package_only_when_registered() {
+        let mut rig = RealRig::new("store::real_signs_a_store_package_only_when_registered");
+        assert_eq!(rig.places.signs(), NONE);
+        rig.places.store_family = "no family here".to_owned();
+        match rig.places.signs().as_slice() {
+            [RealSign::Unread { what, error }] => {
+                assert_eq!(what, "the Store package no family here");
+                assert_eq!(error.call, "GetPackagesByPackageFamily");
+            }
+            other => panic!("one unread sign, got {other:?}"),
+        }
+    }
+
+    /// Run with `cargo test --locked -p wakeshot-windows -- --ignored store::`. Needs a signed-in desktop, where
+    /// Windows runs packaged processes of its own; one of their families stands in for the Store build's.
+    #[test]
+    #[ignore = "needs a signed-in desktop with packaged processes running"]
+    fn real_signs_a_registered_store_package() {
+        use crate::process::{Liveness, SystemLiveness};
+
+        let family = SystemLiveness
+            .list()
+            .unwrap()
+            .into_iter()
+            .find_map(|entry| package::process_family(entry.pid).ok().flatten())
+            .expect("a packaged process runs");
+        let mut rig = RealRig::new("store::real_signs_a_registered_store_package");
+        rig.places.store_family = family.clone();
+        assert_eq!(rig.places.signs(), [RealSign::StorePackage { family }]);
     }
 
     /// The Store build's journal folder: any file in it is a sign, a corrupt journal or a temp file too; the folder

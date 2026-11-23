@@ -18,7 +18,8 @@ use windows::Win32::Foundation::ERROR_BUSY;
 
 use crate::log::{Level, Log};
 use crate::power::journal::{
-    FileNet, NoGuard, apply_locked, check_locked, mark_corrupt_seen, reset_locked, restore_locked,
+    self, FileNet, NoGuard, apply_locked, check_locked, mark_corrupt_seen, reset_locked,
+    restore_locked,
 };
 use crate::power::plan::{DryRunPower, Win32Power};
 use crate::process::Liveness;
@@ -414,7 +415,11 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
         };
         let corrupt = self.dir.file(DataFile::JournalCorrupt);
         let then = match std::fs::remove_file(&corrupt) {
-            Ok(()) => "deleted instead, so no later start reports it again".to_owned(),
+            Ok(()) => {
+                // The Store layout's journal folder may be empty now; it should not outlive its last journal file.
+                let _ = journal::remove_empty_journal_folder(&self.dir);
+                "deleted instead, so no later start reports it again".to_owned()
+            }
             Err(d) => format!("not deleted either ({d}): the next start reports it again"),
         };
         let text = format!(
@@ -1665,6 +1670,44 @@ mod tests {
         assert!(rig.executor().startup().corrupt);
         assert_eq!(fs::read(&seen).unwrap(), b"{ set aside by the guard");
         assert!(!rig.executor().startup().corrupt);
+    }
+
+    /// The Store layout: when the move to `.seen` fails and the corrupt file is deleted instead, the journal folder in
+    /// the profile goes too once it is empty (review `p9-power-safety`, finding 5).
+    #[test]
+    fn startup_corrupt_fallback_takes_the_empty_store_journal_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let rig = Rig::new("start-corrupt-split");
+        let root = rig.dir.0.join("LocalState");
+        let folder = rig.dir.0.join(".wakeshot");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let data = DataDir::split(root.clone(), folder.clone());
+        fs::write(data.file(DataFile::JournalCorrupt), b"{ set aside").unwrap();
+        let seen = data.file(DataFile::JournalCorruptSeen);
+        fs::write(&seen, b"an older one").unwrap();
+        // Held open without delete sharing, so the move over it fails.
+        let seen_held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&seen)
+            .unwrap();
+        let mut executor = PowerExecutor::new(
+            rig.fake.clone(),
+            rig.fake.clone(),
+            ME,
+            rig.names.clone(),
+            data,
+            rig.liveness.clone(),
+            rig.log.clone(),
+        );
+        assert!(executor.startup().corrupt);
+        drop(seen_held);
+        assert!(rig.warned("deleted instead"));
+        assert!(!folder.exists(), "the emptied journal folder goes");
+        assert!(root.is_dir());
     }
 
     #[test]

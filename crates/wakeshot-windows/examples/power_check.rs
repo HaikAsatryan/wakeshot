@@ -3103,7 +3103,11 @@ mod guard {
     /// `true`: this sign stops `cmd`.
     pub fn stops(cmd: &Cmd, sign: &RealSign) -> bool {
         match sign {
-            RealSign::TrayRuns { .. } | RealSign::Unread { .. } => changes(cmd),
+            // An installed Store package can start a tray mid-run: its startup task at a sign-in, or a GitHub tray
+            // that hands over to it.
+            RealSign::TrayRuns { .. } | RealSign::Unread { .. } | RealSign::StorePackage { .. } => {
+                changes(cmd)
+            }
             // `cleanup` touches only what its own run records name, and a power_check run's leftover is its job.
             RealSign::Journal { .. } | RealSign::RunOnce { .. } => {
                 changes(cmd) && *cmd != Cmd::Cleanup
@@ -3129,6 +3133,10 @@ mod guard {
             RealSign::UninstallKey { key } => {
                 format!(r"Wakeshot is installed (HKCU\{key}): {INSTALLED}")
             }
+            RealSign::StorePackage { family } => format!(
+                "the Store build of Wakeshot is installed (package {family}): its startup task or a GitHub tray can \
+                 start it during the run; remove it first (Settings > Apps > Installed apps > Wakeshot > Uninstall)"
+            ),
             RealSign::StartsAtLogin { command } => format!(
                 "Wakeshot starts at the next sign-in (Run value Wakeshot = {command}): for a sign-out test turn it \
                  off in Settings > Apps > Startup first"
@@ -4010,7 +4018,33 @@ mod tests {
                     code: 6,
                 },
             },
+            RealSign::StorePackage {
+                family: "Haik.Wakeshot_ys8fx5e73rvh0".to_owned(),
+            },
         ]
+    }
+
+    #[test]
+    fn guard_stops_on_an_installed_store_package() {
+        let signs = sign_of_each();
+        let store = &signs[7..8];
+        for c in every_command() {
+            let verdict = guard::verdict(&c, false, store);
+            if !guard::changes(&c) {
+                let notes = verdict.unwrap();
+                assert_eq!(notes.len(), 1, "{c:?}");
+                assert!(notes[0].starts_with("note: the Store build"), "{notes:?}");
+                continue;
+            }
+            let why = verdict.unwrap_err();
+            assert!(
+                why.contains(
+                    "the Store build of Wakeshot is installed (package Haik.Wakeshot_ys8fx5e73rvh0)"
+                ),
+                "{why}"
+            );
+            assert!(why.contains("remove it first"), "{why}");
+        }
     }
 
     #[test]
@@ -4155,17 +4189,18 @@ mod tests {
     fn guard_lists_every_stopping_sign_and_notes_the_rest() {
         let all = sign_of_each();
         let why = guard::verdict(&Cmd::FakeTray, false, &all).unwrap_err();
-        // The tray, start at login, the journal, the RunOnce value and the unread lock; not the install.
-        assert_eq!(why.lines().count(), 1 + 5, "{why}");
-        assert!(!why.contains("installed"), "{why}");
+        // The tray, start at login, the journal, the RunOnce value, the unread lock and the Store package; not the
+        // GitHub install.
+        assert_eq!(why.lines().count(), 1 + 6, "{why}");
+        assert!(!why.contains("\n  Wakeshot is installed"), "{why}");
         let why = guard::verdict(&cmd(&["hold"]), false, &all).unwrap_err();
-        assert_eq!(why.lines().count(), 1 + 4, "{why}");
+        assert_eq!(why.lines().count(), 1 + 5, "{why}");
         let notes = guard::verdict(&Cmd::Cleanup, true, &all).unwrap();
         let stops = notes
             .iter()
             .filter(|n| n.starts_with("a run without --plan-only stops here: "))
             .count();
-        assert_eq!((stops, notes.len()), (2, all.len()), "{notes:?}");
+        assert_eq!((stops, notes.len()), (3, all.len()), "{notes:?}");
     }
 
     /// Real, read only: the token and the plan names read on any Windows PC.

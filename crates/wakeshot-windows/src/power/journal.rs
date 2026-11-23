@@ -421,6 +421,24 @@ impl<G: GuardControl> FileNet<G> {
         }
     }
 
+    /// The Store layout's journal folder sits in the profile root, where Explorer shows a plain folder (a leading dot
+    /// hides nothing on Windows), and it holds the one file that leads back to the user's values: hidden, a user who
+    /// tidies the profile does not see it (review `p9-power-safety`, finding 2). Checked at each save, so a folder made
+    /// visible again is hidden again. A failure only logs: the journal is written.
+    fn hide_journal_folder(&self) {
+        let folder = self.dir.journal_dir();
+        if folder == self.dir.root() {
+            return;
+        }
+        if let Err(e) = store::hide(folder) {
+            let text = format!(
+                "journal folder not hidden: {} failed with {}",
+                e.call, e.code
+            );
+            self.note(Level::Warn, &text);
+        }
+    }
+
     /// [`remove_empty_journal_folder`], logged. A failure is only logged: the journal itself is gone, and the next
     /// save makes the folder again if it is missing.
     fn remove_journal_folder(&self) {
@@ -524,6 +542,7 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
             code: ERROR_INVALID_DATA.0,
         })?;
         store::write_atomic(&self.path(DataFile::Journal), &bytes)?;
+        self.hide_journal_folder();
         let mut text = format!(
             "journal saved: owner pid {} start {} session {};",
             file.owner.pid, file.owner.proc_start.0, file.owner.session
@@ -635,7 +654,7 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
 /// journal file is in it: so it goes when it is empty. Never the data folder, and never a folder with anything in it
 /// (`remove_dir` deletes only an empty one). `true`: it was deleted; `false`: one folder for all, already gone, or
 /// not empty.
-fn remove_empty_journal_folder(dir: &DataDir) -> Result<bool, WinError> {
+pub(crate) fn remove_empty_journal_folder(dir: &DataDir) -> Result<bool, WinError> {
     let folder = dir.journal_dir();
     if folder == dir.root() {
         return Ok(false);
@@ -957,6 +976,12 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn hidden(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        fs::metadata(path).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
@@ -1570,10 +1595,12 @@ mod tests {
         let mut net = FileNet::dry_run(data.clone(), log.clone());
         let file = journal(vec![known(SettingKey::LidDc, false)]);
 
-        // No folder yet: the save makes it, as on the first hold.
+        // No folder yet: the save makes it, hidden, as on the first hold.
         assert!(!folder.exists());
         net.save_journal(&file).unwrap();
         assert_eq!(names_in(&folder), ["journal.json"]);
+        assert!(hidden(&folder), "the journal folder is hidden");
+        assert!(!hidden(&root), "the data folder is not");
         assert_eq!(names_in(&root), Vec::<String>::new());
         assert_eq!(net.load_journal(), JournalRead::Read(file.clone()));
         net.delete_journal().unwrap();
@@ -1597,10 +1624,21 @@ mod tests {
         net.delete_journal().unwrap();
         assert!(!folder.exists());
 
-        // The GitHub layout: the journal is in the data folder, which stays even when it is empty.
+        // A folder that is there but not hidden (made by hand, or shown again by the user) is hidden at the next save.
+        fs::create_dir_all(&folder).unwrap();
+        assert!(!hidden(&folder));
+        let mut net = FileNet::dry_run(data.clone(), log.clone());
+        net.save_journal(&file).unwrap();
+        assert!(hidden(&folder));
+        net.delete_journal().unwrap();
+        assert!(!folder.exists());
+        assert_eq!(count_containing(&log, "not hidden"), 0);
+
+        // The GitHub layout: the journal is in the data folder, which stays even when it is empty, and is not hidden.
         let github = dir.0.join("Wakeshot");
         let mut net = FileNet::dry_run(DataDir::at(github.clone()), log.clone());
         net.save_journal(&file).unwrap();
+        assert!(!hidden(&github));
         net.delete_journal().unwrap();
         assert!(github.is_dir());
         assert_eq!(names_in(&github), Vec::<String>::new());
