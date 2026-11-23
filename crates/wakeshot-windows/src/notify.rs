@@ -10,11 +10,12 @@
 
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wakeshot_core::text::{self, NoticeClick, NoticeText};
 use wakeshot_core::view::Notice;
@@ -43,8 +44,9 @@ use crate::tray::{IconIdentity, art};
 
 /// Shows one notice, so a later move from balloons to registered toasts changes only the implementation.
 ///
-/// `Send`: it runs on the IO thread. Callers may rely on: `show` returns once Windows took the notice or refused it;
-/// the result becomes `Outcome::Notified`. `Ok` never proves the user saw it (architecture section 5).
+/// `Send`: it runs on the IO thread. Callers may rely on: `show` returns once Windows took the notice or refused it,
+/// or once the notice is kept to show after the banner on screen (`BalloonNotifier::one_banner_at_a_time`); the
+/// result becomes `Outcome::Notified`. `Ok` never proves the user saw it (architecture section 5).
 pub trait Notifier: Send {
     fn show(&self, notice: &Notice) -> Result<(), WinError>;
 }
@@ -95,6 +97,17 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 
 const AREA: &str = "notify";
 
+/// The longest a banner counts as on screen with no message that it went, when the notifier shows one banner at a
+/// time. The time-out came about 6.5 s after a banner while the user was there (research, "Balloon"); with no input a
+/// banner stayed longer, and Do not disturb keeps one from showing at all, maybe with no message. Past this the next
+/// notice shows anyway, behind it in the shell's own queue. Change it when a log shows notices held this long for no
+/// reason, or clicks lost to a banner still up.
+const BANNER_UP_MAX: Duration = Duration::from_secs(60);
+
+/// A gone message this soon after the banner it would end is the doubled time-out of the banner before it: Windows
+/// sent `NIN_BALLOONTIMEOUT` twice in one millisecond (research, "Balloon"), and no banner goes this fast.
+const GONE_AFTER: Duration = Duration::from_millis(500);
+
 /// The product's `Notifier`: each notice as a balloon on the tray icon, with the words, warning look, sound and
 /// click action of `text::notice`.
 ///
@@ -111,6 +124,23 @@ pub struct BalloonNotifier {
     kept: Mutex<Kept>,
     retry_after: Duration,
     log: Option<Arc<dyn Log>>,
+    /// One banner at a time ([`BalloonNotifier::one_banner_at_a_time`]).
+    turns: Mutex<Turns>,
+    /// [`BANNER_UP_MAX`]; zero: every notice goes to the shell at once (the demos).
+    up_max: Duration,
+    gone_after: Duration,
+}
+
+/// The banner on screen and the notices that wait for it to go. Windows queues a second banner behind the first and
+/// sends no click message for the first (research, "Pair"), while `take_click` would give the second's action; one
+/// banner at a time keeps each click on its own banner.
+#[derive(Default)]
+struct Turns {
+    /// When the banner on screen went up, or when the notice in `turn` was let go; `None`: no banner up.
+    up: Option<Instant>,
+    /// The notice let go for its turn, on its way through the IO thread: its `show` goes to the shell.
+    turn: Option<Notice>,
+    waiting: VecDeque<Notice>,
 }
 
 /// The notices the shell refused since the icon was last added, and how many adds there were.
@@ -143,7 +173,19 @@ impl BalloonNotifier {
             kept: Mutex::new(Kept::default()),
             retry_after: RETRY_AFTER,
             log: None,
+            turns: Mutex::new(Turns::default()),
+            up_max: Duration::ZERO,
+            gone_after: GONE_AFTER,
         }
+    }
+
+    /// The tray's form: a notice that comes while a banner is up waits until the shell says that banner went
+    /// ([`BalloonNotifier::balloon_gone`]) or [`BANNER_UP_MAX`] passed ([`BalloonNotifier::overdue`]), so the click
+    /// Windows reports is always the banner's own: on the Store build's first run, the first-run notice's "pin" works
+    /// and the other-copy notice shows after it. The demos leave it off and show each notice at once.
+    pub fn one_banner_at_a_time(mut self) -> Self {
+        self.up_max = BANNER_UP_MAX;
+        self
     }
 
     /// Logs each retry of a refused notice and how it ended. The IO thread's own line for the notice, shown or not,
@@ -169,6 +211,55 @@ impl BalloonNotifier {
     pub fn take_click(&self) -> NoticeClick {
         std::mem::replace(&mut *lock(&self.click), NoticeClick::Nothing)
     }
+
+    /// The banner on screen went (`NIN_BALLOONTIMEOUT`, `NIN_BALLOONHIDE` or `NIN_BALLOONUSERCLICK`): the next waiting
+    /// notice, for the caller to show through the IO thread. A doubled message, or one while a notice is on its way to
+    /// the shell, lets nothing go. Never waits on a shell call, so the loop thread calls it.
+    pub fn balloon_gone(&self) -> Option<Notice> {
+        let mut turns = lock(&self.turns);
+        let up = turns.up?;
+        if turns.turn.is_some() || up.elapsed() < self.gone_after {
+            return None;
+        }
+        turns.up = None;
+        Self::let_go(&mut turns)
+    }
+
+    /// At each safety tick: the next waiting notice once the banner before it has counted as up for [`BANNER_UP_MAX`]
+    /// with no message that it went.
+    pub fn overdue(&self) -> Option<Notice> {
+        let mut turns = lock(&self.turns);
+        if turns.up.is_some_and(|up| up.elapsed() < self.up_max) {
+            return None;
+        }
+        turns.up = None;
+        turns.turn = None;
+        Self::let_go(&mut turns)
+    }
+
+    fn let_go(turns: &mut Turns) -> Option<Notice> {
+        let next = turns.waiting.pop_front()?;
+        turns.turn = Some(next.clone());
+        turns.up = Some(Instant::now());
+        Some(next)
+    }
+
+    /// `true`: a banner is up, so `notice` waits for its turn. Its own turn, or no banner up, lets it go to the shell.
+    fn waits(&self, notice: &Notice) -> bool {
+        if self.up_max.is_zero() {
+            return false;
+        }
+        let mut turns = lock(&self.turns);
+        if turns.turn.as_ref() == Some(notice) {
+            turns.turn = None;
+            return false;
+        }
+        let busy = turns.turn.is_some() || turns.up.is_some_and(|up| up.elapsed() < self.up_max);
+        if busy && !turns.waiting.contains(notice) {
+            turns.waiting.push_back(notice.clone());
+        }
+        busy
+    }
 }
 
 impl Notifier for BalloonNotifier {
@@ -176,6 +267,12 @@ impl Notifier for BalloonNotifier {
     /// ran (that add found nothing to give back, and the icon is there now); each of the two at most once, so a shell
     /// that keeps refusing costs at most three calls. Still refused, it is kept for the next add (`icon_added`).
     fn show(&self, notice: &Notice) -> Result<(), WinError> {
+        if self.waits(notice) {
+            self.note(
+                "a banner is up: the notice waits until it goes, so each banner's click is its own",
+            );
+            return Ok(());
+        }
         let text = text::notice(notice);
         let (mut at_once, mut waited) = (false, false);
         loop {
@@ -186,6 +283,7 @@ impl Notifier for BalloonNotifier {
                         self.note("the notice showed at its retry");
                     }
                     *lock(&self.click) = text.click;
+                    lock(&self.turns).up = Some(Instant::now());
                     return Ok(());
                 }
                 Err(e) => e,
@@ -202,6 +300,8 @@ impl Notifier for BalloonNotifier {
                     kept.notices.push(notice.clone());
                 }
                 drop(kept);
+                // Nothing went up, so a waiting notice need not wait for it.
+                lock(&self.turns).up = None;
                 self.note(&format!(
                     "the notice was refused again ({} failed with {}); it is shown when the icon is added again",
                     error.call, error.code
@@ -808,6 +908,79 @@ mod tests {
             7,
             "every notice went to the shell, the refused one twice"
         );
+    }
+
+    /// The tray's form: a second notice waits for the first banner to go, so the click Windows reports is the banner's
+    /// own. On the Store build's first run, "pin" works and the other-copy notice comes after it.
+    #[test]
+    fn one_banner_at_a_time_keeps_each_click_with_its_banner() {
+        let shell = FakeShell::default();
+        let mut n = shell.notifier(IconChoice::Info).one_banner_at_a_time();
+        n.gone_after = Duration::ZERO;
+        n.show(&Notice::FirstRun).unwrap();
+        n.show(&Notice::OtherCopy).unwrap();
+        n.show(&Notice::RestoreFailed).unwrap();
+        assert_eq!(shell.sent().len(), 1, "the others wait");
+        assert_eq!(n.take_click(), NoticeClick::OpenTaskbarSettings);
+
+        // The first banner went: the second is let go, once, and shows when the IO thread brings it.
+        assert_eq!(n.balloon_gone(), Some(Notice::OtherCopy));
+        assert_eq!(
+            n.balloon_gone(),
+            None,
+            "a doubled message, while the second is on its way, lets nothing more go"
+        );
+        n.show(&Notice::OtherCopy).unwrap();
+        assert_eq!(shell.sent().len(), 2);
+        assert_eq!(n.take_click(), NoticeClick::RemoveOtherCopy);
+
+        // Its banner went: the third goes.
+        assert_eq!(n.balloon_gone(), Some(Notice::RestoreFailed));
+        n.show(&Notice::RestoreFailed).unwrap();
+        assert_eq!(shell.sent().len(), 3);
+
+        // Nothing waits; with no banner up a notice goes at once.
+        assert_eq!(n.balloon_gone(), None);
+        n.show(&Notice::FirstRun).unwrap();
+        assert_eq!(shell.sent().len(), 4);
+    }
+
+    /// The doubled time-out of the banner before comes in the same millisecond, so a gone message right after a
+    /// banner went up does not end it.
+    #[test]
+    fn a_gone_message_right_after_the_show_ends_nothing() {
+        let shell = FakeShell::default();
+        let n = shell.notifier(IconChoice::Info).one_banner_at_a_time();
+        n.show(&Notice::FirstRun).unwrap();
+        n.show(&Notice::OtherCopy).unwrap();
+        assert_eq!(n.balloon_gone(), None);
+        assert_eq!(shell.sent().len(), 1);
+    }
+
+    /// With no message that the banner went (Do not disturb), the next notice goes at the safety tick once the banner
+    /// has counted as up for the longest wait; a refused show lets the next go at once.
+    #[test]
+    fn a_notice_waits_at_most_the_longest_banner_time() {
+        let shell = FakeShell::default();
+        let mut n = shell.notifier(IconChoice::Info).one_banner_at_a_time();
+        assert_eq!(n.up_max, Duration::from_secs(60));
+        n.up_max = Duration::from_millis(30);
+        n.show(&Notice::FirstRun).unwrap();
+        n.show(&Notice::RestoreFailed).unwrap();
+        assert_eq!(n.overdue(), None, "not yet");
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(n.overdue(), Some(Notice::RestoreFailed));
+        n.show(&Notice::RestoreFailed).unwrap();
+        assert_eq!(shell.sent().len(), 2);
+
+        // Refused: nothing is up, so the notice behind it does not wait.
+        let shell = FakeShell::default();
+        let n = shell.notifier(IconChoice::Info).one_banner_at_a_time();
+        *shell.fail.lock().unwrap() = Some(NO_ICON);
+        assert_eq!(n.show(&Notice::FirstRun), Err(NO_ICON));
+        *shell.fail.lock().unwrap() = None;
+        n.show(&Notice::OtherCopy).unwrap();
+        assert_eq!(n.take_click(), NoticeClick::RemoveOtherCopy);
     }
 
     /// What the shell gives for a balloon on an icon not added yet; the page names no code, so 0.

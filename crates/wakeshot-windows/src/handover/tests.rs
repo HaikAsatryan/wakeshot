@@ -13,6 +13,8 @@ const GITHUB_TRAY: TrayWindow = TrayWindow {
     pid: 4242,
 };
 
+const POLL: u64 = WINDOW_POLL_MS as u64;
+
 const FAILED: WinError = WinError {
     call: "OpenProcess",
     code: 5,
@@ -150,7 +152,10 @@ fn a_running_github_tray_is_asked_to_quit_and_its_mutex_taken() {
         .post(Ok(true));
     let log = MemoryLog::default();
 
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Go(7)));
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Go(7))
+    );
     assert_eq!(
         os.calls(),
         [
@@ -175,7 +180,10 @@ fn a_running_store_tray_stays_and_this_one_exits() {
         .family(Ok(Some(STORE_FAMILY.to_owned())));
     let log = MemoryLog::default();
 
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Stay));
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Stay)
+    );
     assert_eq!(os.calls(), [Call::Find, Call::Family(4242)]);
     assert_eq!(
         lines(&log),
@@ -195,7 +203,10 @@ fn an_unreadable_window_or_process_posts_nothing_and_exits() {
     };
     let os = FakeQuit::new(vec![Err(unread)], vec![Ok(None)]);
     let log = MemoryLog::default();
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Stay));
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Stay)
+    );
     assert_eq!(os.calls(), [Call::Find]);
     assert!(said(
         &log,
@@ -204,34 +215,198 @@ fn an_unreadable_window_or_process_posts_nothing_and_exits() {
 
     let os = FakeQuit::new(vec![Ok(Some(GITHUB_TRAY))], vec![Ok(None)]).family(Err(FAILED));
     let log = MemoryLog::default();
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Stay));
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Stay)
+    );
     assert_eq!(os.calls(), [Call::Find, Call::Family(4242)]);
     assert!(said(&log, "OpenProcess failed with 5; this tray exits"));
 }
 
-/// Row 4: the GitHub tray does not quit within 20 s. This tray exits 0 without the mutex, so never two trays run, and
-/// it waits once only.
+/// Row 4: the GitHub tray still has its window 20 s after the ask: its loop is busy (a slow call to Explorer at
+/// sign-in) and has not taken the Quit yet. Staying out now would leave no tray once it quits, so it is waited for, and
+/// this tray starts when the mutex comes free. Only with the mutex, so never two trays.
 #[test]
-fn a_github_tray_that_does_not_quit_in_20_s_leaves_this_one_out() {
-    let os = FakeQuit::new(vec![Ok(Some(GITHUB_TRAY))], vec![Ok(None)])
+fn a_github_tray_with_a_busy_loop_at_20_s_is_still_waited_for() {
+    let os = FakeQuit::new(vec![Ok(Some(GITHUB_TRAY))], vec![Ok(None), Ok(Some(21))])
         .family(Ok(None))
         .post(Ok(true));
     let log = MemoryLog::default();
 
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Stay));
-    let calls = os.calls();
-    assert_eq!(calls.last(), Some(&Call::Take(20_000)));
     assert_eq!(
-        calls.iter().filter(|c| matches!(c, Call::Take(_))).count(),
-        1
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Go(21))
     );
-    assert!(
-        lines(&log).contains(&(
+    assert_eq!(
+        os.calls(),
+        [
+            Call::Find,
+            Call::Family(4242),
+            Call::Post(GITHUB_TRAY),
+            Call::Take(20_000),
+            Call::Find,
+            Call::Take(100_000)
+        ]
+    );
+    assert_eq!(posts(&os.calls()), 1, "asked once");
+    assert!(said(
+        &log,
+        "(pid 4242) still has its window after 20 s: its loop has not taken the Quit yet; waiting up to 100 s more"
+    ));
+
+    // A window that does not read at 20 s is no reason to stay out either.
+    let unread = WinError {
+        call: "FindWindowW",
+        code: 5,
+    };
+    let os = FakeQuit::new(
+        vec![Ok(Some(GITHUB_TRAY)), Err(unread)],
+        vec![Ok(None), Ok(Some(22))],
+    )
+    .family(Ok(None))
+    .post(Ok(true));
+    let log = MemoryLog::default();
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Go(22))
+    );
+    assert!(said(
+        &log,
+        "its window does not read (FindWindowW failed with 5); waiting up to 100 s more"
+    ));
+}
+
+/// Row 4, the other end: a tray that still holds the mutex 2 minutes after the ask (hung). This tray exits 0 without
+/// the mutex, so never two trays run.
+#[test]
+fn a_github_tray_that_holds_the_mutex_for_2_minutes_leaves_this_one_out() {
+    let os = FakeQuit::new(vec![Ok(Some(GITHUB_TRAY))], vec![Ok(None)])
+        .family(Ok(None))
+        .post(Ok(true));
+    let log = MemoryLog::default();
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Stay)
+    );
+    assert_eq!(os.calls().last(), Some(&Call::Take(100_000)));
+    assert_eq!(
+        lines(&log).last().unwrap(),
+        &(
             Level::Warn,
-            "the GitHub tray did not quit within 20 s; this tray exits, so only one tray runs"
+            "another tray still holds the tray mutex 120 s after the ask; this tray exits"
                 .to_owned()
-        ))
+        )
     );
+}
+
+/// The asked tray quit and a new tray (another pid) took the mutex before this one could: that tray runs, so this
+/// one stays out at once instead of waiting 2 minutes for nothing.
+#[test]
+fn a_new_tray_that_took_the_mutex_leaves_this_one_out() {
+    let newer = TrayWindow {
+        hwnd: 0x6_0077,
+        pid: 5151,
+    };
+    let os = FakeQuit::new(vec![Ok(Some(GITHUB_TRAY)), Ok(Some(newer))], vec![Ok(None)])
+        .family(Ok(None))
+        .post(Ok(true));
+    let log = MemoryLog::default();
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Stay)
+    );
+    assert_eq!(
+        os.calls(),
+        [
+            Call::Find,
+            Call::Family(4242),
+            Call::Post(GITHUB_TRAY),
+            Call::Take(20_000),
+            Call::Find
+        ]
+    );
+    assert!(said(
+        &log,
+        "the GitHub tray (pid 4242) is gone, and another tray (pid 5151) holds the tray mutex now; this tray exits"
+    ));
+}
+
+/// The review's case: a GitHub tray whose quit takes 25 s (its IO thread, its threads, the icon). Its window went, so
+/// it is quitting: this tray waits on and starts once the mutex comes free, so a slow quit never leaves no tray.
+#[test]
+fn a_github_tray_that_quits_slowly_is_waited_for_and_this_one_starts() {
+    let os = FakeQuit::new(
+        vec![Ok(Some(GITHUB_TRAY)), Ok(None)],
+        vec![Ok(None), Ok(Some(25))],
+    )
+    .family(Ok(None))
+    .post(Ok(true));
+    let log = MemoryLog::default();
+
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Go(25))
+    );
+    assert_eq!(
+        os.calls(),
+        [
+            Call::Find,
+            Call::Family(4242),
+            Call::Post(GITHUB_TRAY),
+            Call::Take(20_000),
+            Call::Find,
+            Call::Take(100_000)
+        ]
+    );
+    assert_eq!(LEAVING_WAIT_MS, 120_000);
+    assert!(said(
+        &log,
+        "closed its window and is still quitting after 20 s; waiting up to 100 s more"
+    ));
+
+    // Still holding the mutex 2 minutes after the ask, with no window: this tray stays out.
+    let os = FakeQuit::new(vec![Ok(Some(GITHUB_TRAY)), Ok(None)], vec![Ok(None)])
+        .family(Ok(None))
+        .post(Ok(true));
+    let log = MemoryLog::default();
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Stay)
+    );
+    assert_eq!(os.calls().last(), Some(&Call::Take(100_000)));
+    assert!(said(&log, "120 s after the ask; this tray exits"));
+}
+
+/// A GitHub exe started inside another app's package carries that app's family: it is still a GitHub tray, asked to
+/// quit. Only the Store's family, or this tray's own, is another Store tray.
+#[test]
+fn a_tray_inside_another_apps_package_is_a_github_tray() {
+    let os = FakeQuit::new(vec![Ok(Some(GITHUB_TRAY))], vec![Ok(Some(4))])
+        .family(Ok(Some("SomeApp_8wekyb3d8bbwe".to_owned())))
+        .post(Ok(true));
+    let log = MemoryLog::default();
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Go(4))
+    );
+    assert_eq!(posts(&os.calls()), 1);
+    assert!(said(
+        &log,
+        "inside another app's package (SomeApp_8wekyb3d8bbwe), so it is a GitHub tray"
+    ));
+
+    // A sideloaded test package's own family counts as a Store tray, as the Store's does.
+    let test_family = "WakeshotMsixTest_ct5hw8sg3sqqm";
+    for family in [test_family, STORE_FAMILY] {
+        let os = FakeQuit::new(vec![Ok(Some(GITHUB_TRAY))], vec![Ok(None)])
+            .family(Ok(Some(family.to_owned())));
+        let log = MemoryLog::default();
+        assert_eq!(
+            take_from_github_tray(&os, test_family, &log),
+            Ok(Handed::Stay)
+        );
+        assert_eq!(posts(&os.calls()), 0, "{family}");
+    }
 }
 
 #[test]
@@ -244,7 +419,10 @@ fn a_failed_post_leaves_this_tray_out_and_a_gone_window_still_waits() {
         .family(Ok(None))
         .post(Err(denied));
     let log = MemoryLog::default();
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Stay));
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Stay)
+    );
     assert!(!os.calls().contains(&Call::Take(QUIT_WAIT_MS)));
 
     // The window went between the find and the post: that tray is quitting, so its mutex is waited for all the same.
@@ -252,7 +430,10 @@ fn a_failed_post_leaves_this_tray_out_and_a_gone_window_still_waits() {
         .family(Ok(None))
         .post(Ok(false));
     let log = MemoryLog::default();
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Go(1)));
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Go(1))
+    );
     assert_eq!(os.calls().last(), Some(&Call::Take(QUIT_WAIT_MS)));
 }
 
@@ -268,16 +449,19 @@ fn a_tray_still_starting_is_waited_for_until_its_window_comes() {
     .post(Ok(true));
     let log = MemoryLog::default();
 
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Go(3)));
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Go(3))
+    );
     assert_eq!(
         os.calls(),
         [
             Call::Find,
             Call::Take(0),
-            Call::Pause(WINDOW_POLL_MS),
+            Call::Pause(POLL),
             Call::Find,
             Call::Take(0),
-            Call::Pause(WINDOW_POLL_MS),
+            Call::Pause(POLL),
             Call::Find,
             Call::Family(4242),
             Call::Post(GITHUB_TRAY),
@@ -292,17 +476,25 @@ fn a_mutex_that_comes_free_while_looking_is_taken_without_a_post() {
     let os = FakeQuit::new(vec![Ok(None)], vec![Ok(None), Ok(Some(9))]);
     let log = MemoryLog::default();
 
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Go(9)));
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Go(9))
+    );
     assert_eq!(posts(&os.calls()), 0);
     assert!(said(&log, "the tray that held the tray mutex ended"));
 }
 
+/// A holder with no window is starting or quitting; after 2 minutes with neither a window nor the mutex, this tray
+/// stays out.
 #[test]
-fn a_holder_with_no_window_in_10_s_leaves_this_tray_out() {
+fn a_holder_with_no_window_in_2_minutes_leaves_this_tray_out() {
     let os = FakeQuit::new(vec![Ok(None)], vec![Ok(None)]);
     let log = MemoryLog::default();
 
-    assert_eq!(take_from_github_tray(&os, &log), Ok(Handed::Stay));
+    assert_eq!(
+        take_from_github_tray(&os, STORE_FAMILY, &log),
+        Ok(Handed::Stay)
+    );
     let calls = os.calls();
     let pauses: u64 = calls
         .iter()
@@ -311,9 +503,9 @@ fn a_holder_with_no_window_in_10_s_leaves_this_tray_out() {
             _ => 0,
         })
         .sum();
-    assert_eq!(pauses, WINDOW_WAIT_MS);
+    assert_eq!(pauses, u64::from(LEAVING_WAIT_MS));
     assert_eq!(posts(&calls), 0);
-    assert!(said(&log, "has no window after 10 s; this tray exits"));
+    assert!(said(&log, "has no window after 120 s; this tray exits"));
 }
 
 #[test]
@@ -324,7 +516,7 @@ fn a_failing_mutex_is_an_error() {
     };
     let os = FakeQuit::new(vec![Ok(None)], vec![Err(broken)]);
     assert_eq!(
-        take_from_github_tray(&os, &MemoryLog::default()),
+        take_from_github_tray(&os, STORE_FAMILY, &MemoryLog::default()),
         Err(broken)
     );
 }
@@ -354,20 +546,23 @@ fn the_uninstall_key_says_whether_the_github_build_is_installed() {
 enum Launched {
     Start(PathBuf, String),
     Open(String),
+    Asked,
 }
 
-/// Records each start and open; answers from the two results.
-struct FakeLaunch {
+/// Records each start, open and question; answers from the three results (the user says Yes unless told).
+struct FakeDesktop {
     start: Result<Started, WinError>,
     open: Result<(), WinError>,
+    answer: Result<bool, WinError>,
     done: RefCell<Vec<Launched>>,
 }
 
-impl FakeLaunch {
+impl FakeDesktop {
     fn new(start: Result<Started, WinError>) -> Self {
         Self {
             start,
             open: Ok(()),
+            answer: Ok(true),
             done: RefCell::default(),
         }
     }
@@ -377,7 +572,12 @@ impl FakeLaunch {
     }
 }
 
-impl Launch for FakeLaunch {
+impl Desktop for FakeDesktop {
+    fn confirm_removal(&self) -> Result<bool, WinError> {
+        self.done.borrow_mut().push(Launched::Asked);
+        self.answer
+    }
+
     fn start_outside(&self, exe: &Path, args: &OsStr) -> Result<Started, WinError> {
         self.done.borrow_mut().push(Launched::Start(
             exe.to_path_buf(),
@@ -394,10 +594,10 @@ impl Launch for FakeLaunch {
     }
 }
 
-/// The click runs the key's command, silent, outside the package, and opens nothing else.
+/// The click asks first, then on Yes runs the key's command, silent, outside the package, and opens nothing else.
 #[test]
-fn the_click_starts_the_uninstaller_from_the_key() {
-    let launch = FakeLaunch::new(Ok(Started::ByExplorer));
+fn the_click_starts_the_uninstaller_from_the_key_after_a_yes() {
+    let launch = FakeDesktop::new(Ok(Started::ByExplorer));
     let log = MemoryLog::default();
 
     let removal = remove_github(Ok(Some(COMMAND.to_owned())), &launch, &log);
@@ -405,10 +605,10 @@ fn the_click_starts_the_uninstaller_from_the_key() {
     assert_eq!(removal, Removal::Started(Started::ByExplorer));
     assert_eq!(
         launch.done(),
-        [Launched::Start(
-            PathBuf::from(UPDATE_EXE),
-            "--uninstall --silent".to_owned()
-        )]
+        [
+            Launched::Asked,
+            Launched::Start(PathBuf::from(UPDATE_EXE), "--uninstall --silent".to_owned())
+        ]
     );
     assert_eq!(
         lines(&log),
@@ -424,7 +624,7 @@ fn the_click_starts_the_uninstaller_from_the_key() {
         call: "CoCreateInstance",
         code: 0x8000_4005,
     };
-    let launch = FakeLaunch::new(Ok(Started::Plain {
+    let launch = FakeDesktop::new(Ok(Started::Plain {
         pid: 31,
         explorer: Some(explorer),
     }));
@@ -434,6 +634,56 @@ fn the_click_starts_the_uninstaller_from_the_key() {
     assert!(said(&log, "so this tray started it, pid 31"));
 }
 
+/// A No, or a question that did not show, starts nothing: whatever click message Windows sends (a banner's X, an older
+/// banner), the uninstall never runs without a Yes.
+#[test]
+fn a_no_or_a_question_that_did_not_show_keeps_the_github_build() {
+    for (answer, line) in [
+        (Ok(false), "the user keeps the GitHub build"),
+        (
+            Err(WinError {
+                call: "MessageBoxW",
+                code: 1400,
+            }),
+            "the question did not show (MessageBoxW failed with 1400), so the GitHub build stays",
+        ),
+    ] {
+        let launch = FakeDesktop {
+            answer,
+            ..FakeDesktop::new(Ok(Started::ByExplorer))
+        };
+        let log = MemoryLog::default();
+        assert_eq!(
+            remove_github(Ok(Some(COMMAND.to_owned())), &launch, &log),
+            Removal::Kept
+        );
+        assert_eq!(launch.done(), [Launched::Asked], "{line}");
+        assert!(said(&log, line), "{line}");
+    }
+}
+
+/// Explorer that did not answer in 10 s may still start the uninstaller: no Installed apps on top of it, and the log
+/// says so instead of "not removed".
+#[test]
+fn an_explorer_time_out_opens_nothing_else() {
+    let late = WinError {
+        call: "ShellExecute",
+        code: ERROR_TIMEOUT.0,
+    };
+    let launch = FakeDesktop::new(Err(late));
+    let log = MemoryLog::default();
+    assert_eq!(
+        remove_github(Ok(Some(COMMAND.to_owned())), &launch, &log),
+        Removal::MayStart
+    );
+    assert_eq!(launch.done().len(), 2, "asked and started, nothing opened");
+    assert!(said(
+        &log,
+        "Explorer did not answer within 10 s; the GitHub build's uninstaller may still start"
+    ));
+    assert!(!said(&log, "not removed"));
+}
+
 /// When the uninstaller cannot start, Installed apps opens, so the user can still remove the GitHub build.
 #[test]
 fn a_click_that_cannot_start_the_uninstaller_opens_installed_apps() {
@@ -441,14 +691,14 @@ fn a_click_that_cannot_start_the_uninstaller_opens_installed_apps() {
         call: "GetFileAttributesW",
         code: 2,
     };
-    let launch = FakeLaunch::new(Err(missing));
+    let launch = FakeDesktop::new(Err(missing));
     let log = MemoryLog::default();
     assert_eq!(
         remove_github(Ok(Some(COMMAND.to_owned())), &launch, &log),
         Removal::Settings { opened: true }
     );
     assert_eq!(
-        launch.done()[1],
+        launch.done()[2],
         Launched::Open("ms-settings:appsfeatures".to_owned())
     );
     assert!(said(&log, "GetFileAttributesW failed with 2"));
@@ -469,7 +719,7 @@ fn a_click_that_cannot_start_the_uninstaller_opens_installed_apps() {
             "does not parse",
         ),
     ] {
-        let launch = FakeLaunch::new(Ok(Started::ByExplorer));
+        let launch = FakeDesktop::new(Ok(Started::ByExplorer));
         let log = MemoryLog::default();
         assert_eq!(
             remove_github(command, &launch, &log),
@@ -484,12 +734,12 @@ fn a_click_that_cannot_start_the_uninstaller_opens_installed_apps() {
     }
 
     // Installed apps that does not open either is logged.
-    let launch = FakeLaunch {
+    let launch = FakeDesktop {
         open: Err(WinError {
             call: "ShellExecuteExW",
             code: 1155,
         }),
-        ..FakeLaunch::new(Err(missing))
+        ..FakeDesktop::new(Err(missing))
     };
     let log = MemoryLog::default();
     assert_eq!(
@@ -502,7 +752,7 @@ fn a_click_that_cannot_start_the_uninstaller_opens_installed_apps() {
 #[test]
 fn a_key_with_no_command_at_click_time_starts_nothing() {
     for command in [None, Some(String::new())] {
-        let launch = FakeLaunch::new(Ok(Started::ByExplorer));
+        let launch = FakeDesktop::new(Ok(Started::ByExplorer));
         let log = MemoryLog::default();
         assert_eq!(remove_github(Ok(command), &launch, &log), Removal::Gone);
         assert!(launch.done().is_empty());
@@ -600,19 +850,24 @@ fn the_first_run_takes_the_default_for_a_newer_bad_or_missing_github_config() {
 #[test]
 fn a_github_tray_yields_only_when_the_store_query_says_installed() {
     let log = MemoryLog::default();
-    assert!(store_installed(Ok(true), &log));
+    assert!(github_yields(Role::Github, false, || Ok(true), &log));
     assert!(said(&log, "this tray hands over to it and exits"));
 
     let log = MemoryLog::default();
-    assert!(!store_installed(Ok(false), &log));
+    assert!(!github_yields(Role::Github, false, || Ok(false), &log));
     assert!(lines(&log).is_empty());
+
+    // The Store build and a dry run never yield, and never ask.
+    for role in [Role::Store, Role::None] {
+        assert!(!github_yields(role, false, || panic!("no query"), &log));
+    }
 
     let log = MemoryLog::default();
     let failed = WinError {
         call: "GetPackagesByPackageFamily",
         code: 87,
     };
-    assert!(!store_installed(Err(failed), &log));
+    assert!(!github_yields(Role::Github, false, || Err(failed), &log));
     assert_eq!(
         lines(&log),
         [(
@@ -633,9 +888,9 @@ impl Drop for Lock {
     }
 }
 
-struct OrderedLaunch(Rc<RefCell<Vec<&'static str>>>, FakeLaunch);
+struct OrderedLaunch(Rc<RefCell<Vec<&'static str>>>, FakeDesktop);
 
-impl Launch for OrderedLaunch {
+impl Desktop for OrderedLaunch {
     fn start_outside(&self, exe: &Path, args: &OsStr) -> Result<Started, WinError> {
         self.0.borrow_mut().push("store app opened");
         self.1.start_outside(exe, args)
@@ -643,6 +898,10 @@ impl Launch for OrderedLaunch {
 
     fn open(&self, target: &OsStr) -> Result<(), WinError> {
         self.1.open(target)
+    }
+
+    fn confirm_removal(&self) -> Result<bool, WinError> {
+        panic!("the yield asks nothing")
     }
 }
 
@@ -652,7 +911,7 @@ fn the_yield_lets_the_mutex_go_then_opens_the_store_app_through_explorer() {
     let order = Rc::new(RefCell::new(Vec::new()));
     let launch = OrderedLaunch(
         Rc::clone(&order),
-        FakeLaunch::new(Ok(Started::Plain {
+        FakeDesktop::new(Ok(Started::Plain {
             pid: 12,
             explorer: None,
         })),
@@ -660,7 +919,12 @@ fn the_yield_lets_the_mutex_go_then_opens_the_store_app_through_explorer() {
     let log = MemoryLog::default();
     let explorer = PathBuf::from(r"C:\Windows\explorer.exe");
 
-    hand_over_to_store(Lock(Rc::clone(&order)), Ok(explorer.clone()), &launch, &log);
+    assert!(hand_over_to_store(
+        Lock(Rc::clone(&order)),
+        Ok(explorer.clone()),
+        &launch,
+        &log
+    ));
 
     assert_eq!(*order.borrow(), ["lock released", "store app opened"]);
     assert_eq!(
@@ -675,19 +939,108 @@ fn the_yield_lets_the_mutex_go_then_opens_the_store_app_through_explorer() {
         "Explorer opens Wakeshot from the Microsoft Store"
     ));
 
-    // No Explorer path: nothing starts, the lock still goes, and the log says how to open it.
+    // No Explorer path: nothing starts and the lock still goes; `false` tells the caller to take it back.
     let order = Rc::new(RefCell::new(Vec::new()));
-    let launch = OrderedLaunch(Rc::clone(&order), FakeLaunch::new(Ok(Started::ByExplorer)));
+    let launch = OrderedLaunch(Rc::clone(&order), FakeDesktop::new(Ok(Started::ByExplorer)));
     let log = MemoryLog::default();
     let no_dir = WinError {
         call: "GetSystemWindowsDirectoryW",
         code: 8,
     };
-    hand_over_to_store(Lock(Rc::clone(&order)), Err(no_dir), &launch, &log);
+    assert!(!hand_over_to_store(
+        Lock(Rc::clone(&order)),
+        Err(no_dir),
+        &launch,
+        &log
+    ));
     assert_eq!(*order.borrow(), ["lock released"]);
     assert!(said(
         &log,
-        "did not open: GetSystemWindowsDirectoryW failed with 8; open it from Start"
+        "did not open: GetSystemWindowsDirectoryW failed with 8"
+    ));
+}
+
+/// R1 finding 4: a startup restore that left entries (or a journal that did not read) keeps the GitHub tray running,
+/// so its tick retries them: the Store tray never reads this build's journal.
+#[test]
+fn a_github_tray_with_a_leftover_does_not_yield() {
+    let log = MemoryLog::default();
+    assert!(!github_yields(Role::Github, true, || Ok(true), &log));
+    assert!(said(
+        &log,
+        "but the startup restore left settings to retry: this tray runs and retries them"
+    ));
+    // Without the Store build the leftover needs no line here: the tray runs as always.
+    let log = MemoryLog::default();
+    assert!(!github_yields(Role::Github, true, || Ok(false), &log));
+    assert!(lines(&log).is_empty());
+}
+
+fn store_tray() -> TrayWindow {
+    TrayWindow {
+        hwnd: 0x7_0011,
+        pid: 777,
+    }
+}
+
+/// R2 finding 4: after the yield the GitHub tray watches for the Store tray's window; one with the Store family ends
+/// the watch, and this tray exits.
+#[test]
+fn the_watch_ends_when_the_store_tray_shows_its_window() {
+    let os = FakeQuit::new(vec![Ok(None), Ok(Some(store_tray()))], vec![Ok(Some(1))])
+        .family(Ok(Some(STORE_FAMILY.to_owned())));
+    let log = MemoryLog::default();
+    assert_eq!(
+        watch_store_start(&os, STORE_START_WAIT_MS, &log),
+        Ok(Watched::StoreRuns)
+    );
+    assert_eq!(
+        os.calls(),
+        [Call::Find, Call::Pause(POLL), Call::Find, Call::Family(777)]
+    );
+    assert!(said(&log, "the Store tray runs (pid 777); this tray exits"));
+}
+
+/// No Store tray comes (a broken package, an app blocked by policy): the GitHub tray takes the mutex back and runs, so
+/// the PC never stays with no tray. A window of another kind is no Store tray.
+#[test]
+fn no_store_tray_in_30_s_gives_the_mutex_back_to_this_tray() {
+    let os = FakeQuit::new(vec![Ok(Some(GITHUB_TRAY))], vec![Ok(Some(8))]).family(Ok(None));
+    let log = MemoryLog::default();
+    assert_eq!(
+        watch_store_start(&os, STORE_START_WAIT_MS, &log),
+        Ok(Watched::Back(8))
+    );
+    let calls = os.calls();
+    let pauses: u64 = calls
+        .iter()
+        .map(|c| match c {
+            Call::Pause(ms) => *ms,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(pauses, 30_000);
+    assert_eq!(calls.last(), Some(&Call::Take(0)));
+    assert!(said(
+        &log,
+        "no Store tray came within 30 s; this tray takes the tray mutex back and runs"
+    ));
+
+    // The open failed: no wait at all.
+    let os = FakeQuit::new(vec![Ok(None)], vec![Ok(Some(2))]);
+    assert_eq!(
+        watch_store_start(&os, 0, &MemoryLog::default()),
+        Ok(Watched::Back(2))
+    );
+    assert_eq!(os.calls(), [Call::Find, Call::Take(0)]);
+
+    // Someone holds the mutex by then: a Store tray still starting. This tray exits, never a second tray.
+    let os = FakeQuit::new(vec![Ok(None)], vec![Ok(None)]);
+    let log = MemoryLog::default();
+    assert_eq!(watch_store_start(&os, 0, &log), Ok(Watched::StoreRuns));
+    assert!(said(
+        &log,
+        "another tray holds the tray mutex 0 s after the handover"
     ));
 }
 

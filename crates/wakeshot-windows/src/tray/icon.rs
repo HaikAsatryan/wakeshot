@@ -24,8 +24,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFY_ICON_MESSAGE,
-    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIM_SETVERSION, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NIN_SELECT,
+    NINF_KEY, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -108,6 +108,8 @@ pub enum Input {
         anchor: Anchor,
     },
     BalloonClick,
+    /// The balloon went without a click.
+    BalloonGone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +239,7 @@ impl TrayIcon {
             dirty: Cell::new(false),
             closed: Cell::new(false),
             balloon_hook: RefCell::new(None),
+            balloon_gone_hook: RefCell::new(None),
             note_hook: RefCell::new(None),
         });
         // SAFETY: the window made above; `Drop` clears the slot before this `Rc` can go.
@@ -262,6 +265,12 @@ impl TrayIcon {
     /// Called on a balloon click (`NIN_BALLOONUSERCLICK`); `BalloonNotifier` keeps what the click opens.
     pub fn on_balloon_click(&mut self, hook: Box<dyn FnMut()>) {
         *self.shared.balloon_hook.borrow_mut() = Some(hook);
+    }
+
+    /// Called when a balloon went without a click (`NIN_BALLOONTIMEOUT`, `NIN_BALLOONHIDE`): the next notice may show.
+    /// Windows sent the time-out twice in one millisecond (research, "Balloon"), so the hook must not count calls.
+    pub fn on_balloon_gone(&mut self, hook: Box<dyn FnMut()>) {
+        *self.shared.balloon_gone_hook.borrow_mut() = Some(hook);
     }
 
     /// Called with each thing the icon did (added, add failed, redrawn, theme or size changed).
@@ -341,6 +350,7 @@ struct Shared {
     dirty: Cell<bool>,
     closed: Cell<bool>,
     balloon_hook: RefCell<Option<Box<dyn FnMut()>>>,
+    balloon_gone_hook: RefCell<Option<Box<dyn FnMut()>>>,
     note_hook: RefCell<Option<NoteHook>>,
 }
 
@@ -596,15 +606,19 @@ impl Shared {
     fn on_input(&self, input: Input) {
         match input {
             Input::Open { anchor, .. } => self.open_menu(anchor),
-            Input::BalloonClick => {
-                let hook = self.balloon_hook.borrow_mut().take();
-                if let Some(mut hook) = hook {
-                    hook();
-                    let mut slot = self.balloon_hook.borrow_mut();
-                    if slot.is_none() {
-                        *slot = Some(hook);
-                    }
-                }
+            Input::BalloonClick => Self::call_hook(&self.balloon_hook),
+            Input::BalloonGone => Self::call_hook(&self.balloon_gone_hook),
+        }
+    }
+
+    /// Calls the hook with no borrow held: it may run code that comes back to this icon.
+    fn call_hook(slot: &RefCell<Option<Box<dyn FnMut()>>>) {
+        let hook = slot.borrow_mut().take();
+        if let Some(mut hook) = hook {
+            hook();
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
             }
         }
     }
@@ -846,8 +860,8 @@ fn decode(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Input> {
         NIN_KEYSELECT => open(OpenBy::Key),
         WM_CONTEXTMENU => open(OpenBy::ContextMenu),
         NIN_BALLOONUSERCLICK => Some(Input::BalloonClick),
-        // Balloon show, hide and timeout are never counted: the timeout came twice in one millisecond (research,
-        // "Balloon").
+        // A "gone" signal only, never counted: the timeout came twice in one millisecond (research, "Balloon").
+        NIN_BALLOONTIMEOUT | NIN_BALLOONHIDE => Some(Input::BalloonGone),
         _ => None,
     }
 }
@@ -957,7 +971,7 @@ mod tests {
     use windows::Win32::Graphics::Gdi::{
         BITMAP, CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW,
     };
-    use windows::Win32::UI::Shell::{NIN_BALLOONHIDE, NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT};
+    use windows::Win32::UI::Shell::NIN_BALLOONSHOW;
     use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, SendMessageW};
 
     fn wp(x: i16, y: i16) -> WPARAM {
@@ -983,7 +997,14 @@ mod tests {
             decode(WM_TRAY, w, lp(NIN_BALLOONUSERCLICK, 0)),
             Some(Input::BalloonClick)
         );
-        for ignored in [NIN_BALLOONSHOW, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, 0x200] {
+        for gone in [NIN_BALLOONTIMEOUT, NIN_BALLOONHIDE] {
+            assert_eq!(
+                decode(WM_TRAY, w, lp(gone, 0)),
+                Some(Input::BalloonGone),
+                "{gone:#x}"
+            );
+        }
+        for ignored in [NIN_BALLOONSHOW, 0x200] {
             assert_eq!(decode(WM_TRAY, w, lp(ignored, 0)), None, "{ignored:#x}");
         }
         assert_eq!(decode(WM_TRAY, w, lp(NIN_SELECT, 7)), None, "other icon id");
@@ -1397,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn clicks_open_the_menu_and_balloon_click_calls_the_hook() {
+    fn clicks_open_the_menu_and_balloon_click_and_gone_call_their_hooks() {
         let shell = FakeShell::default();
         let menu = Recorder::default();
         let mut tray = icon(IconKind::Demo, Box::new(menu.clone()), &shell);
@@ -1407,6 +1428,9 @@ mod tests {
         let clicks = Rc::new(Cell::new(0));
         let count = Rc::clone(&clicks);
         tray.on_balloon_click(Box::new(move || count.set(count.get() + 1)));
+        let gone = Rc::new(Cell::new(0));
+        let gone_count = Rc::clone(&gone);
+        tray.on_balloon_gone(Box::new(move || gone_count.set(gone_count.get() + 1)));
         for event in [NIN_SELECT, NIN_KEYSELECT, WM_CONTEXTMENU] {
             click(tray.hwnd, event);
         }
@@ -1420,8 +1444,10 @@ mod tests {
             click(tray.hwnd, event);
         }
         assert_eq!(clicks.get(), 0, "balloon events are not clicks");
+        // Each time-out and hide reaches the gone hook, the doubled time-out too; the show does not.
+        assert_eq!(gone.get(), 3);
         click(tray.hwnd, NIN_BALLOONUSERCLICK);
-        assert_eq!(clicks.get(), 1);
+        assert_eq!((clicks.get(), gone.get()), (1, 3));
     }
 
     /// Opens like the real menu: during `show`, the loop calls `TrayIcon::show` with a new view, and a second click

@@ -1,6 +1,7 @@
 //! The rules for both builds on one PC (`docs/phases/09-store.md`, "Two builds on one PC"): the Store tray asks a
 //! running GitHub tray to quit, tells the core the GitHub build is installed, runs its uninstaller on the notice's
-//! click and copies Automatic on its first run; a GitHub tray that finds the Store package opens it and exits.
+//! click once the user says Yes, and copies Automatic on its first run; a GitHub tray that finds the Store package
+//! opens it and exits, or runs after all when no Store tray comes.
 //!
 //! Every rule gets the Windows reads it needs as values or through a small trait, so the tests run each row with fakes
 //! and never touch a real tray, the real uninstall key or the Store app. The real forms are here too, except the quit
@@ -12,11 +13,14 @@ use std::path::{Path, PathBuf};
 
 use wakeshot_core::files::{self, Config, Read};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_SUCCESS, GetLastError,
-    WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_TIMEOUT,
+    GetLastError, WIN32_ERROR,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    IDYES, MB_DEFBUTTON2, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+};
 use windows::core::HSTRING;
 
 use crate::WinError;
@@ -36,22 +40,32 @@ pub const GITHUB_UNINSTALL_KEY: &str =
 const UNINSTALL_VALUE: &str = "UninstallString";
 
 /// Velopack's global flag for no dialog (`Update.exe -s, --silent`; its `QuietUninstallString` is the command plus
-/// this). The click on a notice that says "Click to remove the GitHub copy" is the user's ask, so no second question.
+/// this). The tray asks first ([`REMOVE_QUESTION`]), so Velopack's own dialogs would only ask again.
 const SILENT: &str = "--silent";
 
 /// Settings > Apps > Installed apps: where the user can remove the GitHub build when its uninstaller does not start.
 pub const INSTALLED_APPS: &str = "ms-settings:appsfeatures";
 
-/// How long the Store tray waits for a GitHub tray it asked to quit: that tray restores the user's settings and stops
-/// its guard first, then lets the mutex go last.
+/// How long the Store tray waits for a GitHub tray it asked to quit before it looks whether another tray took the
+/// mutex meanwhile. A tray destroys its loop window as soon as its loop takes the Quit, then restores the user's
+/// settings, stops its guard and its threads, and lets the mutex go last.
 pub const QUIT_WAIT_MS: u32 = 20_000;
 
-/// How long the Store tray looks for the window of the tray that holds the mutex. A tray makes its window only after
-/// its startup restore (architecture section 4, "Tray startup" step 8), and at sign-in both builds start together.
-pub const WINDOW_WAIT_MS: u64 = 10_000;
+/// The longest the Store tray waits for the tray mutex, from its first look: for a holder that has no loop window
+/// (one still starting: at sign-in both builds start together, and a tray makes its window after its startup restore,
+/// architecture section 4, "Tray startup" step 8), and for a GitHub tray it asked to quit (its loop may be busy before
+/// it takes the Quit, its IO thread may take 10 s, then its threads and the icon go). Such a holder makes its window,
+/// or quits and lets the mutex go, so staying out sooner could leave no tray at all. Change it when a field log shows
+/// a quit or a start that takes longer.
+pub const LEAVING_WAIT_MS: u32 = 120_000;
 
 /// How often the Store tray looks again, for the window and for the mutex coming free.
-pub const WINDOW_POLL_MS: u64 = 250;
+pub const WINDOW_POLL_MS: u32 = 250;
+
+/// How long a GitHub tray that yielded watches for the Store tray's window before it takes the mutex back and runs
+/// itself. The Store tray makes its window after its own startup restore, so at sign-in it can take a while. Change it
+/// when the live test shows a Store start that takes longer.
+pub const STORE_START_WAIT_MS: u32 = 30_000;
 
 /// What the handover does in this tray.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +74,8 @@ pub enum Role {
     Github,
     /// The Store build: it asks a GitHub tray to quit and offers to remove the GitHub build.
     Store,
-    /// A dry run: its own mutex and window class, so it never meets a real tray and hands nothing over.
+    /// No handover: a dry run (its own mutex and window class, so it never meets a real tray), or a GitHub tray that
+    /// took the mutex back because the Store build did not start.
     None,
 }
 
@@ -106,12 +121,17 @@ pub enum Handed<L> {
     Stay,
 }
 
-/// The Store tray found the tray mutex taken. A GitHub tray (a window whose process has no package identity) is
-/// asked to quit, which every version takes as Quit from the menu (restore, guard stopped), and the mutex is waited
-/// for up to [`QUIT_WAIT_MS`]. Another Store tray, a window or process that does not read, or a tray that does not
-/// quit in time: this tray stays out. `Err` only when the mutex itself fails.
+/// The Store tray found the tray mutex taken. A GitHub tray (a loop window whose process is not a Store tray: no
+/// package, or another app's package, as a GitHub exe started inside one carries) is asked to quit, which every
+/// version takes as Quit from the menu (restore, guard stopped) once its loop gets to it. Once asked, it is waited for
+/// up to [`LEAVING_WAIT_MS`] in all, whether its window is gone (quitting) or still there (its loop busy); only a window
+/// of another process at [`QUIT_WAIT_MS`] (a new tray took the mutex) ends the wait sooner. A Store tray of
+/// `own_family` or the Store's family, a window or process that does not read, or a failed ask: nothing was asked, the
+/// holder runs on, and this tray stays out. It goes on only with the mutex, so never two trays run, and it never
+/// stays out while a tray it asked to quit is about to let go. `Err` only when the mutex itself fails.
 pub fn take_from_github_tray<O: QuitOs>(
     os: &O,
+    own_family: &str,
     log: &dyn Log,
 ) -> Result<Handed<O::Lock>, WinError> {
     let window = match holder_window(os, log)? {
@@ -122,11 +142,17 @@ pub fn take_from_github_tray<O: QuitOs>(
     let pid = window.pid;
     match os.process_family(pid) {
         Ok(None) => {}
-        Ok(Some(family)) => {
+        Ok(Some(family)) if family == own_family || family == STORE_FAMILY => {
             let text =
                 format!("another Store tray runs (pid {pid}, package {family}); this one exits");
             log.line(Level::Info, AREA, &text);
             return Ok(Handed::Stay);
+        }
+        Ok(Some(family)) => {
+            let text = format!(
+                "the running tray (pid {pid}) runs inside another app's package ({family}), so it is a GitHub tray"
+            );
+            log.line(Level::Info, AREA, &text);
         }
         Err(e) => {
             let text = format!(
@@ -156,14 +182,45 @@ pub fn take_from_github_tray<O: QuitOs>(
         }
     };
     log.line(Level::Info, AREA, &text);
-    match os.take_tray(QUIT_WAIT_MS)? {
+    if let Some(lock) = os.take_tray(QUIT_WAIT_MS)? {
+        log.line(Level::Info, AREA, "the GitHub tray quit; this tray starts");
+        return Ok(Handed::Go(lock));
+    }
+    let more_s = (LEAVING_WAIT_MS - QUIT_WAIT_MS) / 1000;
+    let text = match os.find_window() {
+        // The asked tray let the mutex go and a new one took it: that one runs, so this one stays out.
+        Ok(Some(other)) if other.pid != pid => {
+            let text = format!(
+                "the GitHub tray (pid {pid}) is gone, and another tray (pid {}) holds the tray mutex now; this tray \
+                 exits",
+                other.pid
+            );
+            log.line(Level::Info, AREA, &text);
+            return Ok(Handed::Stay);
+        }
+        Ok(Some(_)) => format!(
+            "the GitHub tray (pid {pid}) still has its window after {wait_s} s: its loop has not taken the Quit yet; \
+             waiting up to {more_s} s more"
+        ),
+        Ok(None) => format!(
+            "the GitHub tray closed its window and is still quitting after {wait_s} s; waiting up to {more_s} s more"
+        ),
+        Err(e) => format!(
+            "the GitHub tray did not quit within {wait_s} s, and its window does not read ({} failed with {}); \
+             waiting up to {more_s} s more",
+            e.call, e.code
+        ),
+    };
+    log.line(Level::Info, AREA, &text);
+    match os.take_tray(LEAVING_WAIT_MS - QUIT_WAIT_MS)? {
         Some(lock) => {
             log.line(Level::Info, AREA, "the GitHub tray quit; this tray starts");
             Ok(Handed::Go(lock))
         }
         None => {
             let text = format!(
-                "the GitHub tray did not quit within {wait_s} s; this tray exits, so only one tray runs"
+                "another tray still holds the tray mutex {} s after the ask; this tray exits",
+                LEAVING_WAIT_MS / 1000
             );
             log.line(Level::Warn, AREA, &text);
             Ok(Handed::Stay)
@@ -178,8 +235,9 @@ enum Holder<L> {
     Unknown,
 }
 
-/// The holder's window. A tray that is still starting has none yet, so it is looked for again every
-/// [`WINDOW_POLL_MS`] for up to [`WINDOW_WAIT_MS`]; a GitHub tray that yields to this build lets the mutex go meanwhile.
+/// The holder's window. A tray that is starting has none yet and one that is quitting has none any more, so it is
+/// looked for again every [`WINDOW_POLL_MS`] for up to [`LEAVING_WAIT_MS`], with the mutex tried each time: a quitting
+/// tray, or a GitHub tray that yields to this build, lets it go meanwhile.
 fn holder_window<O: QuitOs>(os: &O, log: &dyn Log) -> Result<Holder<O::Lock>, WinError> {
     let mut waited = 0;
     loop {
@@ -204,16 +262,71 @@ fn holder_window<O: QuitOs>(os: &O, log: &dyn Log) -> Result<Holder<O::Lock>, Wi
             );
             return Ok(Holder::Gone(lock));
         }
-        if waited >= WINDOW_WAIT_MS {
+        if waited >= LEAVING_WAIT_MS {
             let text = format!(
                 "another tray holds the tray mutex and has no window after {} s; this tray exits",
-                WINDOW_WAIT_MS / 1000
+                LEAVING_WAIT_MS / 1000
             );
             log.line(Level::Warn, AREA, &text);
             return Ok(Holder::Unknown);
         }
-        os.pause(WINDOW_POLL_MS);
+        os.pause(u64::from(WINDOW_POLL_MS));
         waited += WINDOW_POLL_MS;
+    }
+}
+
+/// How a GitHub tray's watch after its yield ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Watched<L> {
+    /// A Store tray runs (its window came), or another tray holds the mutex: this tray exits.
+    StoreRuns,
+    /// No Store tray came and the mutex was free: this tray took it back and runs itself.
+    Back(L),
+}
+
+/// The GitHub tray let the mutex go and opened the Store app: it watches up to `wait_ms` ([`STORE_START_WAIT_MS`]; 0
+/// when the open failed) for a loop window of a Store tray. None came (a package that needs repair, an app blocked by
+/// policy, a Store exe that fails at start): it takes the mutex back and runs, so a Store build that does not start
+/// never leaves the PC with no tray. A mutex someone else holds by then is a Store tray still starting: this tray
+/// exits, and never two run.
+pub fn watch_store_start<O: QuitOs>(
+    os: &O,
+    wait_ms: u32,
+    log: &dyn Log,
+) -> Result<Watched<O::Lock>, WinError> {
+    let mut waited = 0;
+    loop {
+        if let Ok(Some(window)) = os.find_window()
+            && os.process_family(window.pid).ok().flatten().as_deref() == Some(STORE_FAMILY)
+        {
+            let text = format!("the Store tray runs (pid {}); this tray exits", window.pid);
+            log.line(Level::Info, AREA, &text);
+            return Ok(Watched::StoreRuns);
+        }
+        if waited >= wait_ms {
+            break;
+        }
+        os.pause(u64::from(WINDOW_POLL_MS));
+        waited += WINDOW_POLL_MS;
+    }
+    let wait_s = wait_ms / 1000;
+    match os.take_tray(0)? {
+        Some(lock) => {
+            let text = format!(
+                "no Store tray came within {wait_s} s; this tray takes the tray mutex back and runs, and hands over \
+                 at a later start"
+            );
+            log.line(Level::Warn, AREA, &text);
+            Ok(Watched::Back(lock))
+        }
+        None => {
+            let text = format!(
+                "another tray holds the tray mutex {wait_s} s after the handover, with no Store window yet; this \
+                 tray exits"
+            );
+            log.line(Level::Info, AREA, &text);
+            Ok(Watched::StoreRuns)
+        }
     }
 }
 
@@ -244,22 +357,58 @@ pub fn github_installed(command: Result<Option<String>, WinError>, log: &dyn Log
     }
 }
 
-/// Starts processes and opens targets, outside this process's package.
-pub trait Launch {
+/// What the clicks and the yield do on the desktop: start processes and open targets outside this process's package,
+/// and ask the user.
+pub trait Desktop {
     fn start_outside(&self, exe: &Path, args: &OsStr) -> Result<Started, WinError>;
     fn open(&self, target: &OsStr) -> Result<(), WinError>;
+    /// Asks the user [`REMOVE_QUESTION`] with Yes and No; `true` only for Yes.
+    fn confirm_removal(&self) -> Result<bool, WinError>;
 }
 
-/// The real [`Launch`] for this process's flavor: Explorer starts it in the Store build (`process::start_outside_package`).
-pub struct RealLaunch<'a>(pub &'a Flavor);
+/// The title of the question before the GitHub build is removed.
+pub const REMOVE_TITLE: &str = "Wakeshot";
 
-impl Launch for RealLaunch<'_> {
+/// The question before the GitHub build is removed. Asked on every click, so no click the user did not mean (a stray
+/// click message, the X of a banner, a click on another banner) can ever start the uninstall.
+pub const REMOVE_QUESTION: &str = "Remove the copy of Wakeshot from GitHub?\n\nOnly one copy runs at a time. \
+                                   The copy from the Microsoft Store stays.";
+
+/// The real [`Desktop`] for this process's flavor: Explorer starts a process in the Store build
+/// (`process::start_outside_package`).
+pub struct RealDesktop<'a>(pub &'a Flavor);
+
+impl Desktop for RealDesktop<'_> {
     fn start_outside(&self, exe: &Path, args: &OsStr) -> Result<Started, WinError> {
         process::start_outside_package(self.0, exe, args)
     }
 
     fn open(&self, target: &OsStr) -> Result<(), WinError> {
         shell::open_with_default_app(target)
+    }
+
+    /// A plain message box with No as the default button, so a stray Enter keeps the GitHub build. It comes to the
+    /// front and stays on top: the tray has no window of its own for it to sit behind.
+    fn confirm_removal(&self) -> Result<bool, WinError> {
+        let (text, title) = (HSTRING::from(REMOVE_QUESTION), HSTRING::from(REMOVE_TITLE));
+        // SAFETY: both strings are live and NUL-terminated for the call; no owner window.
+        let answer = unsafe {
+            MessageBoxW(
+                None,
+                &text,
+                &title,
+                MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+            )
+        };
+        if answer.0 == 0 {
+            // SAFETY: no arguments.
+            let code = unsafe { GetLastError() }.0;
+            return Err(WinError {
+                call: "MessageBoxW",
+                code,
+            });
+        }
+        Ok(answer == IDYES)
     }
 }
 
@@ -269,19 +418,24 @@ pub enum Removal {
     Started(Started),
     /// The key has no command any more: the GitHub build is gone already.
     Gone,
+    /// The user said No, or the question did not show: nothing started.
+    Kept,
+    /// Explorer did not answer in time and may still start the uninstaller, so nothing else is done.
+    MayStart,
     /// The uninstaller did not start, so Installed apps opened instead (`opened`: that worked).
     Settings {
         opened: bool,
     },
 }
 
-/// The Store tray's `OtherCopy` notice was clicked: runs the GitHub build's uninstall command, read again now from
-/// its key, with Velopack's silent flag, outside this package, so its hooks write the real `HKCU` and `AppData`. When
-/// it cannot start, Installed apps opens instead, so the user can remove it there. The log never names the command:
-/// its path holds the user's name.
+/// The Store tray's `OtherCopy` notice was clicked: asks the user, then runs the GitHub build's uninstall command,
+/// read again now from its key, with Velopack's silent flag, outside this package, so its hooks write the real `HKCU`
+/// and `AppData`. Only a Yes starts it. When it cannot start, Installed apps opens instead, so the user can remove it
+/// there; when Explorer did not answer in time, nothing more is done, as it may still start it. The log never names
+/// the command: its path holds the user's name.
 pub fn remove_github(
     command: Result<Option<String>, WinError>,
-    launch: &dyn Launch,
+    desktop: &dyn Desktop,
     log: &dyn Log,
 ) -> Removal {
     let command = match command {
@@ -299,14 +453,33 @@ pub fn remove_github(
                 "its uninstall key does not read: {} failed with {}",
                 e.call, e.code
             );
-            return installed_apps(launch, log, &why);
+            return installed_apps(desktop, log, &why);
         }
     };
     let Some((exe, args)) = split_command(&command) else {
-        return installed_apps(launch, log, "its uninstall command does not parse");
+        return installed_apps(desktop, log, "its uninstall command does not parse");
     };
+    match desktop.confirm_removal() {
+        Ok(true) => {}
+        Ok(false) => {
+            log.line(
+                Level::Info,
+                AREA,
+                "notice click: the user keeps the GitHub build",
+            );
+            return Removal::Kept;
+        }
+        Err(e) => {
+            let text = format!(
+                "notice click: the question did not show ({} failed with {}), so the GitHub build stays",
+                e.call, e.code
+            );
+            log.line(Level::Warn, AREA, &text);
+            return Removal::Kept;
+        }
+    }
     let args = with_silent(&args);
-    match launch.start_outside(&exe, OsStr::new(&args)) {
+    match desktop.start_outside(&exe, OsStr::new(&args)) {
         Ok(started) => {
             let (level, text) = match started {
                 Started::ByExplorer => (
@@ -336,22 +509,32 @@ pub fn remove_github(
             log.line(level, AREA, &text);
             Removal::Started(started)
         }
+        // `start_outside_package` gives this when Explorer took longer than its wait; it does not start a second one.
+        Err(e) if e.code == ERROR_TIMEOUT.0 => {
+            let text = format!(
+                "notice click: Explorer did not answer within {} s; the GitHub build's uninstaller may still start, \
+                 and the next start reads the uninstall key again",
+                process::EXPLORER_WAIT_MS / 1000
+            );
+            log.line(Level::Warn, AREA, &text);
+            Removal::MayStart
+        }
         Err(e) => {
             let why = format!(
                 "its uninstaller did not start: {} failed with {}",
                 e.call, e.code
             );
-            installed_apps(launch, log, &why)
+            installed_apps(desktop, log, &why)
         }
     }
 }
 
-fn installed_apps(launch: &dyn Launch, log: &dyn Log, why: &str) -> Removal {
+fn installed_apps(desktop: &dyn Desktop, log: &dyn Log, why: &str) -> Removal {
     let text = format!(
         "notice click: the GitHub build is not removed, {why}; Installed apps opens instead"
     );
     log.line(Level::Warn, AREA, &text);
-    let opened = match launch.open(OsStr::new(INSTALLED_APPS)) {
+    let opened = match desktop.open(OsStr::new(INSTALLED_APPS)) {
         Ok(()) => true,
         Err(e) => {
             let text = format!(
@@ -443,10 +626,30 @@ pub fn first_run_config(read: Result<Option<Vec<u8>>, WinError>, log: &dyn Log) 
     config
 }
 
-/// The GitHub tray after its startup restore: whether the Store build is installed. A failed query counts as not
-/// installed, so a GitHub tray never stops on a guess.
-pub fn store_installed(registered: Result<bool, WinError>, log: &dyn Log) -> bool {
-    match registered {
+/// Right after the startup restore: whether this tray hands over to the Store build. Only in the GitHub role, only
+/// when the Store package is installed (`registered` is asked only then; a failed query counts as not installed, so a
+/// GitHub tray never stops on a guess), and only when the restore left nothing to retry (`leftover`: entries kept, or
+/// a journal that did not read). A tray that yields gets no tick retry, and the Store tray never reads this build's
+/// journal, so with a leftover it runs and retries it; it hands over at a later start.
+pub fn github_yields(
+    role: Role,
+    leftover: bool,
+    registered: impl FnOnce() -> Result<bool, WinError>,
+    log: &dyn Log,
+) -> bool {
+    if role != Role::Github {
+        return false;
+    }
+    match registered() {
+        Ok(true) if leftover => {
+            log.line(
+                Level::Info,
+                AREA,
+                "Wakeshot from the Microsoft Store is installed, but the startup restore left settings to retry: \
+                 this tray runs and retries them, and hands over at a later start",
+            );
+            false
+        }
         Ok(true) => {
             log.line(
                 Level::Info,
@@ -473,18 +676,18 @@ pub fn store_app_target() -> String {
 }
 
 /// The GitHub tray yields: lets the tray mutex go first, so the Store tray it opens can take it, then has Explorer
-/// open the Store app. A failed open is logged; the tray still exits, and Wakeshot runs again from Start or the next
-/// sign-in.
+/// open the Store app. `true`: the open went out; the caller then watches for the Store tray
+/// ([`watch_store_start`]). `false`: it did not, and the caller takes the mutex back at once.
 pub fn hand_over_to_store<L>(
     tray_lock: L,
     explorer: Result<PathBuf, WinError>,
-    launch: &dyn Launch,
+    desktop: &dyn Desktop,
     log: &dyn Log,
-) {
+) -> bool {
     drop(tray_lock);
     let target = store_app_target();
-    let opened = explorer.and_then(|exe| launch.start_outside(&exe, OsStr::new(&target)));
-    let (level, text) = match opened {
+    let opened = explorer.and_then(|exe| desktop.start_outside(&exe, OsStr::new(&target)));
+    let (level, text) = match &opened {
         Ok(_) => (
             Level::Info,
             "the tray mutex is let go and Explorer opens Wakeshot from the Microsoft Store"
@@ -493,12 +696,13 @@ pub fn hand_over_to_store<L>(
         Err(e) => (
             Level::Warn,
             format!(
-                "Wakeshot from the Microsoft Store did not open: {} failed with {}; open it from Start",
+                "Wakeshot from the Microsoft Store did not open: {} failed with {}",
                 e.call, e.code
             ),
         ),
     };
     log.line(level, AREA, &text);
+    opened.is_ok()
 }
 
 /// `explorer.exe` in the system's Windows folder, not the per-user one a terminal server can give.

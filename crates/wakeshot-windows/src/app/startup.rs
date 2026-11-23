@@ -27,7 +27,7 @@ use wakeshot_core::settings::JournalOwner;
 use super::window;
 use crate::WinError;
 use crate::agent_hooks;
-use crate::handover::{self, Handed, QuitOs, Role, TrayWindow};
+use crate::handover::{self, Handed, QuitOs, Role, TrayWindow, Watched};
 use crate::log::{Level, Log, LogWriter, Proc};
 use crate::package::{self, Flavor};
 use crate::power::executor::{PowerExecutor, Startup};
@@ -153,9 +153,27 @@ pub fn take_from_github_tray(boot: &Boot) -> Result<Option<TrayLock>, WinError> 
         boot,
         find: window::find_tray,
     };
-    Ok(match handover::take_from_github_tray(&os, &*log)? {
+    let own = boot.flavor.family().unwrap_or(package::STORE_FAMILY);
+    Ok(match handover::take_from_github_tray(&os, own, &*log)? {
         Handed::Go(lock) => Some(lock),
         Handed::Stay => None,
+    })
+}
+
+/// A GitHub tray that let the tray mutex go for the Store build: watches up to `wait_ms` for the Store tray's window
+/// (`handover::watch_store_start`). `Some`: none came and this tray holds the mutex again, to run itself.
+pub fn watch_store_start(
+    boot: &Boot,
+    wait_ms: u32,
+    log: &dyn Log,
+) -> Result<Option<TrayLock>, WinError> {
+    let os = TrayHandover {
+        boot,
+        find: window::find_tray,
+    };
+    Ok(match handover::watch_store_start(&os, wait_ms, log)? {
+        Watched::Back(lock) => Some(lock),
+        Watched::StoreRuns => None,
     })
 }
 
@@ -368,13 +386,14 @@ pub fn read_config(boot: &Boot, log: &dyn Log) -> (Config, bool) {
     }
 }
 
-/// Removes the temp files `store::write_atomic` leaves (`<name>.<pid>.<n>.tmp`) when its process stops between the temp
-/// write and the move, in the data folder and `holds\`, where files are written. A temp is stale when its pid runs no
-/// process, or runs one that started after the temp's last write, so it cannot be the writer (the hold file rule,
-/// architecture section 6). A pid of Unknown liveness keeps its file. So a live writer's temp is never removed, and
-/// this is safe at any time.
+/// Removes the temp files `store::write_atomic` leaves (`<name>.<pid>.<n>.<16 hex>.tmp`, read by `store::temp_pid`)
+/// when its process stops between the temp write and the move, in every folder it writes (`DataDir::written_folders`:
+/// the data folder, `holds\`, and the journal folder when it is apart, as in the Store build, so a journal temp never
+/// keeps `.wakeshot` alive). A temp is stale when its pid runs no process, or runs one that started after the temp's
+/// last write, so it cannot be the writer (the hold file rule, architecture section 6). A pid of Unknown liveness keeps
+/// its file. So a live writer's temp is never removed, and this is safe at any time.
 pub fn remove_stale_temps(boot: &Boot, liveness: &dyn Liveness, log: &dyn Log) {
-    for folder in [boot.dir.root().to_path_buf(), boot.dir.holds()] {
+    for folder in boot.dir.written_folders() {
         let entries = match std::fs::read_dir(&folder) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -386,7 +405,9 @@ pub fn remove_stale_temps(boot: &Boot, liveness: &dyn Liveness, log: &dyn Log) {
         };
         for entry in entries.flatten() {
             let file_name = entry.file_name();
-            let Some((name, pid)) = file_name.to_str().and_then(|n| temp_pid(n).map(|p| (n, p)))
+            let Some((name, pid)) = file_name
+                .to_str()
+                .and_then(|n| store::temp_pid(n).map(|p| (n, p)))
             else {
                 continue;
             };
@@ -421,14 +442,6 @@ pub fn remove_stale_temps(boot: &Boot, liveness: &dyn Liveness, log: &dyn Log) {
             log.line(level, AREA, &text);
         }
     }
-}
-
-/// The pid in a `store::write_atomic` temp name, `<name>.<pid>.<n>.tmp`; `None` for any other name.
-fn temp_pid(file_name: &str) -> Option<u32> {
-    let mut parts = file_name.strip_suffix(".tmp")?.rsplitn(3, '.');
-    parts.next()?.parse::<u64>().ok()?;
-    let pid = parts.next()?.parse::<u32>().ok()?;
-    parts.next().filter(|name| !name.is_empty()).map(|_| pid)
 }
 
 /// The `Started` event, first into the core. `owner`: `try_settings` gave a lock. A console check that fails counts as
@@ -1052,7 +1065,7 @@ mod tests {
             find: || window::find_class(handover_class()),
         };
         let log = MemoryLog::default();
-        let handed = handover::take_from_github_tray(&os, &log).unwrap();
+        let handed = handover::take_from_github_tray(&os, package::STORE_FAMILY, &log).unwrap();
 
         assert!(matches!(handed, Handed::Go(_)), "{handed:?}");
         assert_eq!(holder.join().unwrap(), Ok(()));
@@ -1065,6 +1078,38 @@ mod tests {
             "{:?}",
             lines(&log)
         );
+    }
+
+    /// The watch after a yield on real objects with test names: no Store tray in this unpackaged test process, so a
+    /// free mutex comes back to this tray, and one another thread holds is left to it.
+    #[test]
+    fn the_watch_after_a_yield_takes_a_free_mutex_back() {
+        let (_dir, boot) = boot("watch");
+        let os = TrayHandover {
+            boot: &boot,
+            find: || window::find_class(w!("Wakeshot.Loop.Test.Watch")),
+        };
+        let log = MemoryLog::default();
+        let back = handover::watch_store_start(&os, 0, &log).unwrap();
+        assert!(matches!(back, Watched::Back(_)), "{back:?}");
+        drop(back);
+
+        let (held_tx, held_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let holder_boot = boot.clone();
+        let holder = thread::spawn(move || {
+            let lock = take_tray(&holder_boot)
+                .unwrap()
+                .expect("the other side takes it");
+            held_tx.send(()).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            drop(lock);
+        });
+        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let left = handover::watch_store_start(&os, 0, &log).unwrap();
+        assert!(matches!(left, Watched::StoreRuns), "{left:?}");
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
     }
 
     #[test]
@@ -1275,44 +1320,60 @@ mod tests {
         assert!(unknown[0].2.contains("unknown"), "{unknown:?}");
     }
 
+    /// A temp file name in `store::write_atomic`'s shape, `<target>.<pid>.<n>.<16 hex>.tmp` (`store::temp_name`), with
+    /// a fixed random part.
+    fn temp(target: &str, pid: u32, n: u64) -> String {
+        format!("{target}.{pid}.{n}.00c0ffee1234abcd.tmp")
+    }
+
+    /// The clean-up reads names with `store::temp_pid`, so the names its test makes must read back there; the old
+    /// 3-part shape, which no write makes any more, is not a temp of ours.
     #[test]
     fn temp_names_give_their_pid() {
-        assert_eq!(temp_pid("config.json.1234.0.tmp"), Some(1234));
-        assert_eq!(temp_pid("run-77.json.4.18446744073709551615.tmp"), Some(4));
+        assert_eq!(store::temp_pid(&temp("config.json", 1234, 0)), Some(1234));
+        assert_eq!(store::temp_pid(&temp("run-77.json", 4, u64::MAX)), Some(4));
         for other in [
-            "config.json",
-            "notes.tmp",
-            "1234.0.tmp",
-            ".1234.0.tmp",
-            "config.json.x.0.tmp",
-            "config.json.1234.x.tmp",
-            "config.json.99999999999.0.tmp",
-            "config.json.1234.0.tmp.json",
+            "config.json".to_owned(),
+            "notes.tmp".to_owned(),
+            "config.json.1234.0.tmp".to_owned(),
+            format!("{}.json", temp("config.json", 1234, 0)),
         ] {
-            assert_eq!(temp_pid(other), None, "{other}");
+            assert_eq!(store::temp_pid(&other), None, "{other}");
         }
     }
 
+    /// The Store layout: the journal has its own folder, which the clean-up scans too, so a journal temp left there
+    /// never keeps the folder alive.
     #[test]
     fn stale_temp_files_are_removed() {
-        let (_dir, boot) = boot("temps");
+        let (dir, _) = boot("temps");
+        let (root, journal) = (dir.0.join("data"), dir.0.join(".wakeshot"));
+        let boot = Boot::at(
+            DataDir::split(root.clone(), journal.clone()),
+            Names::test("startup-temps"),
+            false,
+        )
+        .unwrap();
         let liveness = FakeLiveness::default();
         let log = MemoryLog::default();
         let holds = boot.dir.holds();
-        fs::create_dir(&holds).unwrap();
-        let root = boot.dir.root();
+        for folder in [&root, &holds, &journal] {
+            fs::create_dir_all(folder).unwrap();
+        }
         // Pid 10 runs no process (`FakeLiveness` answers `NotRunning` for any pid it was not given).
-        fs::write(root.join("config.json.10.0.tmp"), b"{}").unwrap();
-        fs::write(holds.join("run-5.json.10.1.tmp"), b"{}").unwrap();
+        fs::write(root.join(temp("config.json", 10, 0)), b"{}").unwrap();
+        fs::write(holds.join(temp("run-5.json", 10, 1)), b"{}").unwrap();
         // Pid 20 started before the write, so it may be the writer; pid 30 started after it, a reused pid.
-        fs::write(root.join("state.json.20.2.tmp"), b"{}").unwrap();
-        fs::write(root.join("journal.json.30.3.tmp"), b"{}").unwrap();
+        fs::write(root.join(temp("state.json", 20, 2)), b"{}").unwrap();
+        fs::write(journal.join(temp("journal.json", 30, 3)), b"{}").unwrap();
+        fs::write(journal.join(temp("journal.json", 20, 6)), b"{}").unwrap();
         // Pid 40's liveness is Unknown.
-        fs::write(holds.join("keep-awake.json.40.4.tmp"), b"{}").unwrap();
+        fs::write(holds.join(temp("keep-awake.json", 40, 4)), b"{}").unwrap();
         // Not temp files of ours, or not files.
         fs::write(root.join("config.json"), b"{}").unwrap();
         fs::write(root.join("notes.tmp"), b"").unwrap();
-        fs::create_dir(root.join("old.json.10.5.tmp")).unwrap();
+        fs::write(root.join("config.json.10.7.tmp"), b"").unwrap();
+        fs::create_dir(root.join(temp("old.json", 10, 5))).unwrap();
         *liveness.starts.lock().unwrap() = vec![
             (20, Lookup::Running(FileTime(1))),
             (30, Lookup::Running(FileTime(u64::MAX))),
@@ -1321,17 +1382,18 @@ mod tests {
 
         remove_stale_temps(&boot, &liveness, &log);
 
-        assert_eq!(
-            names_in(root),
-            [
-                "config.json",
-                "holds",
-                "notes.tmp",
-                "old.json.10.5.tmp",
-                "state.json.20.2.tmp"
-            ]
-        );
-        assert_eq!(names_in(&holds), ["keep-awake.json.40.4.tmp"]);
+        let mut kept_in_root = vec![
+            "config.json".to_owned(),
+            "config.json.10.7.tmp".to_owned(),
+            "holds".to_owned(),
+            "notes.tmp".to_owned(),
+            temp("old.json", 10, 5),
+            temp("state.json", 20, 2),
+        ];
+        kept_in_root.sort();
+        assert_eq!(names_in(&root), kept_in_root);
+        assert_eq!(names_in(&holds), [temp("keep-awake.json", 40, 4)]);
+        assert_eq!(names_in(&journal), [temp("journal.json", 20, 6)]);
         let mut removed: Vec<String> = lines(&log)
             .into_iter()
             .map(|(level, _, text)| {
@@ -1343,9 +1405,18 @@ mod tests {
         assert_eq!(
             removed,
             [
-                "removed config.json.10.0.tmp, a temp file left by pid 10",
-                "removed journal.json.30.3.tmp, a temp file left by pid 30",
-                "removed run-5.json.10.1.tmp, a temp file left by pid 10",
+                format!(
+                    "removed {}, a temp file left by pid 10",
+                    temp("config.json", 10, 0)
+                ),
+                format!(
+                    "removed {}, a temp file left by pid 30",
+                    temp("journal.json", 30, 3)
+                ),
+                format!(
+                    "removed {}, a temp file left by pid 10",
+                    temp("run-5.json", 10, 1)
+                ),
             ]
         );
     }
@@ -1354,7 +1425,7 @@ mod tests {
     fn stale_temps_in_a_new_folder_need_nothing() {
         let (dir, _) = boot("temps-none");
         let boot = Boot::at(
-            DataDir::at(dir.0.join("not-made-yet")),
+            DataDir::split(dir.0.join("not-made-yet"), dir.0.join("no-journal-yet")),
             Names::test("t"),
             false,
         )

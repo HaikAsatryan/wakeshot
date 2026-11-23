@@ -54,7 +54,7 @@ use super::{Ack, Flow, LoopHandler};
 use crate::WinError;
 use crate::clock::{self, SystemClock};
 use crate::diagnostics;
-use crate::handover::{self, Launch, RealLaunch, Role};
+use crate::handover::{self, Desktop, RealDesktop, Role};
 use crate::io_queue::IoQueue;
 use crate::localtime::SystemZone;
 use crate::log::{self, Level, Log, LogWriter, Proc};
@@ -140,10 +140,10 @@ pub fn run(dry_run: bool, updates: Updates) -> ExitCode {
     };
     // Step 4. The Store build asks a GitHub tray that holds the mutex to quit, and takes the mutex after it.
     let taken = match startup::take_tray(&boot) {
-        Ok(None) if boot.role() == Role::Store => startup::take_from_github_tray(&boot),
+        Ok(None) if asks_github_tray_to_quit(boot.role()) => startup::take_from_github_tray(&boot),
         other => other,
     };
-    let tray_lock = match taken {
+    let mut tray_lock = match taken {
         Ok(Some(lock)) => lock,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
@@ -180,40 +180,63 @@ pub fn run(dry_run: bool, updates: Updates) -> ExitCode {
     let liveness: Arc<dyn Liveness> = Arc::new(SystemLiveness);
     // The dry run drops `updates` even if given: run from an installed copy, an apply would end that copy's real tray
     // and run its hooks, which write the real Run value and Path.
-    let ended = if dry_run {
-        dry_run_tray(&boot, &log, liveness)
+    let mut ended = if dry_run {
+        dry_run_tray(&boot, &log, liveness.clone())
     } else {
-        real_tray(&boot, &log, liveness, updates)
+        real_tray(&boot, &log, liveness.clone(), updates, boot.role())
     };
-    let code = match ended {
-        Ended::Code(code) => code,
-        Ended::Yield => {
-            // The mutex goes before the open, so the Store tray that opens can take it.
-            handover::hand_over_to_store(
-                tray_lock,
-                handover::explorer_exe(),
-                &RealLaunch(&boot.flavor),
-                &*log,
-            );
-            log.line(Level::Info, AREA, "Wakeshot ends with code 0");
-            return ExitCode::SUCCESS;
-        }
+    let code = loop {
+        let updates = match ended {
+            Ended::Code(code) => break code,
+            Ended::Yield(updates) => updates,
+        };
+        // The mutex goes before the open, so the Store tray that opens can take it.
+        let opened = handover::hand_over_to_store(
+            tray_lock,
+            handover::explorer_exe(),
+            &RealDesktop(&boot.flavor),
+            &*log,
+        );
+        let wait_ms = if opened {
+            handover::STORE_START_WAIT_MS
+        } else {
+            0
+        };
+        tray_lock = match startup::watch_store_start(&boot, wait_ms, &*log) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => break 0,
+            Err(e) => {
+                let text = format!(
+                    "tray mutex not taken back: {} failed with {}; the tray stops",
+                    e.call, e.code
+                );
+                log.line(Level::Error, AREA, &text);
+                break EXIT_FAILED;
+            }
+        };
+        // No Store tray came: this tray runs after all, with no handover in this run.
+        ended = real_tray(&boot, &log, liveness.clone(), updates, Role::None);
     };
     log.line(
         Level::Info,
         AREA,
         &format!("Wakeshot ends with code {code}"),
     );
-    drop(tray_lock);
     ExitCode::from(code)
 }
 
+/// Step 4: only the Store build asks a tray that holds the mutex to quit; the GitHub build and a dry run exit 0 as
+/// before.
+fn asks_github_tray_to_quit(role: Role) -> bool {
+    role == Role::Store
+}
+
 /// How `serve` ended.
-#[derive(Debug, PartialEq, Eq)]
 enum Ended {
     Code(u8),
-    /// The GitHub build found the Store build installed after its startup restore: the tray hands over to it.
-    Yield,
+    /// The GitHub build found the Store build installed after its startup restore: the tray hands over to it. The
+    /// updates come back, for a run after all when no Store tray comes.
+    Yield(Updates),
 }
 
 /// The start header: one line per fact of this PC (`diagnostics::machine_facts`), area `start`, so the rest of the log
@@ -239,13 +262,14 @@ struct Picks {
 }
 
 impl Picks {
-    fn real(flavor: &Flavor) -> Self {
+    /// `role`: the boot's, or `Role::None` for a GitHub tray that runs after all because no Store tray came.
+    fn real(flavor: &Flavor, role: Role) -> Self {
         Self {
             requests: Box::new(PowerRequests::new()),
             locker: Box::new(Win32Locker),
             hibernate: Arc::new(Win32Hibernate),
             icon: IconKind::product(flavor),
-            role: Role::of(flavor, false),
+            role,
         }
     }
 
@@ -271,12 +295,13 @@ fn updates_line(flavor: &Flavor, feed: bool) -> Option<&'static str> {
     }
 }
 
-/// The real executor: plan writes, RunOnce and a guard; updates when installed.
+/// The real executor: plan writes, RunOnce and a guard; updates when installed. `role` is the handover's in this run.
 fn real_tray(
     boot: &Boot,
     log: &Arc<dyn Log>,
     liveness: Arc<dyn Liveness>,
     updates: Updates,
+    role: Role,
 ) -> Ended {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -313,7 +338,7 @@ fn real_tray(
         log,
         liveness,
         executor,
-        Picks::real(&boot.flavor),
+        Picks::real(&boot.flavor, role),
         updates,
     )
 }
@@ -356,10 +381,10 @@ where
     // Step 6, before any other thread starts.
     let restored = startup::startup_restore(&mut executor, &**log);
     // Before step 7 and the window: a tray that yields leaves no settings owner and no icon behind.
-    if picks.role == Role::Github
-        && handover::store_installed(package::family_registered(STORE_FAMILY), &**log)
-    {
-        return Ended::Yield;
+    let leftover = restored.journal.is_some() || restored.unread;
+    let registered = || package::family_registered(STORE_FAMILY);
+    if handover::github_yields(picks.role, leftover, registered, &**log) {
+        return Ended::Yield(updates);
     }
     // Step 7.
     let mut settings = Settings::new(boot.names.settings.clone());
@@ -386,7 +411,11 @@ where
         Ok(icon) => icon,
         Err(e) => return Ended::Code(fatal(&**log, "the tray icon window", e)),
     };
-    let notifier = Arc::new(BalloonNotifier::new(icon.identity()).with_log(Arc::clone(log)));
+    let notifier = Arc::new(
+        BalloonNotifier::new(icon.identity())
+            .with_log(Arc::clone(log))
+            .one_banner_at_a_time(),
+    );
     icon.on_note(icon_notes(
         Arc::clone(&loop_log),
         Arc::clone(&notifier),
@@ -394,8 +423,14 @@ where
     ));
     icon.on_balloon_click(balloon_click(
         Arc::clone(&notifier),
+        Arc::clone(&io),
         log::log_file(&boot.dir.logs()),
         Arc::clone(log),
+        Arc::clone(&loop_log),
+    ));
+    icon.on_balloon_gone(balloon_gone(
+        Arc::clone(&notifier),
+        Arc::clone(&io),
         Arc::clone(&loop_log),
     ));
     let sound: Arc<dyn SoundPlayer> =
@@ -460,6 +495,8 @@ where
         session: Rc::clone(&session),
         log: Arc::clone(&loop_log),
         idle_failed: false,
+        notifier: Arc::clone(&notifier),
+        io: Arc::clone(&io),
     };
     let dispatcher = Dispatcher::new(
         Core::new(config),
@@ -739,6 +776,29 @@ fn show_again(notices: Vec<Notice>, io: &IoQueue, log: &dyn Log) {
     }
 }
 
+/// The banner on screen went (`BalloonNotifier::balloon_gone`), or the longest wait for it passed
+/// (`BalloonNotifier::overdue`): the notice that waited behind it goes to the IO thread, which shows it. One banner at
+/// a time keeps each click on its own banner's action.
+fn show_next(next: Option<Notice>, io: &IoQueue, log: &dyn Log) {
+    if let Some(notice) = next {
+        log.line(
+            Level::Info,
+            AREA,
+            "the banner before it went: the next notice shows",
+        );
+        io.push(Command::Notify(notice));
+    }
+}
+
+/// The balloon gone hook (`NIN_BALLOONTIMEOUT`, `NIN_BALLOONHIDE`), on the loop thread: lets the next notice show.
+fn balloon_gone(
+    notifier: Arc<BalloonNotifier>,
+    io: Arc<IoQueue>,
+    loop_log: Arc<dyn Log>,
+) -> Box<dyn FnMut()> {
+    Box::new(move || show_next(notifier.balloon_gone(), &io, &*loop_log))
+}
+
 /// The menu's notes worth a line: a failure, which may have lost the pick, and a menu that opened without the
 /// foreground, which may not close on an outside click.
 fn menu_notes(log: Arc<dyn Log>) -> menu::NoteHook {
@@ -800,9 +860,9 @@ type ReadCommand = fn() -> Result<Option<String>, WinError>;
 
 /// Runs a click's action and logs the result, on the click's own thread. The uninstall command is read again here, so
 /// a GitHub update or removal since the start is seen.
-fn run_click(action: ClickAction, launch: &dyn Launch, read_command: ReadCommand, log: &dyn Log) {
+fn run_click(action: ClickAction, desktop: &dyn Desktop, read_command: ReadCommand, log: &dyn Log) {
     match action {
-        ClickAction::Open(target, what) => match launch.open(&target) {
+        ClickAction::Open(target, what) => match desktop.open(&target) {
             Ok(()) => log.line(Level::Info, AREA, &format!("notice click opened {what}")),
             Err(e) => {
                 let text = format!(
@@ -813,21 +873,25 @@ fn run_click(action: ClickAction, launch: &dyn Launch, read_command: ReadCommand
             }
         },
         ClickAction::RemoveGithub => {
-            handover::remove_github(read_command(), launch, log);
+            handover::remove_github(read_command(), desktop, log);
         }
     }
 }
 
 /// The balloon click hook, on the loop thread. The action runs on a short thread of its own, which logs the result:
-/// `open_with_default_app` and a start through Explorer can each wait 10 s for the shell, and the loop never waits.
+/// `open_with_default_app`, a start through Explorer and the question before a removal can each take a while, and the
+/// loop never waits. The clicked banner is gone, so the next waiting notice may show.
 fn balloon_click(
     notifier: Arc<BalloonNotifier>,
+    io: Arc<IoQueue>,
     log_file: PathBuf,
     log: Arc<dyn Log>,
     loop_log: Arc<dyn Log>,
 ) -> Box<dyn FnMut()> {
     Box::new(move || {
-        let Some(action) = click_target(notifier.take_click(), &log_file) else {
+        let click = notifier.take_click();
+        show_next(notifier.balloon_gone(), &io, &*loop_log);
+        let Some(action) = click_target(click, &log_file) else {
             return;
         };
         let what = action.what();
@@ -835,10 +899,10 @@ fn balloon_click(
         let spawned = thread::Builder::new()
             .name("wakeshot-open".to_owned())
             .spawn(move || {
-                let launch = RealLaunch(Flavor::detect());
+                let desktop = RealDesktop(Flavor::detect());
                 run_click(
                     action,
-                    &launch,
+                    &desktop,
                     handover::read_uninstall_command,
                     &*thread_log,
                 );
@@ -1261,6 +1325,9 @@ struct RealRunners {
     /// Lines through the IO thread (`QueuedLog`).
     log: Arc<dyn Log>,
     idle_failed: bool,
+    /// For a notice that waited past the longest wait for the banner before it (`BalloonNotifier::overdue`).
+    notifier: Arc<BalloonNotifier>,
+    io: Arc<IoQueue>,
 }
 
 impl RealRunners {
@@ -1380,8 +1447,11 @@ impl LoopRunners for RealRunners {
         events
     }
 
+    /// Also the notices: one that waited longer than a banner can stay up goes now, in case the shell sent no
+    /// message for the banner before it (Do not disturb keeps a banner from ever showing).
     fn watch_tick(&mut self) {
         self.watch.tick();
+        show_next(self.notifier.overdue(), &self.io, &*self.log);
     }
 }
 
@@ -1903,6 +1973,70 @@ mod tests {
         assert_eq!(updates_line(&Flavor::Github, true), None);
     }
 
+    /// Step 4's quit request is the Store build's only: a GitHub tray and a dry run exit 0 at a taken mutex.
+    #[test]
+    fn only_the_store_build_asks_a_tray_to_quit() {
+        assert!(asks_github_tray_to_quit(Role::Store));
+        assert!(!asks_github_tray_to_quit(Role::Github));
+        assert!(!asks_github_tray_to_quit(Role::None));
+    }
+
+    /// Each handover rule is safe only in its place in the start order, so a reorder fails here. Step 4's quit request
+    /// comes after the plain take and before the log; the yield, its watch and the run after all follow the serve. In
+    /// `serve`, the yield comes right after the startup restore and before the settings mutex and the window; the
+    /// other-copy read before `Dispatcher::new`, which feeds the first events.
+    #[test]
+    fn the_handover_steps_keep_their_place_in_the_start_order() {
+        let source = include_str!("tray_mode.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let after = |part: &str, from: usize| -> usize {
+            from + code[from..]
+                .find(part)
+                .unwrap_or_else(|| panic!("{part} is not after its step before"))
+        };
+        let in_order = |start: &str, steps: &[&str]| {
+            let mut at = after(start, 0);
+            for step in steps {
+                at = after(step, at);
+            }
+        };
+        in_order(
+            "pub fn run(",
+            &[
+                "startup::take_tray(&boot)",
+                "asks_github_tray_to_quit(boot.role())",
+                "startup::take_from_github_tray(&boot)",
+                "startup::open_log(&boot)",
+                "real_tray(&boot, &log, liveness.clone(), updates, boot.role())",
+                "handover::hand_over_to_store(",
+                "startup::watch_store_start(",
+                "real_tray(&boot, &log, liveness.clone(), updates, Role::None)",
+            ],
+        );
+        in_order(
+            "fn serve<",
+            &[
+                "startup::startup_restore(",
+                "let leftover = restored.journal.is_some() || restored.unread;",
+                "handover::github_yields(picks.role, leftover, registered",
+                "Settings::new(",
+                "LoopWindow::new(",
+                "BalloonNotifier::new(icon.identity())",
+                ".one_banner_at_a_time()",
+                "icon.on_balloon_click(balloon_click(",
+                "icon.on_balloon_gone(balloon_gone(",
+                "handover::github_installed(",
+                "Dispatcher::new(",
+            ],
+        );
+        // One banner at a time needs the three ways a banner ends: its click, its gone message, the safety tick.
+        in_order(
+            "fn balloon_click(",
+            &["notifier.take_click()", "notifier.balloon_gone()"],
+        );
+        in_order("fn watch_tick(", &["self.notifier.overdue()"]);
+    }
+
     #[test]
     fn loop_lines_go_to_the_io_queue_with_area_and_level() {
         let io = Arc::new(IoQueue::new());
@@ -2347,12 +2481,18 @@ mod tests {
     enum Launched {
         Start(PathBuf, OsString),
         Open(OsString),
+        Asked,
     }
 
     #[derive(Default)]
     struct FakeLaunch(Mutex<Vec<Launched>>);
 
-    impl Launch for FakeLaunch {
+    impl Desktop for FakeLaunch {
+        fn confirm_removal(&self) -> Result<bool, WinError> {
+            self.0.lock().unwrap().push(Launched::Asked);
+            Ok(true)
+        }
+
         fn start_outside(
             &self,
             exe: &Path,
@@ -2374,7 +2514,8 @@ mod tests {
         }
     }
 
-    /// The other-copy notice's click starts the uninstall command the key holds when clicked; an open click opens.
+    /// The other-copy notice's click asks, then starts the uninstall command the key holds when clicked; an open click
+    /// opens, with no question.
     #[test]
     fn the_other_copy_click_starts_the_uninstaller_the_key_names() {
         fn command() -> Result<Option<String>, WinError> {
@@ -2395,6 +2536,7 @@ mod tests {
         assert_eq!(
             *launch.0.lock().unwrap(),
             [
+                Launched::Asked,
                 Launched::Start(
                     PathBuf::from(r"C:\gh\Update.exe"),
                     OsString::from("--uninstall --silent")
