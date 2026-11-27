@@ -280,7 +280,7 @@ try {
     }
 
     $run = Get-RegValue $RunSub $RunName
-    $wantRun = "`"$TrayExe`""
+    $wantRun = "`"$TrayExe`" --signin"
     Test-Check "Run value $RunName" ($null -ne $run -and [string]::Equals($run, $wantRun, [StringComparison]::OrdinalIgnoreCase)) "'$run', want '$wantRun'"
 
     Test-Check 'user Path entry' (Test-PathHasCurrent) "no entry $Current"

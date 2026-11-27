@@ -10,13 +10,14 @@ use wakeshot_core::view::{KeepAwake, MenuCommand};
 use wakeshot_windows::clock;
 use wakeshot_windows::localtime::SystemZone;
 use wakeshot_windows::log::{Level, Log};
-use wakeshot_windows::process::{Liveness, SystemLiveness};
 use wakeshot_windows::store::{self, DataDir, DataFile};
 
 use crate::command::Global;
-use crate::status::{self, AREA, Answer, Tray};
+use crate::status::{self, AREA, Answer, Look, Tray};
 
 const NOT_RUNNING: &str = "Wakeshot is not running. Start it, then try again.";
+const GITHUB_RUNS: &str = "Wakeshot from GitHub is running; open Wakeshot from Start to switch to the Store copy, \
+                           then try again.";
 const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 24 * 60 * MINUTE_MS;
 
@@ -27,13 +28,13 @@ pub fn main(global: &Global, choice: KeepAwake, screen: bool) -> ExitCode {
     };
     let now = clock::now().wall_ms;
     let zone = SystemZone::current();
-    run(&dir, &SystemLiveness, &*log, now, &zone, choice, screen).print()
+    run(&dir, &Look::real(), &*log, now, &zone, choice, screen).print()
 }
 
 /// `now_ms`: wall time, the clock a Keep awake end is read on; `zone`: for the end in local time.
 pub(crate) fn run(
     dir: &DataDir,
-    liveness: &dyn Liveness,
+    look: &Look,
     log: &dyn Log,
     now_ms: i64,
     zone: &dyn LocalOffset,
@@ -43,7 +44,7 @@ pub(crate) fn run(
     if choice == KeepAwake::Off {
         return off(dir, log);
     }
-    let tray = status::tray(dir, liveness);
+    let tray = status::seen(dir, look);
     let state = match tray {
         Tray::Running(state) => state,
         other => {
@@ -53,6 +54,7 @@ pub(crate) fn run(
                 Tray::Newer(_) => status::NEWER,
                 Tray::Unknown => status::UNKNOWN,
                 Tray::Unreadable(_) => status::UNREADABLE,
+                Tray::Github => GITHUB_RUNS,
                 Tray::NotRunning | Tray::Running(_) => NOT_RUNNING,
             });
         }
@@ -194,10 +196,10 @@ mod tests {
     use wakeshot_core::process::Alive;
     use wakeshot_core::sources::cron::FixedOffset;
     use wakeshot_windows::log::MemoryLog;
-    use wakeshot_windows::process::FakeLiveness;
+    use wakeshot_windows::process::{FakeLiveness, SystemLiveness};
 
     use super::*;
-    use crate::status::fixture::{TempData, dead, me, state_json};
+    use crate::status::fixture::{TempData, dead, me, plain, state_json};
 
     /// 2026-11-03T20:00:00Z: 00:00 the next day in Yerevan (UTC+4).
     const NOW: i64 = 1_793_736_000_000;
@@ -211,15 +213,7 @@ mod tests {
 
     fn keep_awake(data: &TempData, choice: KeepAwake, screen: bool) -> (Answer, Vec<String>) {
         let log = MemoryLog::default();
-        let answer = run(
-            &data.dir,
-            &SystemLiveness,
-            &log,
-            NOW,
-            &YEREVAN,
-            choice,
-            screen,
-        );
+        let answer = run(&data.dir, &plain(), &log, NOW, &YEREVAN, choice, screen);
         let lines = log.lines.into_inner().unwrap();
         (answer, lines.into_iter().map(|(_, _, text)| text).collect())
     }
@@ -270,7 +264,7 @@ mod tests {
         let before = clock::now().wall_ms;
         let answer = run(
             &data.dir,
-            &SystemLiveness,
+            &plain(),
             &MemoryLog::default(),
             clock::now().wall_ms,
             &SystemZone::current(),
@@ -375,6 +369,64 @@ mod tests {
         }
     }
 
+    /// R2 finding 5: the Store CLI with a GitHub tray running instead writes no hold that tray would never read, and
+    /// says how to switch.
+    #[test]
+    fn a_github_tray_instead_of_this_one_is_named() {
+        let github = Look {
+            liveness: &SystemLiveness,
+            github: || true,
+        };
+        let data = TempData::new("ka-github");
+        let log = MemoryLog::default();
+        let answer = run(
+            &data.dir,
+            &github,
+            &log,
+            NOW,
+            &YEREVAN,
+            KeepAwake::Minutes(60),
+            false,
+        );
+        assert_eq!(
+            answer,
+            Answer::failed(
+                "Wakeshot from GitHub is running; open Wakeshot from Start to switch to the Store copy, then try \
+                 again."
+            )
+        );
+        let lines: Vec<String> = log
+            .lines
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|l| l.2)
+            .collect();
+        assert_eq!(
+            lines,
+            ["keep-awake: not set, not running; Wakeshot from GitHub runs in this session"]
+        );
+        assert_eq!(data.read(DataFile::KeepAwake), None);
+
+        // Its own tray runs: the hold is written as always, with no look for another copy.
+        let running = running("ka-github-running");
+        let asks_nothing = Look {
+            liveness: &SystemLiveness,
+            github: || panic!("a running tray needs no look for another"),
+        };
+        let answer = run(
+            &running.dir,
+            &asks_nothing,
+            &MemoryLog::default(),
+            NOW,
+            &YEREVAN,
+            KeepAwake::UntilOff,
+            false,
+        );
+        assert_eq!(answer.code, 0, "{answer:?}");
+        assert!(running.read(DataFile::KeepAwake).is_some());
+    }
+
     #[test]
     fn newer_or_unknown_state_writes_nothing() {
         let newer = TempData::new("ka-newer");
@@ -392,7 +444,10 @@ mod tests {
         liveness.alive.lock().unwrap().push((tray, Alive::Unknown));
         let answer = run(
             &unknown.dir,
-            &liveness,
+            &Look {
+                liveness: &liveness,
+                github: || false,
+            },
             &MemoryLog::default(),
             NOW,
             &YEREVAN,

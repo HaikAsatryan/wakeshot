@@ -10,7 +10,9 @@ use wakeshot_core::files::{self, Read, StateFile};
 use wakeshot_core::process::{Alive, ProcessRef};
 use wakeshot_core::settings::{OwnedKey, SettingKey};
 use wakeshot_windows::WinError;
+use wakeshot_windows::handover;
 use wakeshot_windows::log::{Level, Log, Proc};
+use wakeshot_windows::package::Flavor;
 use wakeshot_windows::process::{Liveness, SystemLiveness};
 use wakeshot_windows::recovery;
 use wakeshot_windows::store::{self, DataDir, DataFile};
@@ -23,20 +25,23 @@ pub(crate) const AREA: &str = "cli";
 pub(crate) const UNKNOWN: &str = "Cannot tell whether Wakeshot is running. Try again.";
 pub(crate) const NEWER: &str = "The running Wakeshot is newer than this command. Update Wakeshot.";
 pub(crate) const UNREADABLE: &str = "Cannot read what Wakeshot is doing. Try again.";
+const GITHUB_RUNS: &str =
+    "Wakeshot from GitHub is running; open Wakeshot from Start to switch to the Store copy.";
 
 pub fn main(global: &Global) -> ExitCode {
     match open(global) {
-        Ok((dir, log)) => run(&dir, &SystemLiveness, &*log).print(),
+        Ok((dir, log)) => run(&dir, &Look::real(), &*log).print(),
         Err(answer) => answer.print(),
     }
 }
 
-pub(crate) fn run(dir: &DataDir, liveness: &dyn Liveness, log: &dyn Log) -> Answer {
-    let tray = tray(dir, liveness);
+pub(crate) fn run(dir: &DataDir, look: &Look, log: &dyn Log) -> Answer {
+    let tray = seen(dir, look);
     log.line(tray.level(), AREA, &format!("status: {}", tray.describe()));
     match tray {
         Tray::Running(state) => Answer::ok(report(&state)),
         Tray::NotRunning => Answer::ok("Wakeshot is not running."),
+        Tray::Github => Answer::ok(GITHUB_RUNS),
         Tray::Unknown => Answer::failed(UNKNOWN),
         Tray::Newer(_) => Answer::failed(NEWER),
         Tray::Unreadable(_) => Answer::failed(UNREADABLE),
@@ -166,6 +171,8 @@ pub(crate) enum Tray {
     Running(StateFile),
     /// No file, or the process that wrote it is gone.
     NotRunning,
+    /// Not running, and a GitHub tray runs in this session instead: only the Store build's CLI sees it ([`seen`]).
+    Github,
     /// The liveness check itself failed: nothing may be decided on it (architecture section 5, "Liveness").
     Unknown,
     Newer(u32),
@@ -178,6 +185,7 @@ impl Tray {
         match self {
             Self::Running(state) => format!("running (pid {})", state.pid),
             Self::NotRunning => "not running".to_owned(),
+            Self::Github => "not running; Wakeshot from GitHub runs in this session".to_owned(),
             Self::Unknown => "cannot tell whether the tray runs".to_owned(),
             Self::Newer(version) => format!(
                 "state.json is version {version}, newer than {}",
@@ -189,7 +197,7 @@ impl Tray {
 
     pub(crate) fn level(&self) -> Level {
         match self {
-            Self::Running(_) | Self::NotRunning => Level::Info,
+            Self::Running(_) | Self::NotRunning | Self::Github => Level::Info,
             Self::Unknown | Self::Newer(_) | Self::Unreadable(_) => Level::Warn,
         }
     }
@@ -219,6 +227,46 @@ pub(crate) fn tray(dir: &DataDir, liveness: &dyn Liveness) -> Tray {
     }
 }
 
+/// How `status`, `keep-awake` and `run` learn whether the tray runs: the liveness of the tray in `state.json`, and
+/// whether a GitHub tray runs instead ([`github_runs`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Look<'a> {
+    pub liveness: &'a dyn Liveness,
+    /// [`github_runs`]; tests give a fixed answer.
+    pub github: fn() -> bool,
+}
+
+impl Look<'static> {
+    pub(crate) fn real() -> Self {
+        Self {
+            liveness: &SystemLiveness,
+            github: github_runs,
+        }
+    }
+}
+
+/// [`tray`], and when it is not running, whether a GitHub tray runs instead, which only the Store build's CLI asks:
+/// the case R2 finding 5 names, between the Store install and the Store tray's first start, when the alias already
+/// makes `wakeshot` this CLI while a GitHub tray still runs and reads only its own folder. Asked only then, so a
+/// running tray costs no window search.
+pub(crate) fn seen(dir: &DataDir, look: &Look) -> Tray {
+    match tray(dir, look.liveness) {
+        Tray::NotRunning if (look.github)() => Tray::Github,
+        other => other,
+    }
+}
+
+/// Whether a GitHub tray runs in this session, asked only in the Store build: in the GitHub build that tray is this
+/// build's own, which `state.json` already names.
+pub(crate) fn github_runs() -> bool {
+    store_sees_github(Flavor::detect(), handover::github_tray_runs_here)
+}
+
+/// `look` gets this build's package family, and runs only when there is one.
+fn store_sees_github(flavor: &Flavor, look: impl FnOnce(&str) -> bool) -> bool {
+    flavor.family().is_some_and(look)
+}
+
 /// Shared by the tests of every command here: a temp data folder and the files the tray would write.
 #[cfg(test)]
 pub(crate) mod fixture {
@@ -226,7 +274,18 @@ pub(crate) mod fixture {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use wakeshot_core::process::ProcessRef;
+    use wakeshot_windows::process::SystemLiveness;
     use wakeshot_windows::store::{DataDir, DataFile};
+
+    use super::Look;
+
+    /// No GitHub tray, as in the GitHub build.
+    pub(crate) fn plain() -> Look<'static> {
+        Look {
+            liveness: &SystemLiveness,
+            github: || false,
+        }
+    }
 
     /// A fresh folder under the temp folder, removed on drop.
     pub(crate) struct TempData {
@@ -337,15 +396,19 @@ mod tests {
     use wakeshot_windows::log::MemoryLog;
     use wakeshot_windows::process::FakeLiveness;
 
-    use super::fixture::{TempData, dead, me, state_json};
+    use super::fixture::{TempData, dead, me, plain, state_json};
     use super::*;
 
     const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
     const SAVER: &str = "a1841308-3334-4063-b338-1d6f37f6b0f6";
 
     fn status(data: &TempData) -> (Answer, Vec<String>) {
+        status_with(data, plain())
+    }
+
+    fn status_with(data: &TempData, look: Look) -> (Answer, Vec<String>) {
         let log = MemoryLog::default();
-        let answer = run(&data.dir, &SystemLiveness, &log);
+        let answer = run(&data.dir, &look, &log);
         let lines = log.lines.into_inner().unwrap();
         (answer, lines.into_iter().map(|(_, _, text)| text).collect())
     }
@@ -487,8 +550,70 @@ mod tests {
         data.write(DataFile::State, &state_json(tray, true, &[], &[], false));
         let liveness = FakeLiveness::default();
         liveness.alive.lock().unwrap().push((tray, Alive::Unknown));
-        let answer = run(&data.dir, &liveness, &MemoryLog::default());
+        let look = Look {
+            liveness: &liveness,
+            github: || panic!("a tray of unknown liveness is no sign of another copy"),
+        };
+        let answer = run(&data.dir, &look, &MemoryLog::default());
         assert_eq!(answer, Answer::failed(UNKNOWN));
+    }
+
+    /// R2 finding 5: the Store CLI, its own tray not running, while a GitHub tray runs: one line says so.
+    #[test]
+    fn a_github_tray_instead_of_this_one_is_named() {
+        let github = Look {
+            liveness: &SystemLiveness,
+            github: || true,
+        };
+        let none = TempData::new("status-github-none");
+        let gone = TempData::new("status-github-gone");
+        gone.write(DataFile::State, &state_json(dead(), true, &[], &[], false));
+        for data in [&none, &gone] {
+            let (answer, log) = status_with(data, github);
+            assert_eq!(
+                answer,
+                Answer::ok(
+                    "Wakeshot from GitHub is running; open Wakeshot from Start to switch to the Store copy."
+                )
+            );
+            assert_eq!(
+                log,
+                ["status: not running; Wakeshot from GitHub runs in this session"]
+            );
+        }
+        // Its own tray runs: the report as always, and no window search.
+        let running = TempData::new("status-github-running");
+        running.write(DataFile::State, &state_json(me(), true, &[], &[], false));
+        let asks_nothing = Look {
+            liveness: &SystemLiveness,
+            github: || panic!("a running tray needs no look for another"),
+        };
+        let (answer, _) = status_with(&running, asks_nothing);
+        assert!(
+            answer.text.starts_with("Wakeshot is running."),
+            "{answer:?}"
+        );
+    }
+
+    /// Only a build with a package (the Store build) looks for a GitHub tray, and it passes its own family.
+    #[test]
+    fn only_the_store_build_looks_for_a_github_tray() {
+        assert!(!store_sees_github(&Flavor::Github, |_| panic!(
+            "the GitHub build's tray is its own"
+        )));
+        let store = Flavor::Store {
+            family: "WakeshotMsixTest_ct5hw8sg3sqqm".to_owned(),
+            full_name: "WakeshotMsixTest_1.0.0.0_x64__ct5hw8sg3sqqm".to_owned(),
+        };
+        for answer in [true, false] {
+            let seen = store_sees_github(&store, |own| {
+                assert_eq!(own, "WakeshotMsixTest_ct5hw8sg3sqqm");
+                answer
+            });
+            assert_eq!(seen, answer);
+        }
+        // This test process has no package: it never looks.
+        assert!(!github_runs());
     }
 
     /// The tray and the CLI name a setting in the same words.

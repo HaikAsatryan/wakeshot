@@ -117,8 +117,9 @@ $AppId = "velopack.$PackId"
 $NoticeSub = "Software\Classes\AppUserModelId\$AppId"
 $NoticeIcon = Join-Path $Current 'wakeshot-notice.png'
 $NoticeIconSource = Join-Path $PSScriptRoot '..\assets\wakeshot-notice.png'
-# The Run value the install hook writes, and the RunOnce value the tray writes while it holds (power/journal.rs).
-$RunCommand = "`"$TrayExe`""
+# The Run value the install hook writes (hooks.rs, SIGNIN_ARG), and the RunOnce value the tray writes while it holds
+# (power/journal.rs).
+$RunCommand = "`"$TrayExe`" --signin"
 $RunOnceCommand = "`"$TrayExe`" --restore"
 $GuidPattern = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 
@@ -818,7 +819,7 @@ try {
         Fail 'step 4: uninstall key' "HKCU\$UninstallSub not found"
     }
     $run = Get-RegValue $RunSub $RunName
-    Test-Check "step 4: Run value $RunName is the quoted current\wakeshot-tray.exe" ($run -ceq $RunCommand) "'$run', want '$RunCommand'"
+    Test-Check "step 4: Run value $RunName is the quoted current\wakeshot-tray.exe with --signin" ($run -ceq $RunCommand) "'$run', want '$RunCommand'"
     Test-Check 'step 4: user Path has the current folder once' ((Get-CurrentInPath) -eq 1) "$(Get-CurrentInPath) entries"
     Test-Check "step 4: no StartupApproved value $RunName (only Windows writes it)" ($null -eq (Get-RegValue $ApprovedSub $RunName)) 'the install wrote one'
     Test-NoticeKey 'step 4'

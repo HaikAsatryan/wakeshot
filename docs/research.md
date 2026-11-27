@@ -4295,6 +4295,40 @@ the live run is `p9-handover-e2e`'s.
   tray takes from `WM_CLOSE` to letting its mutex go (the code waits 20 s); how long a starting tray takes to make
   its window at sign-in (the code looks for 10 s); `OpenProcess` and `PostMessageW` from a Medium Store tray to an
   elevated GitHub tray (UIPI should refuse the post; the code then exits and logs).
+- **Later (review fixes, 2026-11-23):** the waits above changed. The Store tray waits 20 s for the mutex after it
+  asks (`QUIT_WAIT_MS`), then on, up to 120 s from the ask, unless a window of another process shows a new tray took
+  the mutex (`LEAVING_WAIT_MS`); it looks for a holder's window every 250 ms for up to 120 s, not 10 s. A GitHub tray
+  that yields watches up to 30 s for the Store tray, then runs itself (`STORE_START_WAIT_MS`). The notice's click asks
+  Yes or No first. Read in `handover.rs` on 2026-11-27 (`docs/tasks/p9-docs.md`); the real timings are still not
+  verified.
+
+### Two builds on one PC: the sign-in start and the Store CLI (2026-11-23)
+
+Checked 2026-11-23 by `docs/tasks/p9-handover-gaps.md` on the test laptop (build 26300).
+
+- **A Run value's data change keeps its Startup switch value.** On the real `HKCU\...\CurrentVersion\Run` key, with a
+  throwaway name (`WakeshotGapsCheck`, data `"C:\WakeshotGapsCheck\none.exe"`, both values deleted after) and
+  `StartupApproved\Run\WakeshotGapsCheck` set to the off form (state 1 and a FILETIME): a rewrite of the Run data to
+  the same path plus ` --signin` left the switch value's 12 bytes as they were 15 s later. The switch value holds only
+  a state and a time, nothing of the command, so Windows can match it only by the name. **Verified** (registry reads
+  from PowerShell 7, 2026-11-23 13:34 local; the real `Wakeshot` values read the same before and after). That Explorer
+  then skips the value at the next sign-in, and that Settings > Apps > Startup shows it off: **not verified** (needs a
+  sign-out).
+- **Which file only a running Store tray writes.** `state.json` is written only by the tray's IO thread
+  (`app/io_thread.rs`); the CLI only reads it, and writes `config.json` (`wakeshot automatic`), hold files and the log.
+  So `LocalState\state.json` is the GitHub tray's sign that the Store tray ran. **Verified** (code read 2026-11-23).
+  That an install already makes `%LOCALAPPDATA%\Packages\<family>\LocalState` before the first launch: **not
+  verified**; the code does not rely on the folder.
+- **Not verified:** that a start through `explorer.exe shell:AppsFolder\<family>!App` turns the startup task on (also
+  open under "The install command's Store path"). The GitHub tray's quiet exit at sign-in relies on it for a user whose
+  only Store start was the GitHub tray's open. `p9-handover-e2e` can check it: after that first open, sign out and in,
+  and see the Store tray start by its task.
+- **The updated hook sees a 0.1.0 Run value as the old form.** Velopack runs `--veloapp-updated` from the new exe after
+  the swap of `current` ("Velopack checks for Wakeshot", item 4), and 0.1.0's install hook wrote
+  the quoted `current\wakeshot-tray.exe` alone, so the hook's own exe path matches it and the value gets ` --signin`.
+  Checked by code read and by the hook tests on a scratch Run key (`real_updated_rewrites_the_old_run_value_and_keeps_the_switch`),
+  2026-11-27. An update from a real 0.1.0 install: **not verified** (`packaging/e2e-update.ps1` builds every version
+  from the current source, so its Run value has `--signin` from the first install).
 
 ### `wakeshot run` in two hops: the CLI side (2026-11-22)
 

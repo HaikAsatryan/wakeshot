@@ -25,7 +25,7 @@ use wakeshot_windows::store::{self, DataDir, DataFile};
 
 use crate::args;
 use crate::command::Global;
-use crate::status::{self, AREA, Tray};
+use crate::status::{self, AREA, Look, Tray};
 
 /// The wrapper's own exit codes, as GNU `env` and `timeout` use them, so a script can tell them from the child's.
 const FAILED: i32 = 125;
@@ -34,6 +34,8 @@ const NOT_FOUND: i32 = 127;
 
 const NOT_RUNNING: &str =
     "Wakeshot is not running, so nothing keeps the PC awake for this command until it starts.";
+const GITHUB_RUNS: &str = "Wakeshot from GitHub is running, so nothing keeps the PC awake for this command until \
+                           you open Wakeshot from Start.";
 const AUTOMATIC_OFF: &str = "Automatic is off, so this command does not keep the PC awake. Turn it on with \
                              'wakeshot automatic on'.";
 
@@ -73,7 +75,7 @@ pub fn main(global: &Global) -> ExitCode {
         }
     }
     let parts = Parts {
-        liveness: &SystemLiveness,
+        look: Look::real(),
         log: &*log,
         ignore_ctrl_c: child::ignore_ctrl_c,
         child_family: None,
@@ -103,7 +105,7 @@ pub fn helper_main() -> ExitCode {
         None => Arc::new(NoLog),
     };
     let parts = Parts {
-        liveness: &SystemLiveness,
+        look: Look::real(),
         log: &*log,
         ignore_ctrl_c: child::ignore_ctrl_c,
         child_family: Some(package::process_family),
@@ -223,7 +225,7 @@ fn not_started(log: &dyn Log, why: &str) {
 pub(crate) type FamilyOf = fn(u32) -> Result<Option<String>, WinError>;
 
 pub(crate) struct Parts<'a> {
-    pub liveness: &'a dyn Liveness,
+    pub look: Look<'a>,
     pub log: &'a dyn Log,
     /// `child::ignore_ctrl_c`; tests pass one that leaves the test process as it is.
     pub ignore_ctrl_c: fn() -> Result<(), WinError>,
@@ -259,7 +261,7 @@ pub(crate) fn run(
         }
     };
     let name = name_of(path);
-    if let Some(warning) = dir.and_then(|dir| warning(dir, parts.liveness)) {
+    if let Some(warning) = dir.and_then(|dir| warning(dir, &parts.look)) {
         say(warn, warning);
     }
     let mut child = match child::start(&resolved, rest) {
@@ -319,9 +321,10 @@ fn check_outside(family_of: FamilyOf, pid: u32, name: &str, log: &dyn Log) {
 }
 
 /// `run` always runs; it only says when nothing will hold the PC awake for it (`product.md`, UX).
-fn warning(dir: &DataDir, liveness: &dyn Liveness) -> Option<&'static str> {
-    match status::tray(dir, liveness) {
+fn warning(dir: &DataDir, look: &Look) -> Option<&'static str> {
+    match status::seen(dir, look) {
         Tray::NotRunning | Tray::Unreadable(_) => Some(NOT_RUNNING),
+        Tray::Github => Some(GITHUB_RUNS),
         Tray::Running(_) if automatic_off(dir) => Some(AUTOMATIC_OFF),
         // Cannot tell, or a newer tray, which reads version 1 hold files too: nothing to say for sure.
         Tray::Running(_) | Tray::Unknown | Tray::Newer(_) => None,
@@ -487,9 +490,24 @@ mod tests {
         program: &str,
         rest: &str,
     ) -> Ran {
+        run_looked(dir, ignore_ctrl_c, child_family, || false, program, rest)
+    }
+
+    /// `github`: the Store CLI's answer to whether a GitHub tray runs instead.
+    fn run_looked(
+        dir: Option<&DataDir>,
+        ignore_ctrl_c: fn() -> Result<(), WinError>,
+        child_family: Option<FamilyOf>,
+        github: fn() -> bool,
+        program: &str,
+        rest: &str,
+    ) -> Ran {
         let log = MemoryLog::default();
         let parts = Parts {
-            liveness: &SystemLiveness,
+            look: Look {
+                liveness: &SystemLiveness,
+                github,
+            },
             log: &log,
             ignore_ctrl_c,
             child_family,
@@ -775,6 +793,38 @@ mod tests {
             (7, warned.as_str())
         );
         assert_eq!(hold_files(&data), Vec::<String>::new());
+    }
+
+    /// R2 finding 5: the Store CLI, its own tray not running while a GitHub tray runs, says so; the command still runs
+    /// and keeps its exit code.
+    #[test]
+    fn names_a_github_tray_instead_of_this_one_and_runs_anyway() {
+        let data = TempData::new("run-github");
+        let ran = run_looked(
+            Some(&data.dir),
+            leave_ctrl_c,
+            None,
+            || true,
+            "cmd",
+            "/d /c exit 7",
+        );
+        assert_eq!(ran.code, 7);
+        assert_eq!(
+            ran.said,
+            "wakeshot: Wakeshot from GitHub is running, so nothing keeps the PC awake for this command until you \
+             open Wakeshot from Start.\n"
+        );
+        // Its own tray runs: no warning, and no look for another copy.
+        tray_running(&data, Some(true));
+        let ran = run_looked(
+            Some(&data.dir),
+            leave_ctrl_c,
+            None,
+            || panic!("a running tray needs no look for another"),
+            "cmd",
+            "/d /c exit 0",
+        );
+        assert_eq!((ran.code, ran.said.as_str()), (0, ""));
     }
 
     #[test]

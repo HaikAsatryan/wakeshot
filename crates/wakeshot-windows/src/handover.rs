@@ -1,7 +1,8 @@
 //! The rules for both builds on one PC (`docs/phases/09-store.md`, "Two builds on one PC"): the Store tray asks a
 //! running GitHub tray to quit, tells the core the GitHub build is installed, runs its uninstaller on the notice's
 //! click once the user says Yes, and copies Automatic on its first run; a GitHub tray that finds the Store package
-//! opens it and exits, or runs after all when no Store tray comes.
+//! opens it and exits, or runs after all when no Store tray comes; at sign-in, once the Store tray has run, it only
+//! exits. The Store CLI asks whether a GitHub tray runs instead of its own.
 //!
 //! Every rule gets the Windows reads it needs as values or through a small trait, so the tests run each row with fakes
 //! and never touch a real tray, the real uninstall key or the Store app. The real forms are here too, except the quit
@@ -24,10 +25,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::HSTRING;
 
 use crate::WinError;
+use crate::app::window;
 use crate::log::{Level, Log};
-use crate::package::{Flavor, STORE_FAMILY};
+use crate::package::{self, Flavor, STORE_FAMILY};
 use crate::process::{self, Started};
 use crate::shell;
+use crate::store::{DataDir, DataFile};
 
 const AREA: &str = "handover";
 
@@ -51,12 +54,13 @@ pub const INSTALLED_APPS: &str = "ms-settings:appsfeatures";
 /// settings, stops its guard and its threads, and lets the mutex go last.
 pub const QUIT_WAIT_MS: u32 = 20_000;
 
-/// The longest the Store tray waits for the tray mutex, from its first look: for a holder that has no loop window
-/// (one still starting: at sign-in both builds start together, and a tray makes its window after its startup restore,
-/// architecture section 4, "Tray startup" step 8), and for a GitHub tray it asked to quit (its loop may be busy before
-/// it takes the Quit, its IO thread may take 10 s, then its threads and the icon go). Such a holder makes its window,
-/// or quits and lets the mutex go, so staying out sooner could leave no tray at all. Change it when a field log shows
-/// a quit or a start that takes longer.
+/// How long the Store tray waits for the tray mutex in each of its two waits, so up to about twice this from its first
+/// look: while the holder has no loop window yet (one still starting: at sign-in both builds start together, and a tray
+/// makes its window after its startup restore, architecture section 4, "Tray startup" step 8), then again from the ask
+/// to quit (the holder's loop may be busy before it takes the Quit, its IO thread may take 10 s, then its threads and
+/// the icon go). The second wait is not cut short by the first: a holder whose window comes late is as slow to quit as
+/// any other, and staying out sooner could leave no tray at all. Change it when a field log shows a quit or a start
+/// that takes longer.
 pub const LEAVING_WAIT_MS: u32 = 120_000;
 
 /// How often the Store tray looks again, for the window and for the mutex coming free.
@@ -87,6 +91,21 @@ impl Role {
             (Flavor::Store { .. }, false) => Self::Store,
         }
     }
+}
+
+/// How this tray was started, which only the GitHub yield reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// By the GitHub build's Run value at sign-in, which carries [`crate::hooks::SIGNIN_ARG`].
+    SignIn,
+    /// Any other way: from Start or a shortcut, by Velopack after an update, by the Store, or a dry run.
+    Other,
+}
+
+/// A Store tray: a process of this tray's own package family or of the Store build's. Any other family is another
+/// app's, which a GitHub exe started inside that app's package carries (R2 finding 8).
+fn is_store_tray(family: &str, own_family: &str) -> bool {
+    family == own_family || family == STORE_FAMILY
 }
 
 /// The loop window of the tray that holds the mutex, and its process.
@@ -142,7 +161,7 @@ pub fn take_from_github_tray<O: QuitOs>(
     let pid = window.pid;
     match os.process_family(pid) {
         Ok(None) => {}
-        Ok(Some(family)) if family == own_family || family == STORE_FAMILY => {
+        Ok(Some(family)) if is_store_tray(&family, own_family) => {
             let text =
                 format!("another Store tray runs (pid {pid}, package {family}); this one exits");
             log.line(Level::Info, AREA, &text);
@@ -626,48 +645,116 @@ pub fn first_run_config(read: Result<Option<Vec<u8>>, WinError>, log: &dyn Log) 
     config
 }
 
+/// What a GitHub tray does right after its startup restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Yield {
+    /// It runs as the tray.
+    No,
+    /// It lets the tray mutex go and opens the Store app ([`hand_over_to_store`]), then watches for the Store tray.
+    OpenStore,
+    /// It lets the tray mutex go and exits, opening nothing: started at sign-in, while the Store tray has run before,
+    /// so the Store build's own startup entry alone decides whether a tray starts, and the user's switch for it in
+    /// Settings > Apps > Startup wins (R2 finding 3).
+    Quiet,
+}
+
 /// Right after the startup restore: whether this tray hands over to the Store build. Only in the GitHub role, only
 /// when the Store package is installed (`registered` is asked only then; a failed query counts as not installed, so a
-/// GitHub tray never stops on a guess), and only when the restore left nothing to retry (`leftover`: entries kept, or
-/// a journal that did not read). A tray that yields gets no tick retry, and the Store tray never reads this build's
-/// journal, so with a leftover it runs and retries it; it hands over at a later start.
+/// GitHub tray never stops on a guess), and only when the startup restore left no work (`leftover`: entries kept, a
+/// journal that did not read, or a damaged journal whose values still need the core's reset). A tray that yields gets
+/// no tick retry and no reset, and the Store tray never reads this build's journal, so with a leftover it runs and
+/// finishes it; it hands over at a later start.
+///
+/// A start by the Run value at sign-in ([`Start::SignIn`]) yields without the open once the Store tray has run before
+/// (`store_ran`, asked only then): its startup task is on from that first start, unless the user turned it off. Before
+/// that first start the task is not on yet, so the tray opens the Store app as at any other start, or no tray would run.
 pub fn github_yields(
     role: Role,
+    start: Start,
     leftover: bool,
     registered: impl FnOnce() -> Result<bool, WinError>,
+    store_ran: impl FnOnce() -> bool,
     log: &dyn Log,
-) -> bool {
+) -> Yield {
     if role != Role::Github {
-        return false;
+        return Yield::No;
     }
     match registered() {
         Ok(true) if leftover => {
             log.line(
                 Level::Info,
                 AREA,
-                "Wakeshot from the Microsoft Store is installed, but the startup restore left settings to retry: \
-                 this tray runs and retries them, and hands over at a later start",
+                "Wakeshot from the Microsoft Store is installed, but the startup restore left settings to retry or a \
+                 damaged journal to reset: this tray runs and finishes that, and hands over at a later start",
             );
-            false
+            Yield::No
         }
-        Ok(true) => {
+        Ok(true) if start == Start::SignIn && store_ran() => {
             log.line(
                 Level::Info,
                 AREA,
-                "Wakeshot from the Microsoft Store is installed: this tray hands over to it and exits",
+                "Wakeshot from the Microsoft Store is installed and has run before, and this tray started at sign-in: \
+                 the Store copy's own startup entry decides, so this tray exits without opening it",
             );
-            true
+            Yield::Quiet
         }
-        Ok(false) => false,
+        Ok(true) => {
+            let text = match start {
+                Start::SignIn => {
+                    "Wakeshot from the Microsoft Store is installed but has not run yet, so its own startup entry is \
+                     not on: this tray hands over to it and exits"
+                }
+                Start::Other => {
+                    "Wakeshot from the Microsoft Store is installed: this tray hands over to it and exits"
+                }
+            };
+            log.line(Level::Info, AREA, text);
+            Yield::OpenStore
+        }
+        Ok(false) => Yield::No,
         Err(e) => {
             let text = format!(
                 "the Store package query failed: {} failed with {}; counted as not installed, so this tray goes on",
                 e.call, e.code
             );
             log.line(Level::Warn, AREA, &text);
-            false
+            Yield::No
         }
     }
+}
+
+/// Whether the Store tray has run for this user: its `state.json` is in `local_state`, the Store package's LocalState.
+/// Only a running Store tray writes that file; the Store CLI only reads it (it writes `config.json` and the log, so
+/// neither is a sign). No other process can read the startup task's state (`docs/research.md`, "MSIX: startup task,
+/// alias, deferred updates, restart, bundle and tray icon"), and every Store tray start is an app launch, the first of
+/// which turns the task on. Removal deletes LocalState and a Store reset empties it, so after either this reads `false`
+/// again. A read that fails is `false`: the GitHub tray then opens the Store app, so a tray still runs.
+pub fn store_tray_ran(local_state: Result<PathBuf, WinError>) -> bool {
+    local_state.is_ok_and(|root| DataDir::at(root).file(DataFile::State).is_file())
+}
+
+/// The Store CLI: whether the tray of this session is a GitHub tray, a loop window (`find`) whose process (`family_of`)
+/// is not a Store tray. Between the Store install and the Store tray's first start the alias already makes `wakeshot`
+/// the Store CLI, while a GitHub tray still runs and reads only its own folder (R2 finding 5). Any read that fails is
+/// `false`, so the CLI says only what its own files say.
+pub fn github_tray_runs(
+    find: impl FnOnce() -> Result<Option<TrayWindow>, WinError>,
+    family_of: impl FnOnce(u32) -> Result<Option<String>, WinError>,
+    own_family: &str,
+) -> bool {
+    let Ok(Some(window)) = find() else {
+        return false;
+    };
+    match family_of(window.pid) {
+        Ok(None) => true,
+        Ok(Some(family)) => !is_store_tray(&family, own_family),
+        Err(_) => false,
+    }
+}
+
+/// [`github_tray_runs`] with the real reads: this session's `Wakeshot.Loop` window and its process's package.
+pub fn github_tray_runs_here(own_family: &str) -> bool {
+    github_tray_runs(window::find_tray, package::process_family, own_family)
 }
 
 /// The argument that makes Explorer start the Store build's tray app, as the install command does.

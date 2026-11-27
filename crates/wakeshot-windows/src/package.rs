@@ -121,15 +121,16 @@ fn detect_from(
 /// would bring the `Storage` bindings into both exes for one path. `%LOCALAPPDATA%` comes from its known folder id,
 /// which a packaged process reads as the real path. Change it when a Windows build moves LocalState.
 pub fn local_state(flavor: &Flavor) -> Result<Option<PathBuf>, WinError> {
-    match flavor.family() {
-        None => Ok(None),
-        Some(family) => Ok(Some(
-            store::local_app_data()?
-                .join("Packages")
-                .join(family)
-                .join("LocalState"),
-        )),
-    }
+    flavor.family().map(family_local_state).transpose()
+}
+
+/// The LocalState folder of any package family, by the same layout as [`local_state`]: the GitHub tray reads the Store
+/// build's with it (`handover::store_tray_ran`).
+pub fn family_local_state(family: &str) -> Result<PathBuf, WinError> {
+    Ok(store::local_app_data()?
+        .join("Packages")
+        .join(family)
+        .join("LocalState"))
 }
 
 /// Whether a package of `family` is installed for this user (`GetPackagesByPackageFamily`). The GitHub build asks
@@ -384,6 +385,7 @@ mod tests {
                 .join(r"Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState")
         );
         assert!(path.is_absolute());
+        assert_eq!(family_local_state(STORE_FAMILY), Ok(path));
     }
 
     /// A family no package has reads as not installed, never as an error.

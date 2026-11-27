@@ -2,8 +2,8 @@
 //!
 //! `run` follows architecture section 4, "Tray startup", steps 3 to 8: the data folder, the tray mutex (the Store build
 //! asks a GitHub tray that holds it to quit, `handover`), the log and the panic hook, the startup restore before any
-//! other thread starts (then a GitHub tray hands over to an installed Store build and exits), the settings mutex, then
-//! in `serve`:
+//! other thread starts (then a GitHub tray hands over to an installed Store build and exits, or at sign-in only
+//! exits once the Store tray has run), the settings mutex, then in `serve`:
 //!
 //! 1. The loop window, the menu, the tray icon, the notifier, the sound player and the session and power
 //!    notifications, all on the loop thread.
@@ -54,13 +54,13 @@ use super::{Ack, Flow, LoopHandler};
 use crate::WinError;
 use crate::clock::{self, SystemClock};
 use crate::diagnostics;
-use crate::handover::{self, Desktop, RealDesktop, Role};
+use crate::handover::{self, Desktop, RealDesktop, Role, Start, Yield};
 use crate::io_queue::IoQueue;
 use crate::localtime::SystemZone;
 use crate::log::{self, Level, Log, LogWriter, Proc};
 use crate::notify::BalloonNotifier;
 use crate::package::{self, Flavor, STORE_FAMILY};
-use crate::power::executor::PowerExecutor;
+use crate::power::executor::{PowerExecutor, Startup};
 use crate::power::hibernate::{
     DryRunHibernate, HibernateDeps, Win32Hibernate, run_hibernate, run_sleep_check,
 };
@@ -132,8 +132,8 @@ pub struct Updates {
 }
 
 /// Runs tray mode, or dry-run mode when `dry_run`, until Quit: tray startup steps 3 to 8 (architecture section 4).
-/// Steps 1 and 2, Velopack and the mode, are the tray `main`'s.
-pub fn run(dry_run: bool, updates: Updates) -> ExitCode {
+/// Steps 1 and 2, Velopack and the mode, are the tray `main`'s. `start`: how the exe was started, for the GitHub yield.
+pub fn run(dry_run: bool, start: Start, updates: Updates) -> ExitCode {
     // Step 3. Without a data folder there is no log to tell.
     let Ok(boot) = Boot::new(dry_run) else {
         return ExitCode::from(EXIT_FAILED);
@@ -183,7 +183,7 @@ pub fn run(dry_run: bool, updates: Updates) -> ExitCode {
     let mut ended = if dry_run {
         dry_run_tray(&boot, &log, liveness.clone())
     } else {
-        real_tray(&boot, &log, liveness.clone(), updates, boot.role())
+        real_tray(&boot, &log, liveness.clone(), updates, boot.role(), start)
     };
     let code = loop {
         let updates = match ended {
@@ -215,7 +215,7 @@ pub fn run(dry_run: bool, updates: Updates) -> ExitCode {
             }
         };
         // No Store tray came: this tray runs after all, with no handover in this run.
-        ended = real_tray(&boot, &log, liveness.clone(), updates, Role::None);
+        ended = real_tray(&boot, &log, liveness.clone(), updates, Role::None, start);
     };
     log.line(
         Level::Info,
@@ -229,6 +229,14 @@ pub fn run(dry_run: bool, updates: Updates) -> ExitCode {
 /// before.
 fn asks_github_tray_to_quit(role: Role) -> bool {
     role == Role::Store
+}
+
+/// Whether the startup restore left work that only this tray's run finishes: journal entries its tick retries, a
+/// journal that did not read, or a damaged journal it set aside, whose values only the core's reset takes back. The
+/// set-aside file is marked seen in the same step, so no later start reports it again: a tray that yielded now would
+/// leave those values in force with nothing that leads back to them.
+fn left_work(restored: &Startup) -> bool {
+    restored.journal.is_some() || restored.unread || restored.corrupt
 }
 
 /// How `serve` ended.
@@ -259,17 +267,19 @@ struct Picks {
     hibernate: Arc<dyn HibernateDeps>,
     icon: IconKind,
     role: Role,
+    start: Start,
 }
 
 impl Picks {
     /// `role`: the boot's, or `Role::None` for a GitHub tray that runs after all because no Store tray came.
-    fn real(flavor: &Flavor, role: Role) -> Self {
+    fn real(flavor: &Flavor, role: Role, start: Start) -> Self {
         Self {
             requests: Box::new(PowerRequests::new()),
             locker: Box::new(Win32Locker),
             hibernate: Arc::new(Win32Hibernate),
             icon: IconKind::product(flavor),
             role,
+            start,
         }
     }
 
@@ -280,6 +290,7 @@ impl Picks {
             hibernate: Arc::new(DryRunHibernate::new(Arc::clone(log))),
             icon: IconKind::DryRun,
             role: Role::None,
+            start: Start::Other,
         }
     }
 }
@@ -302,6 +313,7 @@ fn real_tray(
     liveness: Arc<dyn Liveness>,
     updates: Updates,
     role: Role,
+    start: Start,
 ) -> Ended {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
@@ -338,7 +350,7 @@ fn real_tray(
         log,
         liveness,
         executor,
-        Picks::real(&boot.flavor, role),
+        Picks::real(&boot.flavor, role, start),
         updates,
     )
 }
@@ -381,10 +393,21 @@ where
     // Step 6, before any other thread starts.
     let restored = startup::startup_restore(&mut executor, &**log);
     // Before step 7 and the window: a tray that yields leaves no settings owner and no icon behind.
-    let leftover = restored.journal.is_some() || restored.unread;
+    let leftover = left_work(&restored);
     let registered = || package::family_registered(STORE_FAMILY);
-    if handover::github_yields(picks.role, leftover, registered, &**log) {
-        return Ended::Yield(updates);
+    let store_ran = || handover::store_tray_ran(package::family_local_state(STORE_FAMILY));
+    match handover::github_yields(
+        picks.role,
+        picks.start,
+        leftover,
+        registered,
+        store_ran,
+        &**log,
+    ) {
+        Yield::No => {}
+        Yield::OpenStore => return Ended::Yield(updates),
+        // `run` drops the tray mutex as it returns, and nothing runs in between.
+        Yield::Quiet => return Ended::Code(0),
     }
     // Step 7.
     let mut settings = Settings::new(boot.names.settings.clone());
@@ -1981,6 +2004,52 @@ mod tests {
         assert!(!asks_github_tray_to_quit(Role::None));
     }
 
+    /// Each kind of work the startup restore leaves keeps a GitHub tray from yielding; a damaged journal set aside at
+    /// start too, since only this run's core resets its values (deliverable 4 of `p9-handover-gaps`).
+    #[test]
+    fn work_left_by_the_startup_restore_keeps_the_tray() {
+        let none = Startup {
+            journal: None,
+            unread: false,
+            corrupt: false,
+        };
+        assert!(!left_work(&none));
+        let entries = Startup {
+            journal: Some(wakeshot_core::settings::Journal {
+                owner: wakeshot_core::settings::JournalOwner {
+                    pid: 1,
+                    proc_start: FileTime(2),
+                    session: 1,
+                },
+                entries: Vec::new(),
+            }),
+            ..none.clone()
+        };
+        assert!(left_work(&entries));
+        assert!(left_work(&Startup {
+            unread: true,
+            ..none.clone()
+        }));
+        assert!(left_work(&Startup {
+            corrupt: true,
+            ..none
+        }));
+    }
+
+    /// The yield reads how the tray started from `Picks`, so the real tray keeps it as given and a dry run is never a
+    /// sign-in start. Nothing here takes a power request: the request object starts with no handle.
+    #[test]
+    fn picks_keep_how_the_tray_started() {
+        use crate::handover::Start as HowStarted;
+        for start in [HowStarted::SignIn, HowStarted::Other] {
+            let picks = Picks::real(&Flavor::Github, Role::Github, start);
+            assert_eq!((picks.role, picks.start), (Role::Github, start));
+        }
+        let log: Arc<dyn Log> = Arc::new(MemoryLog::default());
+        let picks = Picks::dry_run(&log);
+        assert_eq!((picks.role, picks.start), (Role::None, HowStarted::Other));
+    }
+
     /// Each handover rule is safe only in its place in the start order, so a reorder fails here. Step 4's quit request
     /// comes after the plain take and before the log; the yield, its watch and the run after all follow the serve. In
     /// `serve`, the yield comes right after the startup restore and before the settings mutex and the window; the
@@ -2007,18 +2076,22 @@ mod tests {
                 "asks_github_tray_to_quit(boot.role())",
                 "startup::take_from_github_tray(&boot)",
                 "startup::open_log(&boot)",
-                "real_tray(&boot, &log, liveness.clone(), updates, boot.role())",
+                "real_tray(&boot, &log, liveness.clone(), updates, boot.role(), start)",
                 "handover::hand_over_to_store(",
                 "startup::watch_store_start(",
-                "real_tray(&boot, &log, liveness.clone(), updates, Role::None)",
+                "real_tray(&boot, &log, liveness.clone(), updates, Role::None, start)",
             ],
         );
         in_order(
             "fn serve<",
             &[
                 "startup::startup_restore(",
-                "let leftover = restored.journal.is_some() || restored.unread;",
-                "handover::github_yields(picks.role, leftover, registered",
+                "let leftover = left_work(&restored);",
+                "handover::github_yields(",
+                "picks.start,",
+                "store_ran,",
+                "Yield::OpenStore => return Ended::Yield(updates),",
+                "Yield::Quiet => return Ended::Code(0),",
                 "Settings::new(",
                 "LoopWindow::new(",
                 "BalloonNotifier::new(icon.identity())",

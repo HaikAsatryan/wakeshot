@@ -27,6 +27,7 @@ use std::process::ExitCode;
 
 use mode::Mode;
 use wakeshot_windows::app::tray_mode::{self, Updates};
+use wakeshot_windows::handover::Start;
 
 fn main() -> ExitCode {
     // Tray startup step 1: Velopack runs a hook and exits before anything else starts.
@@ -37,9 +38,9 @@ fn main() -> ExitCode {
         Some(Mode::Guard) => guard::run(&args[1..]),
         Some(Mode::Restore) => restore::run(),
         // The wiring lives in the lib, where it is tested with fakes. Only tray mode updates.
-        Some(Mode::Tray) => tray(),
+        Some(Mode::Tray(start)) => tray(start),
         // Run from an installed copy, an update would end that copy's real tray and run its hooks.
-        Some(Mode::DryRun) => tray_mode::run(true, Updates::default()),
+        Some(Mode::DryRun) => tray_mode::run(true, Start::Other, Updates::default()),
         // A GUI exe has no console to print to, so a bad command line shows only in the exit code.
         None => ExitCode::from(2),
     }
@@ -47,15 +48,15 @@ fn main() -> ExitCode {
 
 /// Velopack's feed, and the version it restarted the tray with.
 #[cfg(feature = "github")]
-fn tray() -> ExitCode {
-    tray_mode::run(false, velo::updates())
+fn tray(start: Start) -> ExitCode {
+    tray_mode::run(false, start, velo::updates())
 }
 
 /// The Store updates this exe and sends no message for it, so tray mode gets no feed. Only tray mode registers the
 /// restart: the restarted tray starts its own guard, and a restore runs once.
 // `not(github)`: with both features on, the flavor `compile_error!` is then the only error.
 #[cfg(all(feature = "store", not(feature = "github")))]
-fn tray() -> ExitCode {
+fn tray(start: Start) -> ExitCode {
     restart::register();
-    tray_mode::run(false, Updates::default())
+    tray_mode::run(false, start, Updates::default())
 }

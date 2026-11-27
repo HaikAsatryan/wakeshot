@@ -123,8 +123,9 @@ $RunOnceSub = 'Software\Microsoft\Windows\CurrentVersion\RunOnce'
 $RunName = 'Wakeshot'
 $RunOnceName = 'WakeshotRestore'
 $EnvSub = 'Environment'
-# The Run value the install hook writes, and the RunOnce value the tray writes while it holds (power/journal.rs).
-$RunCommand = "`"$TrayExe`""
+# The Run value the install hook writes (hooks.rs, SIGNIN_ARG), and the RunOnce value the tray writes while it holds
+# (power/journal.rs).
+$RunCommand = "`"$TrayExe`" --signin"
 $RunOnceCommand = "`"$TrayExe`" --restore"
 $GuidPattern = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 # `whoami /groups` names the Medium level by this SID.
@@ -997,7 +998,7 @@ try {
     }
     Test-Check "step 4: uninstall key DisplayVersion is $V1" ((Get-RegValue $UninstallSub 'DisplayVersion') -ceq $V1) "'$(Get-RegValue $UninstallSub 'DisplayVersion')'"
     $run = Get-RegValue $RunSub $RunName
-    Test-Check "step 4: Run value $RunName is the quoted current\wakeshot-tray.exe" ($run -ceq $RunCommand) "'$run', want '$RunCommand'"
+    Test-Check "step 4: Run value $RunName is the quoted current\wakeshot-tray.exe with --signin" ($run -ceq $RunCommand) "'$run', want '$RunCommand'"
     Test-Check 'step 4: user Path has the current folder once' ((Get-CurrentInPath) -eq 1) "$(Get-CurrentInPath) entries"
     $text = Read-NewText $Log $logFrom
     $logFrom = Get-FileLength $Log

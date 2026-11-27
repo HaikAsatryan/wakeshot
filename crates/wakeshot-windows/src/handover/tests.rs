@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::fs;
 use std::rc::Rc;
 
 use windows::Win32::System::Registry::{REG_DWORD, REG_SZ, RegSetKeyValueW};
@@ -7,6 +8,7 @@ use windows::Win32::System::Registry::{REG_DWORD, REG_SZ, RegSetKeyValueW};
 use super::*;
 use crate::log::MemoryLog;
 use crate::store::ScratchKey;
+use crate::watch::read::TempDir;
 
 const GITHUB_TRAY: TrayWindow = TrayWindow {
     hwnd: 0x5_0042,
@@ -847,36 +849,182 @@ fn the_first_run_takes_the_default_for_a_newer_bad_or_missing_github_config() {
 }
 
 /// Rows 8 to 10: a GitHub tray yields when the Store package is there; not when it is not, nor when the query fails.
+/// A start that is not the Run value's never asks whether the Store tray ran: it opens the Store app.
 #[test]
 fn a_github_tray_yields_only_when_the_store_query_says_installed() {
+    let not_asked = || -> bool { panic!("only a sign-in start asks whether the Store tray ran") };
     let log = MemoryLog::default();
-    assert!(github_yields(Role::Github, false, || Ok(true), &log));
+    assert_eq!(
+        github_yields(
+            Role::Github,
+            Start::Other,
+            false,
+            || Ok(true),
+            not_asked,
+            &log
+        ),
+        Yield::OpenStore
+    );
     assert!(said(&log, "this tray hands over to it and exits"));
 
     let log = MemoryLog::default();
-    assert!(!github_yields(Role::Github, false, || Ok(false), &log));
+    assert_eq!(
+        github_yields(
+            Role::Github,
+            Start::Other,
+            false,
+            || Ok(false),
+            not_asked,
+            &log
+        ),
+        Yield::No
+    );
     assert!(lines(&log).is_empty());
 
     // The Store build and a dry run never yield, and never ask.
     for role in [Role::Store, Role::None] {
-        assert!(!github_yields(role, false, || panic!("no query"), &log));
+        for start in [Start::Other, Start::SignIn] {
+            let yielded = github_yields(role, start, false, || panic!("no query"), not_asked, &log);
+            assert_eq!(yielded, Yield::No);
+        }
     }
 
-    let log = MemoryLog::default();
     let failed = WinError {
         call: "GetPackagesByPackageFamily",
         code: 87,
     };
-    assert!(!github_yields(Role::Github, false, || Err(failed), &log));
+    for start in [Start::Other, Start::SignIn] {
+        let log = MemoryLog::default();
+        let yielded = github_yields(Role::Github, start, false, || Err(failed), not_asked, &log);
+        assert_eq!(yielded, Yield::No);
+        assert_eq!(
+            lines(&log),
+            [(
+                Level::Warn,
+                "the Store package query failed: GetPackagesByPackageFamily failed with 87; counted as not \
+                 installed, so this tray goes on"
+                    .to_owned()
+            )]
+        );
+    }
+}
+
+/// R2 finding 3: started by its Run value at sign-in, a GitHub tray only exits once the Store tray has run, so the
+/// Store build's own startup entry decides alone and the user's switch for it wins. Before the Store tray's first run
+/// that entry is not on yet, so the tray opens the Store app as at any other start.
+#[test]
+fn at_sign_in_a_github_tray_exits_without_the_open_once_the_store_tray_ran() {
+    let log = MemoryLog::default();
+    assert_eq!(
+        github_yields(
+            Role::Github,
+            Start::SignIn,
+            false,
+            || Ok(true),
+            || true,
+            &log
+        ),
+        Yield::Quiet
+    );
     assert_eq!(
         lines(&log),
         [(
-            Level::Warn,
-            "the Store package query failed: GetPackagesByPackageFamily failed with 87; counted as not installed, \
-             so this tray goes on"
+            Level::Info,
+            "Wakeshot from the Microsoft Store is installed and has run before, and this tray started at sign-in: \
+             the Store copy's own startup entry decides, so this tray exits without opening it"
                 .to_owned()
         )]
     );
+
+    let log = MemoryLog::default();
+    assert_eq!(
+        github_yields(
+            Role::Github,
+            Start::SignIn,
+            false,
+            || Ok(true),
+            || false,
+            &log
+        ),
+        Yield::OpenStore
+    );
+    assert!(said(
+        &log,
+        "installed but has not run yet, so its own startup entry is not on: this tray hands over to it and exits"
+    ));
+
+    // No Store package: the tray runs, and the folder is never looked at.
+    let log = MemoryLog::default();
+    let not_asked = || -> bool { panic!("no Store package, no look") };
+    assert_eq!(
+        github_yields(
+            Role::Github,
+            Start::SignIn,
+            false,
+            || Ok(false),
+            not_asked,
+            &log
+        ),
+        Yield::No
+    );
+}
+
+/// The sign of a Store tray that ran: its `state.json` in its LocalState. The CLI's files and a bare folder, which the
+/// install may make, are no sign; a folder that does not read is none either, so the tray opens the Store app.
+#[test]
+fn the_store_tray_ran_when_its_state_file_is_in_local_state() {
+    let dir = TempDir::new("handover-store-ran");
+    let root = dir.path().join("LocalState");
+    assert!(!store_tray_ran(Ok(root.clone())));
+    fs::create_dir_all(root.join("logs")).unwrap();
+    fs::write(root.join("config.json"), b"{}").unwrap();
+    fs::write(root.join(r"logs\wakeshot.log"), b"cli line").unwrap();
+    assert!(!store_tray_ran(Ok(root.clone())));
+    fs::create_dir_all(root.join(r"dry-run\state.json")).unwrap();
+    fs::write(root.join(r"dry-run\state.json\x"), b"").unwrap();
+    assert!(!store_tray_ran(Ok(root.clone())), "a dry run is no sign");
+    fs::write(root.join("state.json"), b"{}").unwrap();
+    assert!(store_tray_ran(Ok(root.clone())));
+    assert!(!store_tray_ran(Err(WinError {
+        call: "SHGetKnownFolderPath",
+        code: 2
+    })));
+    // The real Store folder is the package family's LocalState.
+    assert!(
+        package::family_local_state(STORE_FAMILY)
+            .unwrap()
+            .ends_with(r"Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState")
+    );
+}
+
+/// R2 finding 5: the Store CLI counts a loop window as a GitHub tray when its process has no package or another app's
+/// package (R2 finding 8); a Store tray's window, no window, or any read that fails is no GitHub tray.
+#[test]
+fn the_store_cli_sees_a_github_tray_by_its_window_and_package() {
+    let own = "WakeshotMsixTest_ct5hw8sg3sqqm";
+    let window = || Ok(Some(GITHUB_TRAY));
+    let family = |answer: Result<Option<String>, WinError>| {
+        move |pid: u32| {
+            assert_eq!(pid, GITHUB_TRAY.pid);
+            answer
+        }
+    };
+    assert!(github_tray_runs(window, family(Ok(None)), own));
+    assert!(github_tray_runs(
+        window,
+        family(Ok(Some("Other.App_1234567890abc".to_owned()))),
+        own
+    ));
+    for store in [own, STORE_FAMILY] {
+        assert!(
+            !github_tray_runs(window, family(Ok(Some(store.to_owned()))), own),
+            "{store}"
+        );
+    }
+    assert!(!github_tray_runs(window, family(Err(FAILED)), own));
+    let no_read = |_: u32| -> Result<Option<String>, WinError> { panic!("no window, no read") };
+    assert!(!github_tray_runs(|| Ok(None), no_read, own));
+    assert!(!github_tray_runs(|| Err(FAILED), no_read, own));
 }
 
 /// Drops record their moment, so the test sees the lock go before the open.
@@ -964,16 +1112,22 @@ fn the_yield_lets_the_mutex_go_then_opens_the_store_app_through_explorer() {
 /// so its tick retries them: the Store tray never reads this build's journal.
 #[test]
 fn a_github_tray_with_a_leftover_does_not_yield() {
-    let log = MemoryLog::default();
-    assert!(!github_yields(Role::Github, true, || Ok(true), &log));
-    assert!(said(
-        &log,
-        "but the startup restore left settings to retry: this tray runs and retries them"
-    ));
-    // Without the Store build the leftover needs no line here: the tray runs as always.
-    let log = MemoryLog::default();
-    assert!(!github_yields(Role::Github, true, || Ok(false), &log));
-    assert!(lines(&log).is_empty());
+    let not_asked = || -> bool { panic!("a leftover keeps the tray whatever the Store tray did") };
+    for start in [Start::Other, Start::SignIn] {
+        let log = MemoryLog::default();
+        let yielded = github_yields(Role::Github, start, true, || Ok(true), not_asked, &log);
+        assert_eq!(yielded, Yield::No);
+        assert!(said(
+            &log,
+            "but the startup restore left settings to retry or a damaged journal to reset: this tray runs and \
+             finishes that"
+        ));
+        // Without the Store build the leftover needs no line here: the tray runs as always.
+        let log = MemoryLog::default();
+        let yielded = github_yields(Role::Github, start, true, || Ok(false), not_asked, &log);
+        assert_eq!(yielded, Yield::No);
+        assert!(lines(&log).is_empty());
+    }
 }
 
 fn store_tray() -> TrayWindow {

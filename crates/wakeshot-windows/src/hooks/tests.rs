@@ -45,6 +45,7 @@ const SWITCH_ON: [u8; 12] = [0; 12];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
     SetRun,
+    RunForm,
     RemoveRun,
     RemoveApproval,
     AddPath,
@@ -77,6 +78,8 @@ struct FakeEnv {
     switch_used: bool,
     /// Whether the notice icon ships beside the exe.
     notice_icon: bool,
+    /// The updated hook's read of the Run value, apart from `registry_error`, so a failed write after a good read shows.
+    run: Result<RunForm, WinError>,
 }
 
 impl FakeEnv {
@@ -98,6 +101,7 @@ impl FakeEnv {
             undeleted: Vec::new(),
             switch_used: true,
             notice_icon: true,
+            run: Ok(RunForm::Current),
         }
     }
 
@@ -151,8 +155,14 @@ impl HookEnv for FakeEnv {
     fn set_run(&mut self) -> Result<String, WinError> {
         self.step(
             Call::SetRun,
-            r#""C:\x\current\wakeshot-tray.exe""#.to_owned(),
+            r#""C:\x\current\wakeshot-tray.exe" --signin"#.to_owned(),
         )
+    }
+
+    /// A read: no broadcast, so it takes no time.
+    fn run_form(&mut self) -> Result<RunForm, WinError> {
+        self.calls.push(Call::RunForm);
+        self.run
     }
 
     fn remove_run(&mut self) -> Result<bool, WinError> {
@@ -287,7 +297,10 @@ fn each_hook_calls_in_order() {
 
     let mut env = FakeEnv::new(&[Attempt::Restored]);
     on_updated(&mut env, "0.1.1");
-    assert_eq!(order(&env), [Call::AddPath, Call::RegisterNotices, TRY]);
+    assert_eq!(
+        order(&env),
+        [Call::RunForm, Call::AddPath, Call::RegisterNotices, TRY]
+    );
     assert_eq!(env.count("updated hook for version 0.1.1 started"), 1);
 
     let mut env = FakeEnv::new(&[Attempt::Restored]);
@@ -383,6 +396,110 @@ fn obsolete_calls_nothing_but_the_log() {
     assert_eq!(env.count("obsolete hook for version 0.1.0"), 1);
 }
 
+/// The form of the Run value against the exe the hook runs from: only Wakeshot's own two forms count, in any case.
+#[test]
+fn run_form_tells_each_form() {
+    let exe = r"C:\Users\Test User\AppData\Local\HaikAsatryan.Wakeshot\current\wakeshot-tray.exe";
+    let old = format!("\"{exe}\"");
+    let current = format!("\"{exe}\" --signin");
+    assert_eq!(run_form(None, exe), RunForm::Missing);
+    assert_eq!(run_form(Some(&current), exe), RunForm::Current);
+    assert_eq!(run_form(Some(&old), exe), RunForm::Old);
+    assert_eq!(run_form(Some(&old.to_uppercase()), exe), RunForm::Old);
+    assert_eq!(
+        run_form(Some(&current.to_lowercase()), exe),
+        RunForm::Current
+    );
+    for other in [
+        String::new(),
+        exe.to_owned(),
+        format!("\"{exe}\" --dry-run"),
+        format!("\"{exe}\" --signin --dry-run"),
+        r#""C:\Other\wakeshot-tray.exe""#.to_owned(),
+        r#""C:\Other\wakeshot-tray.exe" --signin"#.to_owned(),
+    ] {
+        assert_eq!(run_form(Some(&other), exe), RunForm::Other, "{other}");
+    }
+}
+
+/// R2 finding 3: an update from a version before 1.0.0 gives the Run value `--signin`; any other form stays as it is.
+#[test]
+fn the_updated_hook_rewrites_only_the_old_run_value() {
+    let mut env = FakeEnv::new(&[Attempt::Nothing]);
+    env.run = Ok(RunForm::Old);
+    on_updated(&mut env, "1.0.0");
+    assert_eq!(
+        order(&env),
+        [
+            Call::RunForm,
+            Call::SetRun,
+            Call::AddPath,
+            Call::RegisterNotices,
+            TRY
+        ]
+    );
+    assert_eq!(
+        env.count(
+            r#"Run value Wakeshot set to "C:\x\current\wakeshot-tray.exe" --signin, from the form without --signin"#
+        ),
+        1,
+        "{:?}",
+        env.lines()
+    );
+    assert_eq!(env.at_level(Level::Info), env.lines().len());
+
+    let kept = [
+        (Ok(RunForm::Current), "Run value Wakeshot is current"),
+        (
+            Ok(RunForm::Missing),
+            "Run value Wakeshot is not there, so it stays off",
+        ),
+        (
+            Ok(RunForm::Other),
+            "Run value Wakeshot holds another command, so it stays as it is",
+        ),
+    ];
+    for (run, line) in kept {
+        let mut env = FakeEnv::new(&[Attempt::Nothing]);
+        env.run = run;
+        on_updated(&mut env, "1.0.0");
+        assert!(!env.calls.contains(&Call::SetRun), "{run:?}");
+        assert_eq!(env.count(line), 1, "{:?}", env.lines());
+        assert_eq!(env.at_level(Level::Info), env.lines().len());
+    }
+
+    // A read that fails, or a write that fails after the read: a warning, the value as it was, and the hook goes on.
+    let mut env = FakeEnv::new(&[Attempt::Nothing]);
+    env.run = Err(WinError {
+        call: "RegGetValueW",
+        code: 5,
+    });
+    on_updated(&mut env, "1.0.0");
+    assert!(!env.calls.contains(&Call::SetRun));
+    assert_eq!(
+        env.count("Run value Wakeshot not read: RegGetValueW failed with 5; it stays as it is"),
+        1
+    );
+    assert_eq!(env.at_level(Level::Warn), 1, "{:?}", env.lines());
+    assert!(order(&env).contains(&TRY));
+
+    let mut env = FakeEnv::new(&[Attempt::Nothing]);
+    env.run = Ok(RunForm::Old);
+    env.registry_error = Some(DENIED);
+    on_updated(&mut env, "1.0.0");
+    // A warning: the old value still starts the tray. The Path and notice steps fail on their own lines.
+    assert_eq!(
+        env.lines()[1],
+        (
+            Level::Warn,
+            "Run value Wakeshot not updated: RegSetValueExW failed with 5; it starts the tray without --signin, as \
+             before"
+                .to_owned()
+        )
+    );
+    assert!(order(&env).contains(&TRY));
+}
+
 #[test]
 fn restore_fails_twice_then_works() {
     let attempts = [FAIL, FAIL, Attempt::Restored];
@@ -397,7 +514,7 @@ fn restore_fails_twice_then_works() {
 
     let mut env = FakeEnv::new(&attempts);
     on_updated(&mut env, "0.1.1");
-    assert_eq!(order(&env)[2..], tries);
+    assert_eq!(order(&env)[3..], tries);
 
     let mut env = FakeEnv::new(&attempts);
     on_uninstall(&mut env, "0.1.1");
@@ -476,7 +593,10 @@ fn restore_that_hangs_comes_after_the_registry_steps() {
 
     let mut env = FakeEnv::timed(&hang);
     on_updated(&mut env, "0.1.1");
-    assert_eq!(order(&env), [Call::AddPath, Call::RegisterNotices, TRY]);
+    assert_eq!(
+        order(&env),
+        [Call::RunForm, Call::AddPath, Call::RegisterNotices, TRY]
+    );
 
     let mut env = FakeEnv::timed(&hang);
     on_uninstall(&mut env, "0.1.1");
@@ -509,7 +629,7 @@ fn owner_alive_or_unknown_no_restore_one_line() {
         on_updated(&mut env, "0.1.1");
         assert_eq!(
             order(&env),
-            [Call::AddPath, Call::RegisterNotices, TRY],
+            [Call::RunForm, Call::AddPath, Call::RegisterNotices, TRY],
             "{answer:?}"
         );
         assert_eq!(env.count("pid 9120, start 5"), 1, "{answer:?}");
@@ -1019,8 +1139,8 @@ fn real_install_writes_run_and_path_then_restores() {
     let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
     on_install(&mut env, "0.1.0");
 
-    let quoted = format!("\"{}\"", rig.exe.display());
-    assert_eq!(rig.auto.get(StartKey::Run, RUN_NAME), Ok(Some(quoted)));
+    let command = format!("\"{}\" --signin", rig.exe.display());
+    assert_eq!(rig.auto.get(StartKey::Run, RUN_NAME), Ok(Some(command)));
     assert_eq!(rig.path.add(rig.folder()), Ok(PathChange::Unchanged));
     assert_originals(&fake);
     assert!(!rig.journal_file().exists());
@@ -1100,6 +1220,52 @@ fn real_install_and_updated_keep_the_switch_value() {
     on_uninstall(&mut env, "0.1.1");
     assert!(rig.log.has("StartupApproved value Wakeshot removed"));
     assert!(rig.log.has("StartupApproved value Wakeshot was not there"));
+}
+
+/// R2 finding 3, on a scratch key: the updated hook rewrites a Run value of the form before 1.0.0 and leaves the user's
+/// switch value as it was; a value the user removed stays removed, and a command of another form stays as it is.
+#[test]
+fn real_updated_rewrites_the_old_run_value_and_keeps_the_switch() {
+    let rig =
+        Rig::new("hooks::tests::real_updated_rewrites_the_old_run_value_and_keeps_the_switch");
+    let old = format!("\"{}\"", rig.exe.display());
+    rig.auto.set(StartKey::Run, RUN_NAME, &old).unwrap();
+    rig.auto.set_approval(RUN_NAME, &SWITCH_OFF).unwrap();
+
+    let mut env = rig.env(applied(), Box::new(SystemLiveness));
+    on_updated(&mut env, "1.0.0");
+    let current = format!("{old} --signin");
+    assert_eq!(
+        rig.auto.get(StartKey::Run, RUN_NAME),
+        Ok(Some(current.clone()))
+    );
+    assert_eq!(rig.auto.approval(RUN_NAME), Ok(Some(SWITCH_OFF.to_vec())));
+    assert!(rig.log.has("from the form without --signin"));
+
+    // The next update finds it current.
+    let mut env = rig.env(applied(), Box::new(SystemLiveness));
+    on_updated(&mut env, "1.0.1");
+    assert_eq!(rig.auto.get(StartKey::Run, RUN_NAME), Ok(Some(current)));
+    assert!(rig.log.has("Run value Wakeshot is current"));
+
+    let other = r#""C:\Tools\wakeshot-tray.exe" --dry-run"#;
+    rig.auto.set(StartKey::Run, RUN_NAME, other).unwrap();
+    let mut env = rig.env(applied(), Box::new(SystemLiveness));
+    on_updated(&mut env, "1.0.1");
+    assert_eq!(
+        rig.auto.get(StartKey::Run, RUN_NAME),
+        Ok(Some(other.to_owned()))
+    );
+
+    rig.auto.remove(StartKey::Run, RUN_NAME).unwrap();
+    let mut env = rig.env(applied(), Box::new(SystemLiveness));
+    on_updated(&mut env, "1.0.1");
+    assert_eq!(rig.auto.get(StartKey::Run, RUN_NAME), Ok(None));
+    assert!(
+        rig.log
+            .has("Run value Wakeshot is not there, so it stays off")
+    );
+    assert_eq!(rig.auto.approval(RUN_NAME), Ok(Some(SWITCH_OFF.to_vec())));
 }
 
 #[test]
@@ -1311,6 +1477,7 @@ fn real_steps_without_a_data_folder_or_exe() {
         }]
     );
     assert_eq!(env.set_run().unwrap_err().call, "GetModuleFileNameW");
+    assert_eq!(env.run_form().unwrap_err().call, "GetModuleFileNameW");
     assert_eq!(env.add_path().unwrap_err().call, "GetModuleFileNameW");
     assert_eq!(
         env.register_notices().unwrap_err().call,

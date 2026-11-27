@@ -37,6 +37,11 @@ use crate::store::{AutoStart, DataDir, DataFile, Names, StartKey};
 /// 6, "Registry values").
 pub const RUN_NAME: &str = "Wakeshot";
 
+/// The argument the Run value starts the tray with, so a tray can tell a sign-in start from a click in Start: at
+/// sign-in it leaves the Store build's own startup entry to decide (`handover::Start::SignIn`). Every later version must
+/// keep taking it, since an update rewrites the value only when it still has the form before 1.0.0.
+pub const SIGNIN_ARG: &str = "--signin";
+
 /// Restore tries go on this long from the start of the install hook; Velopack kills it at 30 s.
 pub const INSTALL_LIMIT_MS: u64 = 25_000;
 
@@ -54,8 +59,10 @@ const AREA: &str = "hook";
 
 /// What a hook needs from the PC: the real one is [`RealHookEnv`].
 pub trait HookEnv {
-    /// Writes the Run value: the quoted tray exe. `Ok`: the command written.
+    /// Writes the Run value: the quoted tray exe and [`SIGNIN_ARG`]. `Ok`: the command written.
     fn set_run(&mut self) -> Result<String, WinError>;
+    /// What the Run value holds now, against the tray exe this hook runs from ([`run_form`]).
+    fn run_form(&mut self) -> Result<RunForm, WinError>;
     /// `true`: there was one.
     fn remove_run(&mut self) -> Result<bool, WinError>;
     /// The Run value's `StartupApproved` value, which Windows writes once the user has used the Settings > Apps >
@@ -112,6 +119,45 @@ pub enum Unrestorable {
     /// It holds only entries of a newer version, which keep the user's values for that version (architecture section
     /// 6, "Journal format").
     NewerVersion,
+}
+
+/// What the Run value holds, for the updated hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunForm {
+    /// No Run value: the user removed it, or the install never wrote it.
+    Missing,
+    /// The quoted tray exe and [`SIGNIN_ARG`], as this version writes it.
+    Current,
+    /// The quoted tray exe alone, as versions before 1.0.0 wrote it.
+    Old,
+    /// Anything else: not a form Wakeshot wrote for this exe.
+    Other,
+}
+
+/// The form of the Run value `data` against `exe`, the tray exe this hook runs from. Windows paths ignore case, and an
+/// update may start the hook with another case than the install did.
+pub fn run_form(data: Option<&str>, exe: &str) -> RunForm {
+    let Some(data) = data else {
+        return RunForm::Missing;
+    };
+    let data = data.to_lowercase();
+    let quoted = quoted_exe(exe).to_lowercase();
+    if data == run_command(&quoted) {
+        RunForm::Current
+    } else if data == quoted {
+        RunForm::Old
+    } else {
+        RunForm::Other
+    }
+}
+
+/// A Windows path cannot hold a quote, so quoting the whole path is enough for any folder name.
+fn quoted_exe(exe: &str) -> String {
+    format!("\"{exe}\"")
+}
+
+fn run_command(quoted_exe: &str) -> String {
+    format!("{quoted_exe} {SIGNIN_ARG}")
 }
 
 /// What `register_notices` wrote.
@@ -198,11 +244,14 @@ pub fn on_obsolete(env: &mut impl HookEnv, version: &str) {
     env.log(Level::Info, &text);
 }
 
-/// `--veloapp-updated`, on the new version: the Path entry (no change while `current` keeps its path) and the notice
-/// app id (so an update from a version without it gets it), then the restore. The Run value is left as it is, so a
-/// user who removed it keeps it removed.
+/// `--veloapp-updated`, on the new version: the Run value's form, the Path entry (no change while `current` keeps its
+/// path) and the notice app id (so an update from a version without it gets it), then the restore. The Run value is
+/// rewritten only from the form before 1.0.0, which lacks [`SIGNIN_ARG`]; a missing one stays missing, so a user who
+/// removed it keeps it removed, and any other command stays as it is. The user's switch in Settings > Apps > Startup
+/// is a value of its own under the same name, which no hook writes, so an off switch stays off.
 pub fn on_updated(env: &mut impl HookEnv, version: &str) {
     let started = begin(env, Hook::Updated, version);
+    update_run(env);
     add_path(env);
     register_notices(env);
     restore(env, Hook::Updated, started);
@@ -300,6 +349,40 @@ fn set_run(env: &mut impl HookEnv) {
             ),
         ),
     }
+}
+
+fn update_run(env: &mut impl HookEnv) {
+    let value = format!("Run value {RUN_NAME}");
+    let (level, text) = match env.run_form() {
+        Ok(RunForm::Old) => match env.set_run() {
+            Ok(command) => (
+                Level::Info,
+                format!("{value} set to {command}, from the form without {SIGNIN_ARG}"),
+            ),
+            Err(e) => (
+                Level::Warn,
+                format!(
+                    "{value} not updated: {}; it starts the tray without {SIGNIN_ARG}, as before",
+                    error_text(e)
+                ),
+            ),
+        },
+        Ok(RunForm::Current) => (Level::Info, format!("{value} is current")),
+        Ok(RunForm::Missing) => (
+            Level::Info,
+            format!("{value} is not there, so it stays off"),
+        ),
+        Ok(RunForm::Other) => (
+            Level::Info,
+            format!("{value} holds another command, so it stays as it is"),
+        ),
+        // A warning: the value as it was still starts the tray.
+        Err(e) => (
+            Level::Warn,
+            format!("{value} not read: {}; it stays as it is", error_text(e)),
+        ),
+    };
+    env.log(level, &text);
 }
 
 fn remove_run(env: &mut impl HookEnv) {
@@ -651,6 +734,15 @@ impl<P: PlanIo> RealHookEnv<P> {
         }
     }
 
+    /// The tray exe as text, for a Run value; `call` names the registry call it fails.
+    fn exe_text(&self, call: &'static str) -> Result<&str, WinError> {
+        let exe = self.exe.as_ref().map_err(|e| *e)?;
+        exe.to_str().ok_or(WinError {
+            call,
+            code: ERROR_NO_UNICODE_TRANSLATION.0,
+        })
+    }
+
     fn cli_folder(&self) -> Result<&Path, WinError> {
         let exe = self.exe.as_ref().map_err(|e| *e)?;
         // An empty parent is refused by `UserPath` itself.
@@ -663,15 +755,15 @@ impl<P: PlanIo> RealHookEnv<P> {
 
 impl<P: PlanIo> HookEnv for RealHookEnv<P> {
     fn set_run(&mut self) -> Result<String, WinError> {
-        let exe = self.exe.as_ref().map_err(|e| *e)?;
-        let exe = exe.to_str().ok_or(WinError {
-            call: "RegSetValueExW",
-            code: ERROR_NO_UNICODE_TRANSLATION.0,
-        })?;
-        // A Windows path cannot hold a quote, so quoting the whole path is enough for any folder name.
-        let command = format!("\"{exe}\"");
+        let command = run_command(&quoted_exe(self.exe_text("RegSetValueExW")?));
         self.auto.set(StartKey::Run, RUN_NAME, &command)?;
         Ok(command)
+    }
+
+    fn run_form(&mut self) -> Result<RunForm, WinError> {
+        let exe = self.exe_text("RegGetValueW")?;
+        let data = self.auto.get(StartKey::Run, RUN_NAME)?;
+        Ok(run_form(data.as_deref(), exe))
     }
 
     fn remove_run(&mut self) -> Result<bool, WinError> {
