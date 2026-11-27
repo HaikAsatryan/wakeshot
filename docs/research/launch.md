@@ -430,7 +430,9 @@ and winget-cli #4347. One read-only command ran on the test laptop: `winget show
   at uninstall; HKCU writes are virtualized into a private hive by default
   (https://learn.microsoft.com/en-us/windows/msix/desktop/flexible-virtualization), so the Run, RunOnce and Path
   entries would have to become a StartupTask and an AppExecutionAlias, and Velopack would be gone. Verified (docs);
-  that no uninstall hook exists is the absence of one in the docs, not a sentence that says so.
+  that no uninstall hook exists is the absence of one in the docs, not a sentence that says so. Wakeshot's MSIX build
+  (2026-11) does exactly that: a startup task, an alias, no Velopack and no RunOnce, and the tray restores on the
+  removal's messages instead of a hook (`docs/architecture.md` sections 5 and 6).
 
 ### Three conditions for the Store
 
@@ -440,6 +442,11 @@ and winget-cli #4347. One read-only command ran on the test laptop: `winget show
 | Signing free | **No, not today.** Every PE file must be signed by a Trusted Root CA; Microsoft does not sign EXE installers. Azure Artifact Signing: "Individual developers must be located in the United States or Canada", organizations only in listed countries without Armenia (https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart, updated 2026-10-08), and $9.99 a month. SignPath Foundation is free but declines projects without users (`distribution.md` section 3); whether the Store accepts its certificate (publisher "SignPath Foundation") is not verified, and no rule asks the signer to match the account name. Certum Open Source costs about EUR 25 to 69 a year (shop.certum.eu, reported by the helper; checkout price not verified) | Yes: the Store signs |
 | Submission without hands | Mostly. The first submission is by hand ("You cannot use the Microsoft Store submission API to create an app in Partner Center", https://learn.microsoft.com/en-us/windows/apps/publish/store-submission-api). After that the MSI/EXE submission API or `msstore` CLI (GitHub Action `microsoft/microsoft-store-apppublisher` v1.4, 2026-07-21; CLI v0.4.4, 2026-11-02) can set the new package URLs and submit, with four repo secrets (`AZURE_AD_TENANT_ID`, `AZURE_AD_APPLICATION_CLIENT_ID`, `AZURE_AD_APPLICATION_SECRET`, `SELLER_ID`; the secret lasts at most 24 months). Every version goes through certification, "typically ... up to three business days", and a submit "fails ... if an active submission exists" | Yes, the same tools |
 | Uninstall restores | Very likely yes (the uninstall runs Velopack's hook through the ARP entry); not tested | **Yes** (tested 2026-11-21, after this table was written): removal sends the tray `WM_QUERYENDSESSION`, `WM_ENDSESSION` and `WM_CLOSE`, and a child with Explorer as its parent survives removal and can still write power settings (`docs/research.md`, "MSIX: removal and update while the app runs") |
+
+Wakeshot's MSIX build takes the MSIX column. Its `store` job in `release.yml` signs `msstore` 0.4.4 in with the
+secrets `STORE_TENANT_ID`, `STORE_SELLER_ID`, `STORE_CLIENT_ID` and `STORE_CLIENT_SECRET` (names of our own, not the
+ones in the table), after the first submission by hand; later submissions go live once they pass certification
+(`docs/architecture.md` section 10; `docs/research.md`, "Publishing to the Store from CI").
 
 ### winget and the Store side by side
 
@@ -466,10 +473,12 @@ and winget-cli #4347. One read-only command ran on the test laptop: `winget show
 ### Listing needs (for later)
 
 - Screenshots: 1 to 10 (4 or more recommended), PNG up to 50 MB, desktop 1366 x 768 or larger, up to 3840 x 2160.
-  Logos: 1:1 box art required (1080 x 1080 or 2160 x 2160), 2:3 poster recommended (720 x 1080 or 1440 x 2160).
   Sizes from the MSIX listing page
   (https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/screenshots-and-images); the MSI/EXE
-  page gives none. Read by the helper; not read again.
+  page gives none. Read by the helper; not read again. Logos: the 1:1 box art and the 2:3 poster are for games; the
+  same page says "This does not apply to apps", and apps use a 300 x 300 tile icon, "strongly recommended" (read
+  again 2026-11-21, `docs/research.md`, "MSIX package logos, listing images and the pack script"). The helper's "1:1
+  box art required" was wrong for an app.
 - Trailer: MP4 or MOV, 1920 x 1080, "60 seconds or less" recommended, with a 1920 x 1080 PNG thumbnail; the MSI/EXE
   docs and API say nothing of trailers, so whether an EXE listing can show one is not verified.
 - Text: description up to 10,000 characters (required); short description 1,000 (first 270 shown in some views);
@@ -502,6 +511,10 @@ reputation for a new certificate still has to build up (not verified how fast). 
 free paths only for signing and distribution (`product.md`). So the Store waits for SignPath Foundation.
 
 ### What this means for Wakeshot
+
+Superseded on 2026-11-21, like the recommendation above: the Store build is an MSIX package (`packaging/msix/`), signed
+by the Store, published from `release.yml` through the `msstore` CLI after a first submission by hand
+(`docs/architecture.md` section 10). The list below is the launch-time plan for the EXE path, kept as it was.
 
 - The Store waits, because signing is not free yet; it opens when SignPath Foundation approves Wakeshot (no paid
   certificate).

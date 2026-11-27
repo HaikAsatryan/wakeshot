@@ -216,6 +216,7 @@ Everything else, folded. Open what you need.
 - [The menu, notices and start at login](#the-menu-notices-and-start-at-login)
 - [Commands](#commands)
 - [Updates and privacy](#updates-and-privacy)
+- [The Microsoft Store build](#the-microsoft-store-build)
 - [Limits](#limits)
 - [Uninstall](#uninstall)
 
@@ -277,8 +278,9 @@ terminal and with `opencode run` ([results](docs/research/opencode-signals.md#li
 **`wakeshot run -- <command>`.** Holds while that command runs: a build, a test suite, a backup, anything. Such as
 `wakeshot run -- npm test`. The command always runs, gets its arguments exactly as typed and keeps its exit code.
 
-**Hold files.** Any script can hold the PC awake by writing a small JSON file to `%LocalAppData%\Wakeshot\holds\`.
-The hold lasts while the process named in it runs. Format and examples: [docs/hold-files.md](docs/hold-files.md).
+**Hold files.** Any script can hold the PC awake by writing a small JSON file to `%LocalAppData%\Wakeshot\holds\`
+(the Microsoft Store build has its own folder). The hold lasts while the process named in it runs. Format, folders and
+examples: [docs/hold-files.md](docs/hold-files.md).
 
 **Keep awake.** From the menu or `wakeshot keep-awake`: 30 minutes, 1 hour, 2 hours, 4 hours, or until you turn it
 off, with Keep screen on if you want it. It works whether Automatic is on or off, and the lid and battery rules below
@@ -322,7 +324,8 @@ the laptop only wakes with the lid closed, so it sleeps again.
 
 How your values come back:
 
-- Before any write, Wakeshot saves your value in `%LocalAppData%\Wakeshot\journal.json` and remembers what it wrote.
+- Before any write, Wakeshot saves your value in `%LocalAppData%\Wakeshot\journal.json` (the Microsoft Store
+  build: [elsewhere](#the-microsoft-store-build)) and remembers what it wrote.
 - It puts back only what is still its own. Change one of these settings during a hold, and your change wins at once:
   Wakeshot leaves that setting alone on every plan until the current work ends, and a notice says so.
 - Switch power plans, and it puts the old plan back and applies to the new one.
@@ -334,7 +337,8 @@ How your values come back:
 - If a company policy blocks the change, Wakeshot keeps the PC awake with the power request only, and tells you.
 - Every write goes to the log with the old and the new value.
 
-Everything else it keeps, all under your user:
+Everything else it keeps, all under your user (the Microsoft Store build keeps
+[its own files](#the-microsoft-store-build)):
 
 - `%LocalAppData%\Wakeshot`: `config.json` (Automatic on or off), `holds\` (hold files), `state.json` (what Wakeshot
   is doing, for `wakeshot status`), `journal.json` (your saved values, only while settings are changed),
@@ -443,12 +447,13 @@ notice:
 | Check your power settings | The same, but setting Windows defaults failed too: set them by hand |
 | Wakeshot could not lock the PC | Windows did not lock; with the lid closed Wakeshot tries once more |
 | The PC did not go to sleep | With the lid closed, the PC did not sleep and could not hibernate |
+| Two copies of Wakeshot | Microsoft Store build only: the GitHub build is installed too. Click it to remove the GitHub copy; Wakeshot asks first |
 
 Notices raised while the PC is locked, or while another user is on the screen, wait until you are back. Sounds never
 wait.
 
-**Start at login** is on after the install. To turn it off: Settings > Apps > Startup, then switch Wakeshot off.
-Uninstall removes it.
+**Start at login** is on after the install (the Microsoft Store build: once you have opened Wakeshot). To turn it
+off: Settings > Apps > Startup, then switch Wakeshot off. Uninstall removes it.
 
 </details>
 
@@ -504,16 +509,19 @@ For your own lengths and labels, write a hold file: [docs/hold-files.md](docs/ho
 <details>
 <summary>Automatic updates between holds, two checks a day, no telemetry, and what it uses</summary>
 
-- Wakeshot updates itself from GitHub Releases. It checks 5 minutes after it starts, then every 12 hours, and
-  downloads a new version at once.
+- Wakeshot from GitHub updates itself from GitHub Releases. It checks 5 minutes after it starts, then every 12 hours,
+  and downloads a new version at once. The Microsoft Store build has no updater: the Store updates it
+  ([how](#the-microsoft-store-build)).
 - It applies the update only when nothing holds (no agent at work, no `wakeshot run`, no hold file, no Keep awake),
   none of your settings are changed and no closed-lid sleep is pending. So an update never cuts your work short.
 - Then Wakeshot quits and the new version starts. One quiet notice says "Wakeshot updated to (version)", with no
   sound.
 - A failed check or download waits for the next check, with no notice. Pre-releases are skipped.
-- The only network calls are those update checks and downloads, to GitHub, with no account and no token.
-- No telemetry. The log stays on your PC: `%LocalAppData%\Wakeshot\logs\wakeshot.log`, plain English, rolled over
-  once it passes 1 MB; older files go after 30 days, and all of them together stay under 8 MB. It never holds your
+- The only network calls are those update checks and downloads, to GitHub, with no account and no token. The
+  Microsoft Store build makes none.
+- No telemetry. The log stays on your PC: `%LocalAppData%\Wakeshot\logs\wakeshot.log` (the Store build keeps it in its
+  own folder), plain English, rolled over once it passes 1 MB; older files go after 30 days, and all of them together
+  stay under 8 MB. It never holds your
   prompts, transcript text or full command lines; `wakeshot run` keeps only the program's name.
 - To report a bug, run `wakeshot diagnostics`. It saves one text file on your Desktop with Wakeshot's own logs and
   settings files, and your user name and anything that looks like a token taken out; nothing is sent. Attach it to a
@@ -522,6 +530,44 @@ For your own lengths and labels, write a hold file: [docs/hold-files.md](docs/ho
   and schedule tables, never the ones with OpenCode's login.
 - Lightweight: at idle the tray app uses 4 MB of private memory and 141 ms of CPU in 10 minutes (0.023% of one core),
   measured on the v1 build, x64, on 2026-11-07 ([how](docs/research.md#speed-numbers-of-the-shipping-build-2026-11-07)).
+
+</details>
+
+### The Microsoft Store build
+
+<details>
+<summary>What differs when Wakeshot comes from the Microsoft Store, and both builds on one PC</summary>
+
+The Store build is the same app: the same holds, menu, notices, sounds and `wakeshot` command. What differs:
+
+- **Windows 11 24H2 or later.** Only from 24H2 can a Store update wait for Wakeshot to close (below); on older
+  Windows it could close Wakeshot during a hold. Older Windows 11 keeps the GitHub build.
+- **No updater inside, so no network calls.** The Store installs and updates it, and Microsoft signs it.
+- **Updates wait for the next start.** A Store update never closes a running Wakeshot. It waits until Wakeshot next
+  starts: your next sign-in, a restart, or Quit and open it again. So an update never cuts your work short, but it
+  also waits when nothing holds.
+- **Start at sign-in** is the app's startup entry. Windows turns it on the first time you open Wakeshot. To turn it
+  off: Settings > Apps > Startup, the same as for the GitHub build.
+- **Where its files are.** Settings, hold files, state and logs are in the app's own folder,
+  `%LocalAppData%\Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState`. Your saved power values are in
+  `%USERPROFILE%\.wakeshot`, a hidden folder that exists only while settings are changed, so they outlive a removal
+  or a reset of the app. Scripts that write hold files: [docs/hold-files.md](docs/hold-files.md) says which folder
+  to use.
+- **No registry or `Path` entries.** The `wakeshot` command is an app execution alias, start at sign-in is the startup
+  entry, and its notices need no entry of their own. With no sign-in restore entry, settings left changed by a Windows
+  crash come back at Wakeshot's next start (see [Limits](#limits)).
+- **Removal** (Settings > Apps > Installed apps > Wakeshot > Uninstall): Windows asks Wakeshot to close first, and it
+  puts your power settings back as it closes; if that fails, its guard does. Windows then deletes the app's folder.
+  `%USERPROFILE%\.wakeshot` stays only if every restore failed, so a reinstall from the Store can still put your values
+  back.
+
+**Both builds on one PC.** Only one Wakeshot runs, and it is the Store one. When it starts, it asks a running
+Wakeshot from GitHub to quit, which puts your settings back as it quits. Then a notice, "Two copies of Wakeshot",
+offers to remove the GitHub copy; Wakeshot asks before it does. On its first start the Store build copies your
+Automatic setting from the GitHub build. From version 1.0.0 on, a Wakeshot from GitHub that starts while the Store
+build is installed hands over to it and exits; at sign-in, once the Store build has run, it only exits, so the Store
+build's own switch in Settings > Apps > Startup decides. Keep awake does not carry over, and the tray icon starts
+unpinned again.
 
 </details>
 
@@ -547,6 +593,17 @@ that needs admin rights, which Wakeshot never asks for.
   - the restore at sign-in crashes.
 - Until you reinstall, with no warning: you uninstall during a hold, and the restore fails for the uninstall's whole
   25 seconds. Your saved values stay, so a reinstall puts them back.
+
+**With the Microsoft Store build:**
+
+- There is no sign-in restore entry, so after a crash your settings come back when Wakeshot next starts: at your next
+  sign-in while start at sign-in is on, or only when you open Wakeshot while it is off.
+- You remove it during a hold, and both its own restore and its guard's fail: your saved values stay in
+  `%USERPROFILE%\.wakeshot` until you install it from the Store again. The GitHub build does not read them.
+- An update waits until Wakeshot next starts, also when nothing holds. If you never sign out, restart or quit it, you
+  keep the old version.
+- With both builds installed, Start shows two entries named Wakeshot. And if the GitHub build's `wakeshot` command comes
+  first on your `Path`, it reads the GitHub build's folder, so it says Wakeshot is not running while the Store one runs.
 
 **A lost record of your values goes to Windows defaults.** If Wakeshot cannot read the file with your saved values
 for 2 minutes of run time (a damaged file: at once), it sets the file aside. On the plan in use, each setting that
@@ -631,7 +688,7 @@ tested by us), and Windows shuts down at the critical temperature.
 **If a company policy blocks the settings.** Wakeshot then keeps the PC awake with the power request only: closing
 the lid sleeps the laptop as usual, and on battery Windows ends the request about 5 minutes after your sleep timeout.
 
-**Unsigned in v1.** See [Install](#install).
+**Unsigned in v1.** See [Install](#install). The Microsoft Store build is signed by the Store.
 
 </details>
 
@@ -640,7 +697,8 @@ the lid sleeps the laptop as usual, and on battery Windows ends the request abou
 <details>
 <summary>What it puts back, what it removes, and what stays</summary>
 
-Uninstall Wakeshot like any app, from Settings > Apps. The uninstall:
+Uninstall Wakeshot like any app, from Settings > Apps. For the Microsoft Store build, see
+[The Microsoft Store build](#the-microsoft-store-build). The GitHub build's uninstall:
 
 1. removes start at login (with its switch in Settings > Apps > Startup), the sign-in restore entry, the `Path` entry
    and the entry that gives its notices their name and icon, first;
@@ -668,7 +726,7 @@ What stays:
 
 Wakeshot ports no code from other tools, so no credit line is due. The date math in hold files follows Howard
 Hinnant's public domain [date algorithms](https://howardhinnant.github.io/date_algorithms.html). Built on
-[`windows-rs`](https://github.com/microsoft/windows-rs); installs and updates with
+[`windows-rs`](https://github.com/microsoft/windows-rs); the GitHub build installs and updates with
 [Velopack](https://github.com/velopack/velopack).
 
 For the curious: [docs/product.md](docs/product.md) (what it does and why), [docs/architecture.md](docs/architecture.md)

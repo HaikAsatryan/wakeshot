@@ -524,9 +524,11 @@ Add-AppxPackage -Path WakeshotMsixTest_1.0.1.0.msix                             
 Add-AppxPackage -Path WakeshotMsixTest_1.0.1.0.msix -ForceApplicationShutdown               # closes the app
 Add-AppxPackage -Path WakeshotMsixTest_1.0.1.0.msix -DeferRegistrationWhenPackagesAreInUse  # waits for next launch
 
-# Cleanup: the certificate out of both stores by thumbprint, with its private key.
+# Cleanup: the certificate out of both stores by thumbprint, with its private key. -DeleteKey works only with -Path:
+# piped from Get-ChildItem it fails in PowerShell 7 and 5.1 and leaves the certificate (docs/research.md, "MSIX
+# package logos, listing images and the pack script").
 Get-ChildItem Cert:\LocalMachine\TrustedPeople | Where-Object Thumbprint -eq $thumb | Remove-Item
-Get-ChildItem Cert:\CurrentUser\My | Where-Object Thumbprint -eq $thumb | Remove-Item -DeleteKey
+Remove-Item -Path "Cert:\CurrentUser\My\$thumb" -DeleteKey
 ```
 
 - The package family name came out as `WakeshotMsixTest_ct5hw8sg3sqqm`; the suffix is a hash of the Publisher.
@@ -1223,7 +1225,9 @@ For an `irm <url>/install.ps1 | iex` script:
   different scheme (for example 1.x) or a mapping.
 - x64 and ARM64: an `.msixbundle` (or `.msixupload`) holds one package per architecture; every package in a bundle
   must have the same manifest except `ProcessorArchitecture`. Package limit 25 GB. Same page. Building it takes
-  `makeappx bundle` (not tried).
+  `makeappx bundle`: tried since, it works (`makeappx bundle /bv`, signed and installed in a test package, section 6;
+  and the real x64 and ARM64 packages, `packaging/msix/pack-msix.ps1`, `docs/research.md`, "MSIX package logos,
+  listing images and the pack script").
 - Identity: `Identity Name`, `Publisher` and `PublisherDisplayName` must match "View app identity details" in Partner
   Center, case-sensitive. Same page. So Partner Center, not we, fixes the family name and its hash suffix.
 - Listing: at least one screenshot (desktop: PNG, 1366 x 768 or larger); a 300 x 300 tile icon is strongly

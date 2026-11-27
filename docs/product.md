@@ -286,7 +286,8 @@ after a closed-lid work end). The README says so.
   sit below in folded sections. It says macOS comes if Wakeshot gets popular or gets donations. Pictures of the menu
   and tooltip, light and dark.
 - A short promo video (the main cut runs 38 s) with sound and effects, animated in code from the real icon art and
-  screenshots, showing only what Wakeshot really does. For the README, the Pages page and the Store listing.
+  screenshots, showing only what Wakeshot really does. For the README and the Pages page; the first Store submission
+  goes without it, and a Store cut can follow after go-live (Haik, 2026-11-22).
 - Velopack pack id `HaikAsatryan.Wakeshot` (install folder `%LocalAppData%\HaikAsatryan.Wakeshot`); data folder
   `%LocalAppData%\Wakeshot`, outside the install folder. Velopack accepts the dot in the pack id: pack, install,
   updates, Setup over an install and uninstall all worked with it (tested, research "Velopack checks for Wakeshot",
@@ -304,8 +305,12 @@ after a closed-lid work end). The README says so.
   updates must never fight over one install.
 - The Store build (Haik, 2026-11-21): the next release is 1.0.0 for both builds, since Store versions cannot start
   with 0. A privacy policy page on the site says Wakeshot collects and sends nothing (the Store requires one). No
-  Velopack updater: the Store updates it, and an update waits while a hold runs. No RunOnce backup: the tray restores
-  when it starts at sign-in. Once the package is removed, the guard exits after its restore.
+  Velopack updater: the Store updates it, and an update waits until Wakeshot next starts (sign-in, restart, or Quit
+  and open), even when nothing holds, so it never ends a hold (plan signed off by Haik, 2026-11-21). It needs Windows
+  11 24H2 (build 26100) or later, the first version where an update can wait like that; older Windows 11 keeps the
+  GitHub build (Haik, 2026-11-21, who left the cut-off to the orchestrator: below 24H2 a Store update could close
+  Wakeshot during a hold). No RunOnce backup: the tray restores when it starts at sign-in. Once the package is
+  removed, the guard exits after its restore.
 - The install paths know about each other (Haik, 2026-11-21): once the Store build is out, the install command
   installs it through winget's `msstore` source and falls back to the GitHub Setup. The two builds see each other at
   start, only one tray runs, and the Store build offers to remove the GitHub build. winget lists two packages

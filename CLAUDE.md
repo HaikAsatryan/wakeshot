@@ -7,12 +7,13 @@ from the menu), then sleeps as usual, and it can keep a closed laptop working. R
 
 - `crates/wakeshot-core`: the rules. Events in, commands out, no OS code, so it builds and tests on any OS.
 - `crates/wakeshot-windows`: every Windows call. Test fakes sit behind its `test-support` feature.
-- `crates/wakeshot-tray`: the tray exe (tray, guard and restore modes). `crates/wakeshot-cli`: the `wakeshot` command.
+- `crates/wakeshot-tray`: the tray exe (tray, guard and restore modes), in two flavors by cargo feature: `github`
+  (default, with Velopack) and `store` (the Microsoft Store build). `crates/wakeshot-cli`: the `wakeshot` command.
 - `docs/`: `product.md` (what it does and why), `architecture.md` (the design), `research.md` and `research/` (facts
   and how they were checked), `brand.md`, `hold-files.md`, `agent-hooks.md`.
-- `packaging/`: pack, smoke, end-to-end and install script tests, winget templates. `site/`: the GitHub Pages page
-  and the install command's script (`install.ps1`). `media/`: the README pictures and the promo video (Remotion, see
-  `media/README.md`).
+- `packaging/`: pack, smoke, end-to-end and install script tests, winget templates, the MSIX package (`msix/`) and the
+  Store listing, images and publishing notes (`store/`). `site/`: the GitHub Pages page and the install command's
+  script (`install.ps1`). `media/`: the README pictures and the promo video (Remotion, see `media/README.md`).
 
 ## Checks
 
@@ -24,13 +25,18 @@ cargo clippy --workspace --all-targets --locked --target <t> -- -D warnings
 cargo clippy --workspace --locked --target <t> -- -D warnings
 cargo test --workspace --locked
 cargo build --release --workspace --locked --target <t>
+cargo clippy -p wakeshot-tray --no-default-features --features store --all-targets --locked --target <t> -- -D warnings
+cargo clippy -p wakeshot-tray --no-default-features --features store --locked --target <t> -- -D warnings
+cargo test -p wakeshot-tray --no-default-features --features store --locked --target <t>
 ```
 
 - The second clippy, without `--all-targets`, checks the libs as they ship, without `test-support`.
+- The last three check the tray's Store flavor, which the workspace runs skip. Never `--all-features`: both flavors at
+  once fail on purpose. CI also fails when that flavor's `cargo tree` lists `velopack`.
 - `--locked` fails at once if a build would change `Cargo.lock`.
 - Never set `RUSTFLAGS`: it replaces the flags in `.cargo/config.toml` and drops the static CRT.
 - ARM64: `ring` calls `clang` by name, so put the Build Tools `VC\Tools\Llvm\x64\bin` folder on `PATH` for the ARM64
-  cargo commands only.
+  cargo commands only (the Store flavor builds no `ring`).
 - A change to `crates/wakeshot-windows/src/tray/art.rs` is ported to `media/src/art/heldLight.ts` in the same change;
   `node media/scripts/check-art.mjs` must pass.
 - A change under `site/` must pass `python site/check_page.py site`; one to `site/install.ps1` also
@@ -61,3 +67,7 @@ cargo build --release --workspace --locked --target <t>
   hibernate and resume" and "Manual power checks: sleep, a closed lid, sign-out and RunOnce").
 - A user's own sleep (Start > Sleep) ends every request; after resume it is not honored until it is taken again
   (`docs/research.md`, "Windows power facts" and "Lid, sleep, hibernate and resume", "Resume").
+- The build is chosen at run time by package identity (`package::Flavor::detect()`), except Velopack. The Store build
+  keeps its data in its package's LocalState and its journal in `%USERPROFILE%\.wakeshot` (only while settings are
+  overridden), and writes no Run, RunOnce or Path entry. Both builds share the three mutexes, so one tray runs
+  (`docs/architecture.md` sections 2, 4 and 6).

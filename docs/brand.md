@@ -123,6 +123,13 @@ for the page's colour-blind column (`docs/research.md`).
   and 256, the 256 frame as PNG (31,114 bytes), the rest 32-bit bitmaps; 184,720 bytes, every frame of it in each exe,
   and Setup.exe carries it whole. Why: Windows finds an exact frame at every scale instead of shrinking a larger one.
   Change it when exe size matters more: PNG frames from 64 px up, after a Start and Explorer check.
+- **Microsoft Store package logos** in `packaging/msix/Assets/`, 57 PNGs: `Square44x44Logo` at Microsoft's 14 target
+  sizes, each in its three forms (plain, `_altform-unplated`, `_altform-lightunplated`), all the same plated picture;
+  and `Square44x44Logo`, `Square150x150Logo` and `StoreLogo` at scales 100, 125, 150, 200 and 400. The Store listing's
+  300 x 300 app tile is `packaging/store/images/app-tile-300.png`. Why three forms of one picture: Microsoft calls them
+  "required, even if the icon is the same", or Windows puts the icon on a plate of its own, and the plate is part of
+  our art (`docs/research.md`, "MSIX package logos, listing images and the pack script"). No box art and no poster:
+  they do not apply to apps. Change it when light and dark art exist.
 - **Notice header picture** `assets/wakeshot-notice.png`: the flat drawing at 48 px (1,798 bytes), shipped beside the
   tray exe. Why: the shell shows it at about 16 px, and the lit drawing blurred there. Change it when a screen session
   shows the header soft or wrong.
@@ -192,7 +199,7 @@ the Icon Composer article and WWDC25 sessions 220 and 361, read on the web 2026-
 | Asset | Made by |
 |---|---|
 | Tray glyphs | `art.rs` `tray_mask` and `colorize`, at run time, at the size the taskbar asks |
-| `assets/wakeshot.ico`, `assets/wakeshot-notice.png`, `site/favicon.ico` (16, 32, 48), `site/wakeshot.svg`, `site/wakeshot-lockup-light.svg`, `-dark.svg`, the review sheets `docs/research/img/ux/icon-sheet-*.png` and `icon-app.png` | `art.rs`: `cargo test --locked -p wakeshot-windows tray::art::write_art_files -- --ignored`; golden tests hold each file equal to the art. The three glyph sheets are what `media/scripts/check-art.mjs` holds the media's tray glyphs to. The SVGs are the 256 px frame as shapes, from the same layout and constants; the lockups add the word's outlines, kept in `art.rs` as fixed path data that changes only with the font |
+| `assets/wakeshot.ico`, `assets/wakeshot-notice.png`, `site/favicon.ico` (16, 32, 48), `site/wakeshot.svg`, `site/wakeshot-lockup-light.svg`, `-dark.svg`, the review sheets `docs/research/img/ux/icon-sheet-*.png` and `icon-app.png`, the package logos in `packaging/msix/Assets/`, the Store tile `packaging/store/images/app-tile-300.png` | `art.rs`: `cargo test --locked -p wakeshot-windows tray::art::write_art_files -- --ignored`; golden tests hold each file equal to the art. The three glyph sheets are what `media/scripts/check-art.mjs` holds the media's tray glyphs to. The SVGs are the 256 px frame as shapes, from the same layout and constants; the lockups add the word's outlines, kept in `art.rs` as fixed path data that changes only with the font |
 | `site/social-card.png` | `python site/social_card.py`, from `site/social-card.html` (which shows the dark lockup): run it again after an art change |
 | `media/out/icon-loop-*.gif`, the video and its poster | `npm run loop`, `npm run video` and `npm run poster` in `media/` (`npm run draft` for a draft with stand-ins), drawn from `media/src/art/heldLight.ts`, an exact port of `art.rs`: `node scripts/check-art.mjs` fails on any pixel that differs, and CI runs it (job `art-port`) |
 | `site/fonts/`, `media/public/fonts/` | the designer's repo, `Instrument/instrument-sans` at commit `7fa22308`, unchanged |

@@ -30,10 +30,16 @@ cargo clippy --workspace --all-targets --locked --target <t> -- -D warnings
 cargo clippy --workspace --locked --target <t> -- -D warnings
 cargo test --workspace --locked
 cargo build --release --workspace --locked --target <t>
+cargo clippy -p wakeshot-tray --no-default-features --features store --all-targets --locked --target <t> -- -D warnings
+cargo clippy -p wakeshot-tray --no-default-features --features store --locked --target <t> -- -D warnings
+cargo test -p wakeshot-tray --no-default-features --features store --locked --target <t>
 ```
 
 - All tests must pass, and new code comes with its tests.
 - The second clippy, without `--all-targets`, checks the libs as they ship, without the `test-support` fakes.
+- The last three check the tray's Microsoft Store flavor (`store`, no Velopack), which the workspace commands skip:
+  they build the default `github` flavor. Never use `--all-features`: the two flavors refuse to build together. CI
+  also fails when the Store flavor's `cargo tree` lists `velopack`. These three need no clang on ARM64.
 - `--locked` fails at once if a build would change `Cargo.lock`.
 - CI also tests `wakeshot-core` alone on Linux, which shows it holds no Windows code. When you change the tray art in
   `crates/wakeshot-windows/src/tray/art.rs`, port it to `media/src/art/heldLight.ts` and run
@@ -52,6 +58,12 @@ cargo build --release --workspace --locked --target <t>
 `#[ignore]` and work on a throwaway copy of the power plan. Before you run one with `--ignored`, quit Wakeshot from its
 tray and close any other keep-awake app, write down your values (`powercfg /qh`), and check them after. A test that
 expects access to be denied must run in a terminal that is not elevated, or it passes for the wrong reason.
+
+The power harness (`crates/wakeshot-windows/examples/power_check.rs`) and `packaging/e2e.ps1` look for a real Wakeshot
+first and refuse to change anything while one may: a running tray, a journal of either build (also any file in
+`%USERPROFILE%\.wakeshot`, the Store build's journal folder), or the Store build installed, whose startup entry could
+start its tray mid-run. A tray you run from `target\` is the GitHub flavor, and with the Store build installed it hands
+over to it at start: run it with `--dry-run`, or remove the Store build first.
 
 ## License
 

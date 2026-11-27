@@ -4299,8 +4299,7 @@ the live run is `p9-handover-e2e`'s.
   asks (`QUIT_WAIT_MS`), then on, up to 120 s from the ask, unless a window of another process shows a new tray took
   the mutex (`LEAVING_WAIT_MS`); it looks for a holder's window every 250 ms for up to 120 s, not 10 s. A GitHub tray
   that yields watches up to 30 s for the Store tray, then runs itself (`STORE_START_WAIT_MS`). The notice's click asks
-  Yes or No first. Read in `handover.rs` on 2026-11-27 (`docs/tasks/p9-docs.md`); the real timings are still not
-  verified.
+  Yes or No first. Read in `handover.rs` on 2026-11-27; the real timings are still not verified.
 
 ### Two builds on one PC: the sign-in start and the Store CLI (2026-11-23)
 
@@ -4365,6 +4364,25 @@ which starts the command). Nothing here ran inside a package; the packaged run i
   policy 0x2; a packaged default app (Windows Notepad here) runs in its own package. `diagnostics` asks the shell to
   show the file (`SHOpenFolderAndSelectItems`); that the running Explorer opens the window in its own process, so no
   process of the package starts it, is inference too.
+
+### Hold files with two builds: which folder a script picks (2026-11-27)
+
+Checked 2026-11-27 for `docs/hold-files.md` on the test laptop (build 26300), from an
+elevated agent shell; the Store build was not installed.
+
+- **`Get-AppxPackage -Name <identity name>` answers in both shells.** In Windows PowerShell 5.1.26100.9818 and
+  PowerShell 7.7.0, `Get-AppxPackage -Name Microsoft.WindowsTerminal` returned the package
+  (`Microsoft.WindowsTerminal_8wekyb3d8bbwe`), and `Get-AppxPackage -Name Haik.Wakeshot` returned nothing (count 0).
+  **Verified.** From an unelevated shell: **not verified**.
+- **The examples' folder pick works.** The lines of the PowerShell example (run with `-File` in both shells) and of
+  the cmd example (`powershell ... { exit 2 }`, then `if errorlevel 2`) gave the GitHub folder for `Haik.Wakeshot` and
+  the Store folder when a stand-in name of an installed package (`Microsoft.WindowsTerminal`) took its place. A
+  PowerShell command that fails (an unknown command) exits 1, so the cmd example keeps the GitHub folder then.
+  **Verified** with scratch copies that only print the folder; no hold file was written.
+- **Every installed package here has its `Packages\<family>` folder.** Of 74 packages that are neither frameworks nor
+  system packages, none lacked `%LOCALAPPDATA%\Packages\<family>`. Whether Windows makes the folder at install or at
+  the first launch: **not verified**, so the doc's rule asks Windows whether the package is installed rather than
+  testing the folder.
 
 ### Microsoft Store build: rules, account, updates (2026-11-21)
 

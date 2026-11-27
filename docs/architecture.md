@@ -28,7 +28,7 @@ One Cargo workspace, edition 2024.
 |---|---|---|---|
 | `wakeshot-core` | lib | events, state, policies, holds, settings ownership, file formats, source parsers, view models | `serde`, `serde_json` |
 | `wakeshot-windows` | lib | every Windows call: power requests and settings, OS events, processes, folder watch, files and registry, tray, notices, sounds | `wakeshot-core`, `windows`, `serde_json` (the IO thread reads and writes the files) |
-| `wakeshot-tray` | bin `wakeshot-tray.exe`, GUI subsystem | the mode dispatch (`main`, `mode`), guard mode (`guard`), restore mode (`restore`), the Velopack wiring (`velo`, the only file that names `velopack`), and the tray-mode call into `wakeshot_windows::app::tray_mode::run`; no wiring logic | both libs, `windows`, `velopack` |
+| `wakeshot-tray` | bin `wakeshot-tray.exe`, GUI subsystem | the mode dispatch (`main`, `mode`), guard mode (`guard`), restore mode (`restore`), the Velopack wiring (`velo`, the only file that names `velopack`, built only in the `github` flavor), the restart registration (`restart`, built only in the `store` flavor), and the tray-mode call into `wakeshot_windows::app::tray_mode::run`; no wiring logic | both libs, `windows`; `velopack` only with the `github` feature |
 | `wakeshot-cli` | bin `wakeshot.exe`, console | the `wakeshot` command: the dispatch (`main`, `command`), argument parsing (`args`), one file per command (`run`, `keep_awake`, `automatic`, `status`, `restore`, `open_log`, `diagnostics`, and `hook`, which agents' hooks run and the help does not show) | both libs, `windows` |
 
 The bins call Windows only through `wakeshot-windows`. Both libs have a `test-support` feature with the fakes; only
@@ -41,6 +41,21 @@ with two bins, because their dependencies differ: only the tray takes `velopack`
 every dependency. Resources are not the reason: `embed-resource`'s `compile_for` can embed a different `.rc` file in
 each bin of one package (docs.rs). Change it to one package if the two dependency
 lists end up the same. macOS and Linux later add an adapter crate next to `wakeshot-windows`; the core does not change.
+
+Two builds, from one codebase: the GitHub build (Velopack Setup, from GitHub Releases and winget) and the Microsoft
+Store build (an MSIX bundle the Store installs and updates). What differs is set in two ways:
+
+| Part | How it is chosen |
+|---|---|
+| Velopack (the updater, its hooks, the explicit app id); the restart registration | at build time: the tray's cargo feature `github` (the default) links `velopack` and builds `velo.rs`; `store` (`--no-default-features --features store`) links no updater and builds `restart.rs` instead. `main.rs` stops a build with both features or with neither (`compile_error!`), so never `--all-features` |
+| Data and journal folders, Run and RunOnce values, the tray icon's GUID, the handover role, starts outside the package, the guard's give-up | at run time, by the package identity the process has: `package::Flavor::detect()` (`GetCurrentPackageFamilyName`; 15700, `APPMODEL_ERROR_NO_PACKAGE`, is the GitHub flavor; any package identity is the Store flavor, so a sideloaded test package acts the same) |
+
+The feature keeps the updater out of the Store exe, so a Store reviewer finds none, and that exe is smaller (x64
+release: 1,643,520 bytes against 3,224,576; research "The tray's Store flavor: features, tree, size and restart
+errors"). The libs have no flavor feature: a lib feature would unify into both bins of a workspace build, so
+`wakeshot-windows` follows the identity and its tests pass a `Flavor` value. A Store-feature exe run from `target\` has
+no identity and behaves like a GitHub build without updates. The CLI has no feature: it never links Velopack, and its
+Store behavior follows the identity too. Change it when a third flavor comes or a path must differ at build time.
 
 ### Modules
 
@@ -78,16 +93,18 @@ lists end up the same. macOS and Linux later add an adapter crate next to `wakes
 | `io_queue` | `IoQueue`: the IO thread's commands in order; `push_front` and the end-of-session rule (section 4) |
 | `session` | session notifications, `lock()`; real and dry run |
 | `recovery` | guard mode, restore mode, the tray's guard control |
-| `process` | trait `Liveness` (`check`, `start_of_pid`, `list`) with `SystemLiveness` and `FakeLiveness`; `liveness(ProcessRef) -> Alive` (types from the core), `ProcessHandle`, exit waits (`ExitWait`), the system process list with each process's parent, spawns outside the tray's tree (`spawn_outside_tree`); for the `hook` command `image_path`, `command_line_contains` (searched and dropped inside), `current_above_medium`, `harden_dll_search` |
+| `process` | trait `Liveness` (`check`, `start_of_pid`, `list`) with `SystemLiveness` and `FakeLiveness`; `liveness(ProcessRef) -> Alive` (types from the core), `ProcessHandle`, exit waits (`ExitWait`), the system process list with each process's parent, spawns outside the tray's tree (`spawn_outside_tree`); starts outside the package: `spawn_outside_package` (same console, desktop app policy 0x1 in the Store flavor) and `start_outside_package` (Explorer's `ShellExecute` in the Store flavor, a plain start otherwise); for the `hook` command `image_path`, `command_line_contains` (searched and dropped inside), `current_above_medium`, `harden_dll_search` |
+| `package` | `Flavor { Github, Store { family, full_name } }` and `Flavor::detect()`, `STORE_FAMILY` (`Haik.Wakeshot_ys8fx5e73rvh0`), `local_state` and `family_local_state` (`%LocalAppData%\Packages\<family>\LocalState`), `family_registered` (`GetPackagesByPackageFamily`), `process_family` (another process's family), `register_restart` and `RESTARTED_ARG` |
+| `handover` | the rules for both builds on one PC (section 4, "Two builds on one PC"): `Role`, `Start`, the quit request (`take_from_github_tray`), the GitHub yield (`github_yields`, `Yield`, `watch_store_start`), `github_installed`, `remove_github`, `first_run_config`, `github_tray_runs` for the Store CLI |
 | `watch` | `dir` (folder notices), `read` (whole reads, tails, finds, names), `data` (holds, config, restore request), `agents` (sources and their liveness), `thread` |
 | `lockowner`, `localtime`, `child`, `shell` | which process holds a file open (Restart Manager); `SystemZone` for cron times; `wakeshot run`'s child and Ctrl+C handler; open a file or `ms-settings:` URI with the default app |
-| `store` | `DataDir` and `DataFile` (data folder paths), `local_app_data`, `write_atomic` (temp files `CREATE_NEW`, `temp_target` names their shape), `read_whole`, `remove`, `Names` and `NamedMutex` (the three mutexes), `AutoStart` (Run and RunOnce values) |
+| `store` | `DataDir` and `DataFile` (the data folder and the journal's folder, which the Store build keeps apart; section 6), `local_app_data`, `write_atomic` (temp files `CREATE_NEW`, `temp_target` and `temp_pid` read their shape), `read_whole`, `remove`, `Names` and `NamedMutex` (the three mutexes), `AutoStart` (Run and RunOnce values; off in the Store flavor, where it writes, reads and removes nothing) |
 | `sink` | trait `EventSink`, how off-loop threads post events to the loop; `FakeEventSink`. The real sink is `app::window::WindowSink` |
-| `tray` | `Anchor`, `IconIdentity`, trait `MenuView`; `icon` (`TrayIcon`, its own hidden window), `menu` (`OwnerDrawnMenu`), `menu_paint`, `theme`, `art` (icon art as code) |
+| `tray` | `Anchor`, `IconIdentity`, trait `MenuView`; `icon` (`TrayIcon`, its own hidden window; `IconKind` and its fixed GUID per build), `menu` (`OwnerDrawnMenu`), `menu_paint`, `theme`, `art` (icon art as code) |
 | `notify`, `sound`, `log` | trait `Notifier` with `BalloonNotifier`; trait `SoundPlayer` with the WASAPI player; trait `Log` with `LogWriter` and `MemoryLog`, `log_files` (every log file, oldest first) |
 | `diagnostics` | `machine_facts` (the start header's facts), `Redact`, `write_bundle` and `desktop` for `wakeshot diagnostics` (section 8, "Log") |
-| `install`, `hooks`, `update` | the CLI folder in the user Path (the Run value is `store::AutoStart`'s); what each Velopack hook does (`HookEnv`); update check, download and apply (`UpdateFeed`) |
-| `app` | the tray mode's wiring: `window` (the loop's hidden top-level window, the pump, its one timer, `WindowSink`), `dispatch` (`Dispatcher`: the core in the loop, the runner for each command, the tick, end of session, quit), `io_thread` (the IO thread loop over `IoQueue`), `startup` (startup steps 3 to 7 and `Started`), `tray_mode` (the composition root) |
+| `install`, `hooks`, `update` | the CLI folder in the user Path (the Run value is `store::AutoStart`'s); what each Velopack hook does (`HookEnv`; `SIGNIN_ARG`, the Run value's `--signin`); update check, download and apply (`UpdateFeed`). The GitHub build only: without Velopack no hook runs and no update is checked |
+| `app` | the tray mode's wiring: `window` (the loop's hidden top-level window, the pump, its one timer, `WindowSink`), `dispatch` (`Dispatcher`: the core in the loop, the runner for each command, the tick, end of session, quit), `io_thread` (the IO thread loop over `IoQueue`), `startup` (startup steps 3 to 7, `Started`, and the real forms of the quit request and the watch after a yield), `tray_mode` (the composition root) |
 | `testing` | the fakes in one place (re-exports) and `FakeMenuView` (test-support) |
 
 ### Boundary traits
@@ -225,6 +242,9 @@ pub enum Event {
                                                 // start, after Started; the core sends Notify(Updated)
     HooksAdded { agent: &'static str },         // the tray added its hook folder to this agent (section 12); the
                                                 // core sends Notify(HooksAdded) for each
+    OtherCopy,                                  // the Store build found the GitHub build installed; at most once,
+                                                // at start, after Updated; the core sends Notify(OtherCopy) once
+                                                // per run (section 4, "Two builds on one PC")
     Done(Outcome),                              // result of a command
 }
 
@@ -322,8 +342,10 @@ pub enum ApplyError {
 (settings blocked or a failed apply), `CannotHold`, `RestoreFailed`, `HibernateFailed`, `LockFailed`, `ClosedLidReport {
 ran_ms, held_by }`, `UpdateWakeshot { agent }`, `JournalLost { reset, failed }` (a lost journal's reset set these keys
 to Windows defaults, or a call of it failed), `IdleLocked` (Keep screen on locked the PC), `Updated { version }`
-(Wakeshot updated itself), `HooksAdded { agent }` (Wakeshot added its hook folder to an agent, quiet; section 12).
-`text::notice` words each one. A notice raised while the session is locked or another session has the PC's screen waits,
+(Wakeshot updated itself), `HooksAdded { agent }` (Wakeshot added its hook folder to an agent, quiet; section 12),
+`OtherCopy` (the Store build found the GitHub build installed and offers to remove it). `text::notice` words each one;
+its `NoticeClick` says what a click on the balloon does: `Nothing`, `OpenTaskbarSettings` (`FirstRun`), `OpenLog`, or
+`RemoveOtherCopy` (`OtherCopy`: the GitHub build's uninstaller, after a Yes; section 4, "Two builds on one PC"). A notice raised while the session is locked or another session has the PC's screen waits,
 and the waiting ones go out in order once the session is unlocked and on the console again: a balloon shown to nobody is
 lost. The same notice twice in one absence waits once. Sounds never wait.
 
@@ -572,7 +594,7 @@ Every decision in `product.md`, by section, and where the design carries it out.
 | # | Decision | Where |
 |---|---|---|
 | 0 | The user always understands what happens: the icon shows the state; a notice or a sound explains every action Wakeshot takes on its own | the routine start and end of a hold show in the icon and tooltip only; every user change, `Lock`, `Hibernate`, step back and failed restore comes with a `Notify` or `Play`; a property test checks it |
-| 1 | Windows 11 only, x64 and ARM64, English only | section 10 targets; strings only in `text`, no translation layer |
+| 1 | Windows 11 only, x64 and ARM64, English only | section 10 targets; strings only in `text`, no translation layer; the Store package needs Windows 11 24H2 or later (`MinVersion` 10.0.26100.0, section 6, "The Store build's package") |
 | 2 | Rust with windows-rs | section 11 |
 | 3 | Core has no OS code | section 1; CI tests the core on Linux |
 | 4 | Claude Code from status files and transcripts; listed fields only; no hooks | section 7 |
@@ -599,10 +621,10 @@ Every decision in `product.md`, by section, and where the design carries it out.
 | 25 | Restore only what is still ours | section 5 ownership and restore routine, in the core's `ownership` |
 | 26 | The user's latest change wins; "Restore my power settings" counts as one | `UserChanged` from the IO thread (`ownership::check`); 10 s read; `released` by key, on every plan |
 | 27 | Follow a plan switch | section 5 |
-| 28 | Restore on work end, quit, sign-out, next start, uninstall, crash or kill; the crash gap accepted | sections 4, 5 (guard, RunOnce, gap left), 6 (hooks) |
+| 28 | Restore on work end, quit, sign-out, next start, uninstall, crash or kill; the crash gap accepted | sections 4, 5 (guard, RunOnce, gap left), 6 (hooks); the Store build: removal's end-of-session messages, the guard, the next start, no RunOnce (section 5, "Gap left") |
 | 29 | Policy blocks writes: requests only, tell the user | section 8 |
 | 30 | No window; the menu covers the CLI except `run` and `diagnostics` | section 4; CLI commands in `product.md` |
-| 31 | Automatic: on by default, survives restart, starts at login | `config.json`; Run value |
+| 31 | Automatic: on by default, survives restart, starts at login | `config.json`; Run value (GitHub build), startup task (Store build) |
 | 32 | Keep awake times, Until I turn it off, Keep screen on; ends at sign-out or restart | Keep awake hold carries the tray's pid |
 | 33 | Menu sketch | `MenuModel`; the words in `text` |
 | 34 | Icon states holding, idle, off; crisp; light, dark, high contrast; menu follows the theme | `IconState`; `tray`; `MenuView` |
@@ -613,9 +635,9 @@ Every decision in `product.md`, by section, and where the design carries it out.
 | 39 | No Pause, no icon style, no efficiency mode, nothing that touches other apps | not in `MenuModel` |
 | 40 | No telemetry; the log stays on the PC | section 8 |
 | 41 | Public repo, MIT; README; a GitHub Pages page | `README.md`, `site/`. The README must say: the crash gap and every path into it (section 5, "Gap left"), one signed-in user per PC, that `winget upgrade` kills `wakeshot run`, and a credit line for each port from a rival |
-| 42 | Velopack per user; updates only when idle; hooks restore; `run` wrapper may die on `winget upgrade` | section 6 hooks; run hold follows the child |
-| 43 | winget first, scoop later, Store only if uninstall is safe | `packaging/winget/`; the winget job of `release.yml` (section 10) |
-| 44 | v1 unsigned; SignPath later | `release.yml` has no signing step yet |
+| 42 | Velopack per user; updates only when idle; hooks restore; `run` wrapper may die on `winget upgrade` | section 6 hooks; run hold follows the child. The Store build has no Velopack: the Store updates it, at the next start (section 6, "The Store build's package") |
+| 43 | winget first, scoop later; the Microsoft Store as well, since removal lets the tray restore | `packaging/winget/`; the winget job of `release.yml`; `packaging/msix/`, the `bundle` and `store` jobs (section 10) |
+| 44 | v1 unsigned; SignPath later | `release.yml` has no signing step yet; the Store signs the Store package |
 
 ## 4. Processes and threads
 
@@ -623,10 +645,10 @@ Every decision in `product.md`, by section, and where the design carries it out.
 
 | Process | Started by | Lives | Job |
 |---|---|---|---|
-| Tray: `wakeshot-tray.exe` | Run value at sign-in; Start menu; restore mode or guard after a failed restore | the user session | everything |
-| Guard: `wakeshot-tray.exe --guard <pid> <start> <stop event>` | the tray, before its first settings write, outside the tray's process tree (section 5) | while settings are overridden; the tray starts a new one if it ends | wait on the tray; restore if it dies |
-| Restore: `wakeshot-tray.exe --restore` | RunOnce at the next sign-in (the Velopack hooks run the restore routine in their own process, section 6) | seconds; up to 2 minutes when the restore fails | restore if a journal exists and its owner is dead |
-| CLI: `wakeshot.exe` | the user | one command | run, Keep awake, Automatic, status, restore, open log, diagnostics |
+| Tray: `wakeshot-tray.exe` | GitHub build: the Run value at sign-in (`--signin`), Start menu, Velopack after an update, restore mode or guard after a failed restore. Store build: the startup task at sign-in, Start menu, a GitHub tray that hands over ("Two builds on one PC" below), Windows after it closed the app for an update (`--restarted`), the guard after a failed restore while the package is installed | the user session | everything |
+| Guard: `wakeshot-tray.exe --guard <pid> <start> <stop event> [<data folder> <journal folder>]` | the tray, before its first settings write, outside the tray's process tree (section 5); the tray passes its two folders, so the guard restores the journal the tray wrote | while settings are overridden; the tray starts a new one if it ends | wait on the tray; restore if it dies |
+| Restore: `wakeshot-tray.exe --restore` | GitHub build only: RunOnce at the next sign-in (the Velopack hooks run the restore routine in their own process, section 6). The Store build sets no RunOnce, so nothing starts this mode there | seconds; up to 2 minutes when the restore fails | restore if a journal exists and its owner is dead |
+| CLI: `wakeshot.exe` | the user; in the Store build through the app execution alias `wakeshot.exe` | one command | run, Keep awake, Automatic, status, restore, open log, diagnostics |
 
 - One tray per session: mutex `Local\Wakeshot.Tray`. One settings owner per machine, because power plans are
   machine-wide: mutex `Global\Wakeshot.Settings`. A tray that cannot take it (another session owns it, or the open is
@@ -636,6 +658,10 @@ Every decision in `product.md`, by section, and where the design carries it out.
   across users: not tested (no second account). The owner also applies only while its session is on the console;
   under fast user switching it restores and holds requests only (episode flow). Two users on one PC: v1 assumes one
   signed-in user at a time.
+- The three mutexes are shared by both builds: a full-trust packaged app makes its named objects in the global
+  namespace, not in a package-only one (Microsoft, "Sharing named objects"; seen both ways between a packaged and an
+  unpackaged process, research "MSIX: children, named objects, LocalState and reset"). So with both installed there is
+  still one tray per session and one settings owner per PC; "Two builds on one PC" below says which tray it is.
 - Every apply and every restore, in any process, runs under mutex `Local\Wakeshot.Journal`, so two processes never
   change the journal or the plan at the same time (tray and RunOnce restore at sign-in, the CLI, the hooks). A wait
   that returns `WAIT_ABANDONED` (a process ended while holding it) counts as taken: Microsoft grants ownership to the
@@ -643,7 +669,7 @@ Every decision in `product.md`, by section, and where the design carries it out.
   (an admin `wakeshot restore`) open and wait on each other's lock, both ways: tested with the same call on probe
   names, not with the Rust exes (research "Real checks of the power layer on the test laptop").
 
-How they talk: files only. No pipes, no sockets.
+How they talk: files, and one window message between the two builds' trays. No pipes, no sockets.
 
 | From, to | Through |
 |---|---|
@@ -651,6 +677,7 @@ How they talk: files only. No pipes, no sockets.
 | Tray to CLI | `state.json` |
 | `wakeshot restore` | A journal whose owner (pid and start time, not `state.json`) is alive: write `restore-request.json`; the tray runs the same path as the menu item on its IO thread and deletes the file; the CLI waits up to 5 s for the file to go, then prints the result from `state.json`. Owner dead: the CLI runs the whole restore routine itself. No journal: "nothing to restore" |
 | Tray and guard | the tray's process handle and the guard's (each waits on the other); the guard's own stop event; the journal |
+| Store tray to GitHub tray | `WM_CLOSE` to its loop window, the quit request ("Two builds on one PC" below) |
 
 ### Tray threads
 
@@ -686,11 +713,22 @@ How they talk: files only. No pipes, no sockets.
 
 ### Tray startup
 
-1. `VelopackApp::build().run()` first; it exits for a hook.
-2. Mode from the arguments: tray, `--guard`, `--restore`, `--dry-run`.
-3. `--dry-run` uses its own data folder (`%LocalAppData%\Wakeshot\dry-run`), mutex names ending in `.DryRun` and
-   `DryRunPower`. It never loads, writes or deletes the real journal, and never touches Run or RunOnce.
-4. Take `Local\Wakeshot.Tray`; if another tray has it, exit 0.
+1. GitHub build: `VelopackApp::build().run()` first; it exits for a hook. The Store build has no Velopack.
+2. Mode from the arguments: tray (no argument; `--signin`, which the GitHub build's Run value passes at sign-in; or
+   `--restarted`, which Windows passes when it starts the Store build again), `--guard`, `--restore`, `--dry-run`.
+   Each but `--guard` stands alone. Both flavors take `--signin` and `--restarted`; only the GitHub yield reads
+   `--signin` ("Two builds on one PC"). The Store build then registers its restart, for tray mode only (`restart.rs`):
+   `RegisterApplicationRestart("--restarted", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT)`, so if
+   anything closes the app for an update, Windows starts it again (only after 60 s of run time; seen with a forced
+   update in a test package, research "MSIX: startup task, alias, deferred updates, restart, bundle and tray icon").
+   Crash and hang restarts stay off, as in the GitHub build; the startup task covers a reboot. A failed registration
+   is one warning in the log, before the start line.
+3. The data folders of the build that runs (section 6). `--dry-run` uses its own data folder (`dry-run` under each of
+   the build's folders: `%LocalAppData%\Wakeshot\dry-run` in the GitHub build), mutex names ending in `.DryRun` and
+   `DryRunPower`. It never loads, writes or deletes the real journal, never touches Run or RunOnce, and has no
+   handover role.
+4. Take `Local\Wakeshot.Tray`; if another tray has it, exit 0. The Store build first asks a GitHub tray that holds it
+   to quit, and takes it after that tray let go ("Two builds on one PC").
 5. Panic hook: log, then `std::process::abort()`, in every build profile. `panic = "abort"` is set only for release;
    dev and test builds unwind, and a panic that ends only the IO thread would leave the tray alive with nothing
    restoring. The hook runs before any unwinding (Rust, `std::panic::set_hook`). Only the tray's `main` sets it, so
@@ -702,11 +740,16 @@ How they talk: files only. No pipes, no sockets.
    unread, `Started` carries `journal_unread`, and the core retries it on each tick as a leftover restore, for two
    minutes, then resets it as a lost journal (section 3, "A journal that cannot be read"; `app/startup.rs`). A tray
    that writes the journal makes itself the owner and keeps the entries already in it (section 5, Apply step 3).
-7. Try `Global\Wakeshot.Settings`.
-8. Window, icon (retry until the taskbar exists; re-add on `TaskbarCreated`, tested), notifications, watchers, first
-   reads, then `Started`, then `Session(Locked)` when the session was locked at start, then `JournalCorrupt` when a
-   corrupt journal was set aside at start or left by another process (the core resets it as a lost journal), then
-   `Updated` when Velopack restarted the tray. After Quit: the IO
+   Right after it, before step 7, a GitHub tray that finds the Store package installed may hand over and exit, so it
+   leaves no settings owner and no icon behind ("Two builds on one PC").
+7. Try `Global\Wakeshot.Settings`. Read `config.json`; the Store build's first run (no `config.json` of its own)
+   copies Automatic from the GitHub build's `%LocalAppData%\Wakeshot\config.json` when that reads as version 1, read
+   only.
+8. Window, icon (retry until the taskbar exists; re-add on `TaskbarCreated`, tested; its GUID per build, section 5),
+   notifications (one banner at a time, section 5), watchers, first reads, then `Started`, then `Session(Locked)` when
+   the session was locked at start, then `JournalCorrupt` when a corrupt journal was set aside at start or left by
+   another process (the core resets it as a lost journal), then `Updated` when Velopack restarted the tray, then
+   `OtherCopy` when the Store build finds the GitHub build installed. After Quit: the IO
    thread runs what is queued (up to 10 s), the update and watch threads stop, the icon and the requests go, the
    mutexes are released.
 
@@ -724,6 +767,61 @@ pid and start time are not alive. `diagnostics [folder]` writes the bug report b
 folder or the Desktop and shows it in Explorer. `hook <agent> <event>` is what agents' hooks run (section 12), not in
 the help: whatever follows `hook`, it never gives the help or exit 2 (Cursor's block code), and it always prints `{}`
 and exits 0.
+
+The Store build's `wakeshot` is the package's second app (`Cli`, hidden from Start) reached through the app execution
+alias `wakeshot.exe`, so it runs with the package identity and uses the Store folders (section 6). `wakeshot run`
+there takes two hops, so the command runs outside the package, with no identity and real writes to HKCU and
+AppData. A plain child of the alias process already ran outside in a test package, except when the alias process
+itself was started with desktop app policy 0x2; two hops got out in every case (research "MSIX: children, named
+objects, LocalState and reset"). So the first process checks the line, opens its folders and log, then starts its own
+exe as `--run-helper <pid>:<start> <data folder> <journal folder> -- <command>` through
+`process::spawn_outside_package` (desktop app policy 0x1, the same console, only the three standard handles
+inherited), turns its own Ctrl+C off only after that start, waits, and exits with the helper's whole code. The helper
+runs the steps above unchanged, into the folders on its line, so the hold file names the command's own pid. It logs
+one warning when the command has a package identity after all, or its package cannot be read. `--run-helper` is not
+in the help: unless it is the first argument, in exactly that shape, and the pid and start time name this process's
+parent in the system process list, it gets the usual unknown-option error and exit 2 (a list that cannot be read lets
+it run, since a refusal would leave the command unrun). If the helper does not start, the first process logs a
+warning and runs the command itself; a lost helper gives 125. The GitHub build runs `run` in its one process (a
+debug-only `WAKESHOT_TEST_TWO_HOPS` makes a test exe take the two hops). From `wakeshot-cli/src/run.rs`; research
+"`wakeshot run` in two hops: the CLI side".
+
+In the Store build, when its own tray is not running but this session's tray window belongs to a process that is not a
+Store tray, `status`, `keep-awake` and `run` say that Wakeshot from GitHub is running and to open Wakeshot from Start;
+`run` still runs the command. That happens between a Store install and the Store tray's first start: the alias already
+makes `wakeshot` the Store CLI, while the GitHub tray reads only its own folder (`handover::github_tray_runs`). A read
+that fails counts as no GitHub tray.
+
+### Two builds on one PC
+
+Both builds can be installed at once (two Start entries named Wakeshot). The mutexes are shared (above), so one tray
+runs per session; the Store build wins, since Microsoft signs and updates it. `handover::Role`: the Store build's tray
+is `Store`; a GitHub build's tray, or any exe run from `target\`, is `Github`; a dry run, and a GitHub tray that took
+the mutex back, has none. Each build owns its own journal: the Store build never reads or writes the GitHub one, and
+only Automatic is copied, once.
+
+| Moment | What happens |
+|---|---|
+| The Store tray starts while a GitHub tray (any version) holds the tray mutex | It finds this session's loop window (class `Wakeshot.Loop`) and its process. A process that is not a Store tray (no package identity, or another app's) is asked to quit with `WM_CLOSE`, which every version takes as Quit from the menu: restore, guard stopped. The Store tray waits 20 s for the mutex; then, unless a window of another process shows that a new tray took the mutex, it waits on, up to 120 s from the ask, and starts as soon as the mutex comes free. Still held then (a hung tray): it exits 0 with a warning. A holder with no window yet (both builds start at sign-in) is looked for every 250 ms for up to 120 s, with the mutex tried each time. A Store tray of its own or the Store's family, a window or process that does not read, or a failed post (an elevated GitHub tray): nothing is asked, and this tray exits 0. It goes on only with the mutex in hand, so never two trays run |
+| The Store tray starts while the GitHub build is installed | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\HaikAsatryan.Wakeshot` has an `UninstallString` (a packaged app reads the real HKCU where it has no private copy). `Event::OtherCopy` at start, so the notice "Two copies of Wakeshot" once per run. A value that does not read counts as not installed |
+| The user clicks that notice | A Yes/No question, No the default. Only Yes runs the key's command, read again then, with Velopack's `--silent` added, through Explorer (`process::start_outside_package`), so the uninstaller runs outside the package and its hooks write the real HKCU and AppData: the GitHub journal restored; Run, RunOnce, Path, the notice key and the StartupApproved value removed; `%LocalAppData%\Wakeshot` deleted. None of that is the Store build's. A command that cannot start opens Settings > Apps > Installed apps instead; an Explorer time-out does nothing more, since it may still start. The log never names the command: its path holds the user name |
+| The Store tray's first run | Automatic from the GitHub build's `config.json` (step 7) |
+| A GitHub tray starts while the Store package is installed (`GetPackagesByPackageFamily`) | Right after its startup restore, and only when that restore left no work (no entries kept, no journal that did not read, no damaged journal waiting for the core's reset), it lets the tray mutex go and opens the Store app (`explorer.exe shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App`), then watches up to 30 s for a loop window of a Store tray. None comes (an app that needs repair, is blocked by policy or fails at start): it takes the mutex back and runs, with no second handover in that run. The mutex held by another by then: it exits. With work left it runs, finishes it on its tick, and hands over at a later start. A failed package query counts as not installed |
+| The same at sign-in (`--signin`), once the Store tray has run before | It exits after its startup restore and opens nothing, so the Store build's startup task alone decides, and the user's switch for it in Settings > Apps > Startup wins. "Has run before": the Store package's `LocalState\state.json` exists; only a running Store tray writes it. Before that first Store start the task is not on yet, so it opens the Store app as at any other start |
+| The Store CLI, its own tray not running, a GitHub tray running | the line under "CLI" above |
+
+Versions before 1.0.0 do not know the Store build: such a tray takes the mutex as usual (taken: exit 0), and the Store
+tray asks it to quit as above. Its Run value has no `--signin` until the 1.0.0 update rewrites it (section 6).
+
+On a move from one build to the other, each tray restores its own values when it quits, and the GitHub uninstaller
+restores the GitHub journal again. Keep awake ends with the tray that held it (its hold names that tray). Start at
+sign-in moves from the Run value to the startup task, which Windows turns on at the Store app's first start. The
+pinned icon starts fresh, since each build has its own icon GUID (section 5); the first-run notice offers to pin it.
+
+Not tested with both builds installed on one PC: how long a real GitHub tray takes from `WM_CLOSE` to letting the
+mutex go; that the Store app opened by a GitHub tray starts the Store tray, and that such a first start turns the
+startup task on; an elevated GitHub tray. Research "Two builds on one PC: the handover in the tray" and "Two builds on
+one PC: the sign-in start and the Store CLI".
 
 ## 5. Windows layer
 
@@ -912,6 +1010,17 @@ Guard:
 - No hang check (change it when a tray hang shows up in a test or a report).
 - Velopack kills the guard with the tray on update, uninstall and Setup.exe over an install; the hooks restore
   (section 6).
+- The tray passes its data and journal folders on the guard's command line (full paths), and the guard restores the
+  journal there, whatever its own identity says; a guard started by an older tray, with three arguments, uses its own
+  folders (`recovery::guard_data_dir`).
+- Store build: removal and a Store reset end the package's processes but not a process started with Explorer as its
+  parent, so the guard lives on, still with package identity, and its power writes still work (both seen in a test
+  package; research "MSIX: removal and update while the app runs"). Its log is in LocalState, which removal deletes,
+  so a guard after removal logs into nothing. One rule is new, for the give-up after 2 minutes of failed restores:
+  before it starts a tray it reads `GetPackagesByPackageFamily` twice, 5 s apart (`PACKAGE_RECHECK_MS`; a Store reset
+  read 0 for about 0.4 s while the package stayed), and only when both say the package is gone it starts no tray (that
+  would run a removed package), logs an error, keeps the journal and exits. A read that fails counts as installed.
+  Store policy 10.2.7's "exits after its restore" holds: a guard already exits after its restore or its stop event.
 
 Logon restore: while anything is owned, `HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce` value `WakeshotRestore`
 runs `wakeshot-tray.exe --restore` at the next sign-in, also with start at login off. Windows deletes the value before
@@ -929,6 +1038,15 @@ on this tray). Picked over a logon task: one value, no task XML. Tested (researc
 lid, sign-out and RunOnce"): restore mode's start from RunOnce, its journal read, its owner check, and its restore of a
 gone owner's journal at sign-in (checklist 5, one sign-in, 2026-11-04). Shown only by tests: a hold that starts before
 its sign-in's RunOnce pass gets the value back at its next plan read.
+
+The Store build has no RunOnce value: a packaged app's HKCU writes go to its private hive, which Explorer never runs
+(seen in a test package, research "MSIX: removal and update while the app runs"), so `store::AutoStart` is off there
+and writes, reads and removes nothing. A leftover journal is restored by the tray's own startup restore (startup step
+6) at its next start (the startup task at sign-in, while the user's switch for it is on), by the guard while it
+lives, or by a reinstall. Removal and a Store reset send every top-level window `WM_QUERYENDSESSION` with
+`ENDSESSION_CLOSEAPP`, then `WM_ENDSESSION` and `WM_CLOSE`, and end what is left after about 30 s (seen in a test
+package), so the tray runs its end-of-session restore (section 4, "Tray threads") and the guard follows. With the real
+Store package: not tested yet.
 
 Gap left. In these cases nothing restores for a while, so the lid action stays Do nothing and battery sleep Never, and
 a closed laptop at the sign-in screen does not sleep (accepted; the README says so). Until the next sign-in:
@@ -964,6 +1082,20 @@ route's 1-minute timeouts too, so a lost journal while they were in force ends a
 (when it cannot be deleted either, each start reports it): reported at each start, it would reset each time, by then
 maybe over values the user set. One left by `wakeshot restore` while a tray ran is reported only at
 that tray's next start; the late reset is kept, since nothing else would ever take back the values that file named.
+
+The Store build's own gap list. With no RunOnce, the cases above that wait "until the next sign-in" wait until the
+tray next starts, which is the next sign-in while the startup task is on; restore mode's cases do not apply. Beyond
+that:
+
+- Start at sign-in off (the user's switch in Settings > Apps > Startup): a leftover waits until the user opens
+  Wakeshot.
+- A removal or a Store reset during a hold whose tray restore and guard restores both fail: the journal stays in
+  `%USERPROFILE%\.wakeshot` (section 6) until a Store reinstall, whose tray restores it; the GitHub build never reads
+  it. After a reset the next tray start restores it too. A guard that gives up after a removal starts no tray.
+- An update: `defer` means an update never closes the app (section 6, "The Store build's package"). If anything does
+  close it, Windows starts it again with `--restarted` once it ran 60 s; that tray restores a leftover at start.
+- A roaming profile could carry `%USERPROFILE%\.wakeshot` to another PC (not tested; the folder exists only while
+  settings are overridden). Change it when a report shows it.
 
 ### Lock and hibernate
 
@@ -1017,7 +1149,12 @@ that tray's next start; the late reset is kept, since nothing else would ever ta
   `WM_DPICHANGED`: the hidden window never got that one when the primary display changed (research, "Tray, menu and
   notifications", "`LoadIconMetric` follows the system DPI"). Icon art for each taskbar mode, high contrast and scale is
   drawn in code (`tray::art`). Pick the glyph from the registry (`SystemUsesLightTheme`), not from cached uxtheme
-  values.
+  values. Each build has its own fixed GUID (`tray::icon::IconKind`): the GitHub build's `Product`, the Store build's
+  `StoreProduct` (`1403db9d-c481-40ca-b03d-dd7c2a70e8b2`). Windows keeps one settings entry per GUID, the pin in it,
+  and in a test package moved that entry to each new exe path through package updates, so the Store build keeps its
+  pin across Store updates; an icon without a GUID got a new entry, and lost its pin, at each update (research "MSIX:
+  startup task, alias, deferred updates, restart, bundle and tray icon"). Learn says a GUID used from a second exe path
+  fails unless both exes are signed by the same company, so the two builds never share one.
 - Menu: the `MenuView` seam (section 2), built fresh on each open. In v1 it opens only from a click on the icon. A menu
   opened by code (a hotkey, a notice click) may not close on an outside click (research, "Menu details"), so any such
   path needs that fix and a check on screen.
@@ -1032,7 +1169,14 @@ that tray's next start; the late reset is kept, since nothing else would ever ta
   database) that Win+N never lists (research, "Screen session of 2026-11-05"). So the uninstall clears no stored
   balloon: it removes the app id key, and Windows' own `Notifications\Settings` key of the id stays (section 6).
   Never count balloon events: `NIN_BALLOONTIMEOUT` came twice in the same millisecond (research, "Balloon"). A
-  successful call never proves the user saw a notice. A balloon click (`NIN_BALLOONUSERCLICK`): not tested. A notice
+  successful call never proves the user saw a notice. A balloon click (`NIN_BALLOONUSERCLICK`): a synthetic click on
+  the banner gave its notice's action about 20 ms later, and a click on the older of two banners gave no click message
+  at all (research "Tray UX: notices", "Click" and "Pair"). So the tray shows one banner at a time
+  (`BalloonNotifier::one_banner_at_a_time`), and each click stays with its own banner: a notice that comes while a
+  banner is up waits until that banner ends (`NIN_BALLOONTIMEOUT`, `NIN_BALLOONHIDE` or its click), or until it has
+  counted as up for 60 s with no such message; a gone message within 500 ms of the show ends nothing (the doubled
+  message above). The Store build's balloons are filed under the package's app id, with no key to write (seen in a
+  test package, whose header showed the exe's name; the real package's header and body: not tested yet). A notice
   the shell refuses is tried once more after 1 s, at once if the icon was added during the call (a refusal seen right
   after a resume, research "Notice retry"); the notifier logs the retry and its outcome. Refused again (the icon is
   not added yet, as at a sign-in before the taskbar exists, or Explorer restarts), it is kept, in order and once
@@ -1046,11 +1190,36 @@ that tray's next start; the late reset is kept, since nothing else would ever ta
 
 ## 6. Files
 
-The data folder is `%LocalAppData%\Wakeshot`, never inside Velopack's install folder
+The GitHub build's data folder is `%LocalAppData%\Wakeshot`, never inside Velopack's install folder
 `%LocalAppData%\HaikAsatryan.Wakeshot` (pack id `HaikAsatryan.Wakeshot`), which Setup.exe over an install deletes
 with no hook (research, "Distribution"). The pack id cannot change after the first release.
 Velopack accepts the dot: pack, install, updates, Setup.exe over an install and uninstall all worked with it (tested,
 research "Velopack checks for Wakeshot", point 1).
+
+The Store build keeps its files apart from the GitHub build's (`store::DataDir`):
+
+| File | GitHub build | Store build | After a Store removal |
+|---|---|---|---|
+| `config.json`, `state.json`, `holds\`, `restore-request.json`, `logs\`, `agents\`, `agent-hooks.json`, `journal.json.corrupt.seen` | `%LocalAppData%\Wakeshot` | the package's LocalState, `%LocalAppData%\Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState` | deleted by Windows |
+| `journal.json`, `journal.json.corrupt` | `%LocalAppData%\Wakeshot` | `%USERPROFILE%\.wakeshot`, a hidden folder | there only if every restore failed; the folder goes when its last file goes |
+| Run value, RunOnce value, Path entry, notice app id key | under HKCU | none: the startup task, the alias and the package's app id (section 6, "The Store build's package") | |
+
+Why: LocalState is a real folder that every process sees the same way (the tray, the guard, the CLI through the
+alias, a user's script, the editor Open log starts): in a test package an unpackaged Medium process made, renamed and
+deleted files there, and the app's `ReadDirectoryChangesW` saw each change (research "MSIX: children, named objects,
+LocalState and reset"). Windows deletes it at removal, so a normal removal leaves nothing (Store policy 10.2.7). The
+journal is the one file that must outlive the package: a guard that restores after removal, a Store reset (which
+empties LocalState) and a reinstall all need it, and a race with the removal's own deletion must never decide whether
+settings come back. A file a packaged app writes in the profile outside AppData is real and stayed through three
+resets and two removals (seen). The journal folder exists only while settings are overridden: the journal clean-up
+deletes it once it is empty, and each journal save hides it again. `.corrupt.seen`, the last copy of a corrupt
+journal's bytes once its notice showed, stays in LocalState, so the profile folder goes with its last journal file;
+after a Store reset that notice can show once more. LocalState's path comes from the documented layout, not from WinRT
+`ApplicationData` (equal in the test package; change it when a Windows build moves LocalState). Every file Wakeshot
+keeps open there (the log above all, which a guard may hold after removal) opens with delete sharing: a file held
+without it kept its LocalState folder after a removal (seen). The two journals are never shared; the
+`Local\Wakeshot.Journal` mutex still serializes both builds. `--dry-run` uses `dry-run` under each folder; a debug
+build's `WAKESHOT_DATA_DIR` holds everything, the journal too.
 
 Every file is UTF-8 JSON with `"version": 1`. A reader takes its own version and older ones. A file with a newer version
 is ignored and logged, and never written over (the tray's menu then changes Automatic for this run only, and `wakeshot
@@ -1128,8 +1297,9 @@ change notice of the db or its `-wal` runs a query at once, and the poll reads o
 changed; those 48 bytes are read with every sharing flag. The queries name only the session and schedule tables
 (section 7).
 
-Registry values Wakeshot writes, all under HKCU, all removed by uninstall: `...\CurrentVersion\Run\Wakeshot` (start at
-login, set by the install hook); `...\CurrentVersion\RunOnce\WakeshotRestore` (only while overriding);
+Registry values the GitHub build writes, all under HKCU, all removed by uninstall (the Store build writes none):
+`...\CurrentVersion\Run\Wakeshot` (start at login, set by the install hook; its data is the quoted tray exe and
+`--signin`, so the tray knows a sign-in start, section 4, "Two builds on one PC"); `...\CurrentVersion\RunOnce\WakeshotRestore` (only while overriding);
 `Software\Classes\AppUserModelId\velopack.HaikAsatryan.Wakeshot` with `DisplayName` "Wakeshot" and `IconUri` naming
 `current\wakeshot-notice.png` (the notice header's name and picture, set by the install and updated hooks). Windows
 itself writes `Control Panel\NotifyIconSettings\<id>` for the icon, a `NotifyIconGeneratedAumid_<id>` key for the
@@ -1151,8 +1321,15 @@ icon and the app id key").
 Velopack hooks (`hooks.rs`): the registry steps come first and the restore last, so a restore that hangs until
 Velopack's kill never leaves a Run value or a Path entry that names a deleted folder. Install (also Setup.exe over an
 install) writes the Run value, adds the CLI folder to the user Path and writes the notice app id key; updated adds the
-Path entry and writes the key (so an update from a version without it gets it), and leaves the Run value, so one the
-user removed stays removed. Both then run the restore routine if a journal exists and its owner is dead. Uninstall
+Path entry and writes the key (so an update from a version without it gets it). Updated rewrites the Run value only
+from the form versions before 1.0.0 wrote, the quoted exe alone (compared without case), to the form with `--signin`;
+a missing value stays missing, so one the user removed stays removed, and any other command stays as it is; a read or
+write that fails leaves the value as it was, with a warning. The user's switch in Settings > Apps > Startup is a value
+of its own under the same name, which keeps its bytes when the Run value's data changes (seen with a throwaway value;
+that the next sign-in then skips the entry: not tested, research "Two builds on one PC: the sign-in start and the
+Store CLI"). A tray exe before 1.0.0 refuses `--signin` and exits 2, so a downgrade that kept the new value would start
+no tray at sign-in; Setup.exe of an older version runs its own install hook, which writes the bare form again (not
+tested). Both then run the restore routine if a journal exists and its owner is dead. Uninstall
 removes the Run value, the RunOnce value, the Path entry, the notice app id key and then the agents' hook folders
 (`HookEnv::remove_agent_hooks`, section 12) first (the files they name are being removed, so RunOnce goes even when the
 restore then fails), and right after the Run value its `Explorer\StartupApproved\Run\Wakeshot` value: Windows writes
@@ -1174,6 +1351,28 @@ itself is new each time, so Run, RunOnce and Path can point at it (tested, resea
 point 3). Accepted (the README says so): `winget upgrade` runs Setup.exe silent, which does not start the app, and a
 hook cannot start it (`research/distribution.md`), so after such an upgrade Wakeshot is off until the next sign-in or a
 manual start.
+
+The Store build's package (`packaging/msix/`): one `.msix` per CPU, packed by `pack-msix.ps1` from
+`AppxManifest.template.xml` with the Store-feature exes, and a bundle of both. Identity `Haik.Wakeshot`, publisher
+`CN=FB1CFE2F-1735-4355-ACAD-29AD439EAEE3`, family `Haik.Wakeshot_ys8fx5e73rvh0`, version `MAJOR.MINOR.PATCH.0` (the
+Store keeps the fourth number). `Windows.Desktop` with `MinVersion` 10.0.26100.0 (Windows 11 24H2) and
+`MaxVersionTested` 10.0.26300.0. Two apps: `App`, the tray (`packagedClassicApp`, `mediumIL`), with the startup task
+`WakeshotStartup` (`Enabled="true"`); and `Cli`, `wakeshot.exe`, hidden from Start (`AppListEntry="none"`), with the
+app execution alias `wakeshot.exe`. The only capability is `runFullTrust`; the language is `en-us`; the logos come
+from `tray::art` (`docs/brand.md`).
+
+- Start at sign-in: Windows keeps no state for the startup task until the tray app's first start, which turns it on
+  with no toast, and it stayed on through updates (seen in a test package). Only the app that declares the task can
+  read it: from the `Cli` app the `StartupTask` calls failed with E_INVALIDARG, so code that reads or changes the task
+  runs in the tray, never in the CLI. The user's switch in Settings > Apps > Startup wins.
+- Updates: `<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>` in `<Properties>`, which needs build 26100, hence
+  the `MinVersion`. While the app ran, a plain and a forced `Add-AppxPackage` both failed with 0x80073D02, and the app
+  got no message; only `-DeferRegistrationWhenPackagesAreInUse` applied the update, at the next start (seen in a test
+  package, research "MSIX: startup task, alias, deferred updates, restart, bundle and tray icon"). So an update waits
+  until Wakeshot next starts (sign-in, restart, or Quit and open), even when nothing holds, and never ends a hold.
+  Which path the Store itself takes: not tested. The Store sends no message for a deferred update, so the tray has no
+  update code; its log says "the Microsoft Store updates Wakeshot" at each start. Change it when users report old
+  versions: then an in-app restart to update while nothing holds.
 
 ## 7. Sources
 
@@ -1380,7 +1579,8 @@ Log:
   arch), the PC (maker, family, model, firmware), sleep (Modern Standby, S3, hibernate, lid, battery), power (AC or
   battery, percent), the active power plan with every value Wakeshot reads (lid actions in words, timeouts in
   seconds, the energy saver threshold), and whether the tray runs elevated (`diagnostics::machine_facts`). Read before
-  the startup restore, so a leftover value shows. The lines after it name each watched agent and its folder.
+  the startup restore, so a leftover value shows. A `Package` line says which build runs: "none (GitHub build)", or
+  the package's full name with "(Store build)". The lines after it name each watched agent and its folder.
 - Logged: each hold start and end with its label; one line per agent session at each start and end of its hold, with
   a short id (a pid as is, any other id as 8 hex digits of its FNV-1a hash, never the id, a prompt, a title or a path)
   and the reason (working, background tasks, a timer due, waiting with Remote Control, idle, waiting for the user, the
@@ -1405,7 +1605,8 @@ Log:
   folder or the Desktop (`FOLDERID_Desktop`), never over a file, and shows it in Explorer
   (`SHOpenFolderAndSelectItems`). It holds the machine facts of the start header, whether the tray runs, the list of
   Wakeshot's files, then each file whole: the data folder's own files (`config.json`, `state.json`, the journal and
-  its set-aside copies, `restore-request.json`, `agent-hooks.json`), `holds\*.json`, `agents\<agent>\*.json` and the
+  its set-aside copies, the journal ones from their own folder in the Store build, `restore-request.json`,
+  `agent-hooks.json`), `holds\*.json`, `agents\<agent>\*.json` and the
   log files, oldest first. Files are found by these names only, and a link or junction in their place is skipped, so
   no other app's file and no prompt can get in. Before it is written, the whole text goes through `Redact`: the
   profile folder becomes `%USERPROFILE%`, any `Users\<name>` path piece and the user name as a whole path segment
@@ -1474,6 +1675,14 @@ named `real_e2e_*`.
   `WAKESHOT_UPDATE_FEED`) and checklist 14, on the active copy `Wakeshot int update`, 125 checks (research
   "Update end to end: a local feed, the wait for holds and Setup over a hold").
 
+A real Wakeshot changes the same settings, so the dev tools look for one first (`store::RealPlaces`, `RealSign`). The
+harness `examples/power_check.rs` refuses every command that changes something while a tray runs, the Store package
+is installed (its startup task, or a GitHub tray that hands over, could start a tray mid-run) or a read fails, and
+all but `cleanup` while a journal of either build (any file in `%USERPROFILE%\.wakeshot` counts) or the RunOnce value
+is there. `packaging/e2e.ps1` refuses while a tray runs, either build is or was installed, or a journal of either
+build exists. A tray run from `target\` is the GitHub flavor, so with the Store package installed it hands over to it
+after its startup restore (section 4, "Two builds on one PC"): run it with `--dry-run`, or remove the package first.
+
 Manual checklist: checks that need a person at the test laptop. Rule for any test that uses a plan copy: Settings and
 the Control Panel write some battery values to the user's real plan even while a copy is active (research), so read
 the real plan before and after, and change nothing by hand during the test.
@@ -1514,13 +1723,27 @@ the real plan before and after, and change nothing by hand during the test.
   /dependents` and fails on `VCRUNTIME`, `MSVCP`, `ucrtbase` or `api-ms-win-crt-*`. CI never sets `RUSTFLAGS`. One
   `ubuntu-latest` job tests `wakeshot-core` alone, which proves it has no OS code, and fails if `cargo tree` for every
   target lists a `windows` crate under it. Read-only token. Actions from `actions/` by major tag; any other action
-  pinned by commit SHA.
+  pinned by commit SHA. The workspace runs check only the tray's default flavor, so each Windows job also checks the
+  Store flavor (`-p wakeshot-tray --no-default-features --features store`): clippy with and without `--all-targets`,
+  a step that fails when that flavor's `cargo tree` lists `velopack`, and its tests. Never `--all-features`: both
+  flavors at once fail to build on purpose (section 2).
 - Releases: `release.yml` on a `v*` tag, or by hand as a dry run (`workflow_dispatch`). It checks the tag
   against `[workspace.package] version`; per CPU it tests, builds, checks the imports as `ci.yml` does, packs with
   `vpk` 1.2.161 (`packaging/pack.ps1`) and runs `packaging/smoke-test.ps1` (silent install, checks, uninstall). One
   upload job (`contents: write`) puts both CPUs in one GitHub release; a version with `-` is a pre-release. The
   winget job runs only for a stable version and when the repository variable `WINGET_SUBMIT` is `true`. How to cut a
   release: `packaging/README.md`.
+- The Store build in `release.yml`: per CPU the build job also builds the Store flavor of both exes into
+  `target/store` (`-p wakeshot-tray -p wakeshot-cli --no-default-features --features wakeshot-tray/store`), checks
+  their imports the same way and keeps them as a run artifact. The `bundle` job packs one `.msix` per CPU with
+  `packaging/msix/pack-msix.ps1` and the bundle of both, kept as the run artifact `store-bundle` for 90 days and never
+  as a release asset: it is unsigned until the Store signs it. The `store` job runs after the GitHub release, for a
+  stable version, and only while the repository variable `STORE_SUBMIT` is `true`: the `msstore` CLI (action
+  `microsoft/microsoft-store-apppublisher`, pinned), telemetry off, signed in with the secrets `STORE_TENANT_ID`,
+  `STORE_SELLER_ID`, `STORE_CLIENT_ID` and `STORE_CLIENT_SECRET`; the bundle goes into a draft submission, the draft
+  is set to go live once it passes certification (`TargetPublishMode` `Immediate`), then submitted and polled.
+  Microsoft requires the first submission by hand in Partner Center; `packaging/store/README.md` has it and the
+  manual fallback.
 
 ## 11. Dependencies
 
@@ -1533,15 +1756,15 @@ Checked 2026-11-03 on crates.io (research, "Crates, runners and Windows APIs rea
 | `serde_json` | 1.0.154 | core, `wakeshot-windows` | file formats and agent files; the IO thread reads and writes the files |
 | `embed-resource` | 3.0.12 | both exes' `build.rs` | manifest, icons, version info |
 | `proptest` | 1.12.0 | core, declared as a dev-dependency | property tests |
-| `velopack` | 1.2.161 | tray only (`velo.rs`), pinned `=1.2.161` in the root `[workspace.dependencies]` (`Cargo.lock` grew from 80 to 181 packages with it, 160 after the `idna_adapter` pin); ARM64 builds need clang for `ring` | installer and updates; 1.3.39-g8d2844f is a pre-release |
-| `idna_adapter` | 1.0.0 | tray only, pinned `=1.0.0` in the root `[workspace.dependencies]`; never named in code | picks the IDNA back end with no Unicode data for velopack's `url`, so the 21 ICU packages leave the build; `url` then rejects non-ASCII host names, and the one URL the tray parses is ASCII (research, "Tray size") |
+| `velopack` | 1.2.161 | the tray's `github` flavor only (`velo.rs`), pinned `=1.2.161` in the root `[workspace.dependencies]` (`Cargo.lock` grew from 80 to 181 packages with it, 160 after the `idna_adapter` pin); ARM64 builds need clang for `ring` | installer and updates; 1.3.39-g8d2844f is a pre-release |
+| `idna_adapter` | 1.0.0 | the tray's `github` flavor only, pinned `=1.0.0` in the root `[workspace.dependencies]`; never named in code | picks the IDNA back end with no Unicode data for velopack's `url`, so the 21 ICU packages leave the build; `url` then rejects non-ASCII host names, and the one URL the tray parses is ASCII (research, "Tray size") |
 | cron next time | none: our own code | core (`sources::cron`) | `sources/cron.rs` copies Claude Code's own scheduler (parser, search, jitter; research "Claude Code cron: parser, search and fire times"), so a due time is the one Claude Code picks; no `croner` or `jiff` |
 | SQLite | none: Windows' own `winsqlite3.dll`, loaded at run time | `wakeshot-windows` (`sqlite.rs`) | OpenCode's `opencode.db`; zero size and no C build, Microsoft documents it for app use and updates it with Windows (`research/opencode-signals.md`). Change it when a supported Windows lacks it or Wakeshot needs more SQLite: then `rusqlite` with `bundled` |
 
 - `windows`: windows-rs moved its smaller crates to 0.100.0 on 2026-09-03 but has not published `windows` or
   `windows-sys` at that version, and says they may come later with changed API shapes (research). 0.62.2 is the
   current `windows` crate. Change when a `windows` 0.100 or later ships; that move is a port, not a version bump.
-- Nothing else: no async runtime, no CLI parser crate (seven commands and the hidden `hook`), no logging or error
+- Nothing else: no async runtime, no CLI parser crate (seven commands, the hidden `hook` and the Store build's hidden `--run-helper`), no logging or error
   crate.
 - Both libs have a `test-support` feature with the fakes; only dev-dependencies turn it on.
 

@@ -6,8 +6,18 @@ such a file for you, so use it when you can. Write your own file when the work i
 
 ## Where
 
-`%LocalAppData%\Wakeshot\holds\`, for example `C:\Users\<you>\AppData\Local\Wakeshot\holds\`. Create the folder if
-it does not exist.
+Each build of Wakeshot has its own `holds` folder:
+
+| Build | Folder |
+|---|---|
+| From GitHub (the Setup, winget) | `%LocalAppData%\Wakeshot\holds\`, for example `C:\Users\<you>\AppData\Local\Wakeshot\holds\` |
+| From the Microsoft Store | `%LocalAppData%\Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState\holds\`, in the app's own package folder |
+
+Use the Store folder when the Store build is installed, else the GitHub one. When both are installed, the Store
+build's Wakeshot is the one that runs, so its folder is the right one then too. A script can ask Windows:
+`Get-AppxPackage -Name Haik.Wakeshot` returns the package when the Store build is installed for you, and nothing
+when it is not. The examples below do that. Create the folder if it does not exist. `wakeshot run` finds the right
+folder by itself.
 
 One file per hold. The name must end in `.json`; Wakeshot never reads a file with any other name. Two names are
 Wakeshot's own:
@@ -67,7 +77,12 @@ the start is fine. Fields not listed here are ignored.
 For PowerShell 7 and Windows PowerShell 5.1. The hold lasts while this script runs, at most 4 hours.
 
 ```powershell
-$holds = Join-Path $env:LOCALAPPDATA 'Wakeshot\holds'
+$data = if (Get-AppxPackage -Name Haik.Wakeshot) {
+    Join-Path $env:LOCALAPPDATA 'Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState'
+} else {
+    Join-Path $env:LOCALAPPDATA 'Wakeshot'
+}
+$holds = Join-Path $data 'holds'
 $hold = Join-Path $holds 'nightly-backup.json'
 $temp = Join-Path $holds 'nightly-backup.tmp'
 
@@ -97,6 +112,8 @@ which is this cmd.exe. cmd writes text in the console code page, so keep `reason
 ```bat
 @echo off
 set "HOLDS=%LOCALAPPDATA%\Wakeshot\holds"
+powershell -NoProfile -Command "if (Get-AppxPackage -Name Haik.Wakeshot) { exit 2 }"
+if errorlevel 2 set "HOLDS=%LOCALAPPDATA%\Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState\holds"
 if not exist "%HOLDS%" mkdir "%HOLDS%"
 
 powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId" > "%TEMP%\nightly-backup.pid"
