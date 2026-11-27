@@ -15,7 +15,7 @@ export const STYLE: Record<TextStyle, {size: number; weight: number; colour: str
   caption: {size: 60, weight: 400, colour: DARK.text, family: SANS, cap: CAP.sans},
   line: {size: 44, weight: 400, colour: DARK.dim, family: SANS, cap: CAP.sans},
   mono: {size: 40, weight: 400, colour: DARK.accent, family: MONO, cap: CAP.mono},
-  // The end card's speed line: 40 px, so the measured numbers still read at the README's 900 px (review m8).
+  // The end card's speed line: 40 px, so the measured numbers still read at the README's 900 px.
   small: {size: 40, weight: 400, colour: DARK.text, family: SANS, cap: CAP.sans},
 };
 

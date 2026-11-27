@@ -422,7 +422,7 @@ fn run_form_tells_each_form() {
     }
 }
 
-/// R2 finding 3: an update from a version before 1.0.0 gives the Run value `--signin`; any other form stays as it is.
+/// An update from a version before 1.0.0 gives the Run value `--signin`; any other form stays as it is.
 #[test]
 fn the_updated_hook_rewrites_only_the_old_run_value() {
     let mut env = FakeEnv::new(&[Attempt::Nothing]);
@@ -1222,8 +1222,8 @@ fn real_install_and_updated_keep_the_switch_value() {
     assert!(rig.log.has("StartupApproved value Wakeshot was not there"));
 }
 
-/// R2 finding 3, on a scratch key: the updated hook rewrites a Run value of the form before 1.0.0 and leaves the user's
-/// switch value as it was; a value the user removed stays removed, and a command of another form stays as it is.
+/// On a scratch key: the updated hook rewrites a Run value of the form before 1.0.0 and leaves the user's switch value
+/// as it was; a value the user removed stays removed, and a command of another form stays as it is.
 #[test]
 fn real_updated_rewrites_the_old_run_value_and_keeps_the_switch() {
     let rig =

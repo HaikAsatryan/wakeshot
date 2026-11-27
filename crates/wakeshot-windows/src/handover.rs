@@ -1,4 +1,4 @@
-//! The rules for both builds on one PC (`docs/phases/09-store.md`, "Two builds on one PC"): the Store tray asks a
+//! The rules for both builds on one PC (architecture section 4, "Two builds on one PC"): the Store tray asks a
 //! running GitHub tray to quit, tells the core the GitHub build is installed, runs its uninstaller on the notice's
 //! click once the user says Yes, and copies Automatic on its first run; a GitHub tray that finds the Store package
 //! opens it and exits, or runs after all when no Store tray comes; at sign-in, once the Store tray has run, it only
@@ -103,7 +103,7 @@ pub enum Start {
 }
 
 /// A Store tray: a process of this tray's own package family or of the Store build's. Any other family is another
-/// app's, which a GitHub exe started inside that app's package carries (R2 finding 8).
+/// app's, which a GitHub exe started inside that app's package carries.
 fn is_store_tray(family: &str, own_family: &str) -> bool {
     family == own_family || family == STORE_FAMILY
 }
@@ -654,7 +654,7 @@ pub enum Yield {
     OpenStore,
     /// It lets the tray mutex go and exits, opening nothing: started at sign-in, while the Store tray has run before,
     /// so the Store build's own startup entry alone decides whether a tray starts, and the user's switch for it in
-    /// Settings > Apps > Startup wins (R2 finding 3).
+    /// Settings > Apps > Startup wins.
     Quiet,
 }
 
@@ -735,8 +735,8 @@ pub fn store_tray_ran(local_state: Result<PathBuf, WinError>) -> bool {
 
 /// The Store CLI: whether the tray of this session is a GitHub tray, a loop window (`find`) whose process (`family_of`)
 /// is not a Store tray. Between the Store install and the Store tray's first start the alias already makes `wakeshot`
-/// the Store CLI, while a GitHub tray still runs and reads only its own folder (R2 finding 5). Any read that fails is
-/// `false`, so the CLI says only what its own files say.
+/// the Store CLI, while a GitHub tray still runs and reads only its own folder. Any read that fails is `false`, so the
+/// CLI says only what its own files say.
 pub fn github_tray_runs(
     find: impl FnOnce() -> Result<Option<TrayWindow>, WinError>,
     family_of: impl FnOnce(u32) -> Result<Option<String>, WinError>,
@@ -813,7 +813,7 @@ pub fn explorer_exe() -> Result<PathBuf, WinError> {
 }
 
 /// The GitHub build's uninstall command, from the real key. A packaged process reads the real `HKCU` when it has no
-/// private copy of the key (`p9-spike-processes`).
+/// private copy of the key (research "MSIX: children, named objects, LocalState and reset").
 pub fn read_uninstall_command() -> Result<Option<String>, WinError> {
     read_user_text(GITHUB_UNINSTALL_KEY, UNINSTALL_VALUE)
 }

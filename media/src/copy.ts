@@ -39,7 +39,7 @@ export const COPY = {
   endLine: 'Free and open source. Windows 11, x64 and ARM64.',
   /** The end card's speed line: `{ram}` and `{cpu}` come from `data/speed.json`. */
   speedLine: 'Idle: {ram} MB of memory, {cpu} ms of CPU in 10 minutes.',
-  /** The GitHub address until the winget package is live; then `winget install HaikAsatryan.Wakeshot`. */
+  /** The GitHub address. It stays: it is true for both builds, while a winget line would name only the GitHub build. */
   install: 'github.com/HaikAsatryan/wakeshot',
 
   /** Drawn parts that are the video's own, not the app's. */

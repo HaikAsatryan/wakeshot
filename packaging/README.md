@@ -89,7 +89,7 @@ After `Setup.exe --silent` (what winget runs): exit 0; `Update.exe`, `Wakeshot.e
 `current\wakeshot.exe`, `current\sq.version`; the Start menu shortcut points at `current\wakeshot-tray.exe`; the
 uninstall key has `DisplayName` `Wakeshot`, `Publisher` `Haik Asatryan`, `DisplayVersion` equal to the version's three
 numbers (winget compares it with the manifest), and a `QuietUninstallString`; the Run value `Wakeshot` is the quoted
-tray exe; the user Path has the `current` folder; the notice app id key
+tray exe and `--signin`; the user Path has the `current` folder; the notice app id key
 `HKCU\Software\Classes\AppUserModelId\velopack.HaikAsatryan.Wakeshot` has `DisplayName` `Wakeshot` and `IconUri`
 naming `current\wakeshot-notice.png`, both `REG_EXPAND_SZ`, and that file is `assets/wakeshot-notice.png`; the install
 hook's start line is in `%LocalAppData%\Wakeshot\logs\wakeshot.log`; `wakeshot.exe` with no arguments exits 0 (the
@@ -108,7 +108,7 @@ dry run fails if the tray stops calling `VelopackApp`.
 ## Store package
 
 The Store build is an MSIX bundle: one `.msix` per CPU, both in one `.msixbundle`, which Partner Center takes and the
-Store signs. The design: `docs/phases/09-store.md`.
+Store signs. The design: `docs/architecture.md` section 6, "The Store build's package".
 
 | File | What it is |
 |---|---|
@@ -134,8 +134,8 @@ cargo build --release --locked --target aarch64-pc-windows-msvc --target-dir tar
 ./packaging/msix/pack-msix.ps1 -Version 1.0.0 -Bundle <x64>/Wakeshot_1.0.0.0_x64.msix, <arm64>/Wakeshot_1.0.0.0_arm64.msix -OutDir <new folder>
 ```
 
-- The builds are the Store flavor: the tray without Velopack (`docs/phases/09-store.md`), in a folder of their own,
-  `target/store`, so they never replace the GitHub build's exes. Both flavors at once fail on purpose, so never
+- The builds are the Store flavor: the tray without Velopack (`docs/architecture.md` section 2), in a folder of their
+  own, `target/store`, so they never replace the GitHub build's exes. Both flavors at once fail on purpose, so never
   `--all-features`. The Store flavor needs no clang for ARM64: only Velopack's tree builds `ring`.
 - `X.Y.Z` packs as `X.Y.Z.0`: the Store keeps the fourth number. A pre-release such as `1.0.0-rc.1` packs as
   `1.0.0.0` too, and a version that starts with `0` packs as it is; both print a warning and must never go to the

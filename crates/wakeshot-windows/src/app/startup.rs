@@ -76,7 +76,7 @@ impl Boot {
         };
         let flavor = Flavor::detect().clone();
         // The GitHub build's real folder, never its debug override: a packaged process reads it through when it has
-        // no private copy (`docs/phases/09-store.md`, "Where the Store build keeps its files").
+        // no private copy (research "MSIX: children, named objects, LocalState and reset"; architecture section 6).
         let github_config = match Role::of(&flavor, dry_run) {
             Role::Store => Some(store::local_app_data()?.join(r"Wakeshot\config.json")),
             Role::Github | Role::None => None,

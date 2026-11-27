@@ -233,8 +233,14 @@
       <pre><code>winget install HaikAsatryan.Wakeshot</code></pre>
       <p>Then start Wakeshot once from the Start menu. From then on it starts by itself each time you sign in.</p>
       <!-- end if -->
+      <!-- if store -->
+      <p><strong>Not signed yet.</strong> v1 is not code-signed, so Windows SmartScreen may stop a downloaded Setup with "Windows protected your PC". Click <strong>More info</strong>: it names the Setup file and an unknown publisher. Then click <strong>Run anyway</strong>. The install command skips this warning: a file PowerShell downloads has no download mark. The Microsoft Store build is signed by Microsoft.</p>
+      <p><strong>Updates.</strong> Wakeshot from GitHub updates itself from GitHub Releases, and only while nothing holds, so an update never cuts your work short. The Microsoft Store build has no updater: the Store updates it, at its next start.</p>
+      <!-- end if -->
+      <!-- if not store -->
       <p><strong>Not signed yet.</strong> v1 is not code-signed, so Windows SmartScreen may stop a downloaded Setup with "Windows protected your PC". Click <strong>More info</strong>: it names the Setup file and an unknown publisher. Then click <strong>Run anyway</strong>. The install command skips this warning: a file PowerShell downloads has no download mark.</p>
       <p><strong>Updates.</strong> Wakeshot updates itself from GitHub Releases, and only while nothing holds, so an update never cuts your work short.</p>
+      <!-- end if -->
       <p><strong>Uninstall</strong> from Settings &gt; Apps, like any app. It puts your power settings back if a hold was running.</p>
     </section>
 
@@ -242,7 +248,12 @@
       <h2>Privacy</h2>
       <ul class="ticks">
         <li>No telemetry and no account.</li>
+        <!-- if store -->
+        <li>The only network calls are the update checks and downloads, to GitHub. The Microsoft Store build makes none.</li>
+        <!-- end if -->
+        <!-- if not store -->
         <li>The only network calls are the update checks and downloads, to GitHub.</li>
+        <!-- end if -->
         <li>The log stays on your PC. It never holds your prompts, transcript text or full command lines.</li>
         <li>Wakeshot only reads the files each agent keeps. OpenCode's database it opens read only, and never the tables with OpenCode's login.</li>
         <li>This page has no scripts and no trackers, and loads nothing from other sites. GitHub Pages, which hosts it, logs each visitor's IP address for security, as GitHub's own docs say.</li>

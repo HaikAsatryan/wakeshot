@@ -105,9 +105,9 @@ jobs:
       - name: Release build
         run: cargo build --release --workspace --locked --target ${{ matrix.target }}
 
-      # The Microsoft Store flavor (docs/phases/09-store.md): the tray without Velopack, and the command, in a folder
-      # of their own, target/store, so they never mix with the exes Velopack packs. Both flavors at once fail on
-      # purpose, so never --all-features. Built here rather than after the pack, so the check below covers all four.
+      # The Microsoft Store flavor (docs/architecture.md section 2): the tray without Velopack, and the command, in a
+      # folder of their own, target/store, so they never mix with the exes Velopack packs. Both flavors at once fail
+      # on purpose, so never --all-features. Built here rather than after the pack, so the check below covers all four.
       - name: Store release build
         run: >-
           cargo build --release --locked --target ${{ matrix.target }} --target-dir target/store
@@ -364,7 +364,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
-      # Wakeshot's Store ID in Partner Center (docs/phases/09-store.md); public.
+      # Wakeshot's Store ID in Partner Center; public.
       STORE_APP_ID: 9P150C6R0511
     steps:
       - uses: actions/download-artifact@v8

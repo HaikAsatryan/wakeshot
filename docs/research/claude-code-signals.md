@@ -540,7 +540,7 @@ Code sessions work), `code_session:<id>` (a session's own keep-awake switch), `r
 Claude Desktop 4.23118.0 and its own Claude Code 2.1.317, model Haiku, on the test laptop, 08:55 to 09:06 local time
 (UTC+4). Haik typed the prompts and clicked in the app; nothing synthetic. `agent-watch --source claude --raw` ran at
 Medium (started through Explorer, hidden), a `powercfg /requests` loop every 5 s kept request types and file names
-only, and the installed Wakeshot tray (the `p8-final-install-check` build, with per-session log lines) ran as usual.
+only, and the installed Wakeshot tray (a local build with per-session log lines) ran as usual.
 Read after, structure only: the `--raw` record, the transcript's line kinds, the app's `main.log`, the tray log. No
 prompt or reply text was read; no `.key` file was opened. Redacted fixture: `crates/wakeshot-core/tests/fixtures/
 claude/live/14-desktop-session.*`, replayed by `the_live_desktop_session_holds_while_it_works`. This section

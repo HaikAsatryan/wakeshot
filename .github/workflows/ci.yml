@@ -75,9 +75,9 @@ jobs:
       - name: Clippy as shipped
         run: cargo clippy --workspace --locked --target ${{ matrix.target }} -- -D warnings
 
-      # The Microsoft Store flavor of the tray (docs/phases/09-store.md): `store` instead of the default `github`, which
-      # links Velopack. The workspace runs check only the default flavor, and both features at once fail on purpose,
-      # so never --all-features. No clang needed on ARM64: only Velopack's tree builds `ring`.
+      # The Microsoft Store flavor of the tray (docs/architecture.md section 2): `store` instead of the default
+      # `github`, which links Velopack. The workspace runs check only the default flavor, and both features at once
+      # fail on purpose, so never --all-features. No clang needed on ARM64: only Velopack's tree builds `ring`.
       - name: Clippy, Store flavor
         run: cargo clippy -p wakeshot-tray --no-default-features --features store --all-targets --locked --target ${{ matrix.target }} -- -D warnings
 

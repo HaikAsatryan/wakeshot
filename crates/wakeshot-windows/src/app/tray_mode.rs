@@ -2005,7 +2005,7 @@ mod tests {
     }
 
     /// Each kind of work the startup restore leaves keeps a GitHub tray from yielding; a damaged journal set aside at
-    /// start too, since only this run's core resets its values (deliverable 4 of `p9-handover-gaps`).
+    /// start too, since only this run's core resets its values.
     #[test]
     fn work_left_by_the_startup_restore_keeps_the_tray() {
         let none = Startup {

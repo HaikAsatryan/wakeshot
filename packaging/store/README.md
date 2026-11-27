@@ -1,7 +1,8 @@
 # Microsoft Store releases
 
 How a release reaches the Microsoft Store, how to turn the automatic path on, how to renew its key, and the manual
-upload for when the automatic path cannot be used. The Store build's design: `docs/phases/09-store.md`.
+upload for when the automatic path cannot be used. The Store build's design: `docs/architecture.md` section 6, "The
+Store build's package", and section 10 for the release job.
 
 | File | What it is |
 |---|---|
@@ -32,7 +33,7 @@ Center takes it by hand.
    markets, and the publish mode.
 6. The job sets the draft to go live as soon as it passes certification (`TargetPublishMode` `Immediate`), the way
    Learn shows for changing a draft: `msstore submission get`, then `msstore submission update` with that one value
-   changed. Only the first submission, made by hand, waits for your **Publish now** click (phase file, M4).
+   changed. Only the first submission, made by hand, waits for your **Publish now** click.
 7. `msstore submission publish` sends the draft in, `msstore submission poll` waits until the Store has taken it, and
    `msstore submission status` goes into the log. Then certification, up to three business days, and the release goes
    live by itself.
@@ -65,9 +66,8 @@ run's artifacts across attempts; not tried on this repo yet).
 
 Once. The tenant and the app registration can be made any time; `STORE_SUBMIT` waits until the first submission is
 live, because Microsoft requires the first submission, with the age rating, in Partner Center, and the app "must
-already be published and live in Microsoft Store" before the CLI can update it (Learn, read 2026-11-21). These steps
-are the phase file's M1. Exact labels come from Learn pages read 2026-11-21; where a label was not seen, the step says
-so.
+already be published and live in Microsoft Store" before the CLI can update it (Learn, read 2026-11-21). Exact labels
+come from Learn pages read 2026-11-21; where a label was not seen, the step says so.
 
 1. Open https://partner.microsoft.com/dashboard, select the gear icon (top right), then **Account settings**, then
    **Tenants**.
@@ -99,7 +99,7 @@ so.
    page. Then in Partner Center **User management** > **Microsoft Entra applications** > **Add Microsoft Entra
    application** > select `Wakeshot release` > **Manager** > **Add**. Then step 6. If neither way works, releases use
    the manual upload below.
-8. After the first submission is live in the Store (phase file, M4):
+8. After the first submission is live in the Store:
 
    ```powershell
    gh variable set STORE_SUBMIT --body true -R HaikAsatryan/wakeshot
@@ -132,8 +132,8 @@ rerun the job.
 ## Manual upload (the fallback)
 
 For a release the job cannot send: no tenant or app registration, a key problem, the CLI broken, or a release from
-before `STORE_SUBMIT` was on. The first submission is not this list: it is the phase file's M4, with every page and
-the age rating.
+before `STORE_SUBMIT` was on. The first submission is not this list: it is made by hand in Partner Center, with every
+page and the age rating (`listing/en.md` and `certification.md` hold what to paste).
 
 1. GitHub > **Actions** > **Release** > the run of the tag > **Artifacts** > `store-bundle`. Download and unzip it: it
    holds `Wakeshot_<X.Y.Z.0>_x64_arm64.msixbundle`. GitHub keeps it 90 days; after that, a manual run of Release on

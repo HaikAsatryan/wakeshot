@@ -1,5 +1,5 @@
-//! Store flavor only: Windows starts the tray again if it closes it for an update (`docs/phases/09-store.md`,
-//! "Updates").
+//! Store flavor only: Windows starts the tray again if it closes it for an update (architecture section 4, "Tray
+//! startup", step 2).
 
 use wakeshot_windows::WinError;
 use wakeshot_windows::log::{Level, Log, LogWriter, Proc};

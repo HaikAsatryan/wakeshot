@@ -1673,7 +1673,7 @@ mod tests {
     }
 
     /// The Store layout: when the move to `.seen` fails and the corrupt file is deleted instead, the journal folder in
-    /// the profile goes too once it is empty (review `p9-power-safety`, finding 5).
+    /// the profile goes too once it is empty.
     #[test]
     fn startup_corrupt_fallback_takes_the_empty_store_journal_folder() {
         use std::os::windows::fs::OpenOptionsExt;

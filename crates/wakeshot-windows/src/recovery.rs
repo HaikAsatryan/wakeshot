@@ -68,9 +68,8 @@ const NAME_TRIES: u32 = 8;
 pub struct GuardArgs {
     pub tray: ProcessRef,
     pub stop_event: String,
-    /// The tray's folders, so the guard restores the journal the tray wrote whatever its own package identity says
-    /// (review `p9-power-safety`, finding 1). `None`: a tray of an older version started this guard, which then uses
-    /// its own `DataDir::real`, as before.
+    /// The tray's folders, so the guard restores the journal the tray wrote whatever its own package identity says.
+    /// `None`: a tray of an older version started this guard, which then uses its own `DataDir::real`, as before.
     pub dir: Option<DataDir>,
 }
 
@@ -698,7 +697,7 @@ pub fn run_restore_mode<P: PlanIo, N: SafetyNet>(
 /// The give-up step, the one place both modes end a restore that keeps failing: start the tray, which retries on each
 /// safety tick and shows the warning. The Store build first checks that its package is still installed: after a
 /// removal it starts nothing, logs one line, leaves the journal and ends, as Store policy 10.2.7 wants of a process
-/// that outlives its package (`docs/phases/09-store.md`, "Start at sign-in and restore without RunOnce").
+/// that outlives its package (architecture section 5, "Guard").
 pub fn give_up(os: &dyn RecoveryOs, log: &dyn Log) -> GiveUp {
     if package_gone(os, log) {
         let text = format!(

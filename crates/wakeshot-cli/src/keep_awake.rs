@@ -369,8 +369,8 @@ mod tests {
         }
     }
 
-    /// R2 finding 5: the Store CLI with a GitHub tray running instead writes no hold that tray would never read, and
-    /// says how to switch.
+    /// The Store CLI with a GitHub tray running instead writes no hold that tray would never read, and says how to
+    /// switch.
     #[test]
     fn a_github_tray_instead_of_this_one_is_named() {
         let github = Look {

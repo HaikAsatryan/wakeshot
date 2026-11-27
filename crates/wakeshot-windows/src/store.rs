@@ -1,7 +1,7 @@
 //! The data folder, atomic file writes, named mutexes, the Run and RunOnce values, and the Run value's
 //! `StartupApproved` switch value (architecture sections 4 and 6). The Store build keeps its data in its package's
-//! LocalState and its journal in the profile, and has no Run or RunOnce values (`docs/phases/09-store.md`, "Where the
-//! Store build keeps its files").
+//! LocalState and its journal in the profile, and has no Run or RunOnce values (architecture section 6, the Store
+//! build's file table).
 
 use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher, RandomState};
@@ -1790,8 +1790,8 @@ mod tests {
         }
     }
 
-    /// The stale temp clean-up's pid comes from the name `temp_name` makes now (review `p9-power-safety`, finding 5:
-    /// `app/startup.rs` parsed an older shape); whatever the random part, digits only or not.
+    /// The stale temp clean-up's pid comes from the name `temp_name` makes now (`app/startup.rs` once parsed an older
+    /// shape); whatever the random part, digits only or not.
     #[test]
     fn temp_pid_reads_the_names_write_atomic_makes() {
         let pid = std::process::id();

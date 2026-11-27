@@ -1,6 +1,6 @@
 //! Process identity and liveness, exit waits, the system process list, spawns outside the tray's process tree
 //! (architecture section 5, "Liveness" and "Guard"), and starts outside the Store build's package
-//! (`docs/phases/09-store.md`, "The `wakeshot` command and `wakeshot run`").
+//! (architecture section 4, "CLI").
 //!
 //! `Liveness` and `FakeLiveness` are a seam: the watch thread, the hooks and the CLI check processes through them.
 
@@ -484,7 +484,7 @@ const BREAKAWAY_ENABLE_PROCESS_TREE: u32 = 0x1;
 /// In the Store build the new process gets desktop app policy `BREAKAWAY_ENABLE_PROCESS_TREE` (0x1), so every process
 /// it starts runs outside the package: no package identity and real `AppData` and `HKCU` writes. `exe` itself, a file
 /// of the package, still runs inside. So `wakeshot run` passes its own exe as a helper that starts the command: two
-/// hops, the one way that got out in every case `p9-spike-processes` tried, also when the CLI itself was started with
+/// hops, the one way that got out in every case tried in a test package, also when the CLI itself was started with
 /// policy 0x2 (research "MSIX: children, named objects, LocalState and reset"). In the GitHub build it is a plain
 /// start. Change it when a plain child is seen outside in every case on the Store build's floor (build 26100): then a
 /// plain start does it in one hop.
@@ -565,10 +565,10 @@ pub const EXPLORER_WAIT_MS: u64 = 10_000;
 /// real `HKCU` and `AppData`.
 ///
 /// In the Store build Explorer starts it (`IShellDispatch2::ShellExecute` on the desktop's shell view), so no package
-/// rule and no policy of this process decides; `p9-spike-processes` saw no package identity and real writes that way.
-/// When Explorer cannot be asked (no shell, a COM error), this process starts it plainly, which also runs an exe
-/// outside the package outside it unless this process was started with desktop app policy 0x2. The GitHub build always
-/// starts it plainly. Change it when the Explorer call fails in the field; the plain start is the fallback already.
+/// rule and no policy of this process decides; a test package saw no package identity and real writes that way
+/// (research "MSIX: children, named objects, LocalState and reset"). When Explorer cannot be asked (no shell, a COM
+/// error), this process starts it plainly, which also runs an exe outside the package outside it unless this process
+/// was started with desktop app policy 0x2. The GitHub build always starts it plainly. Change it when the Explorer call fails in the field; the plain start is the fallback already.
 ///
 /// A missing `exe` is an error before anything starts, so Explorer never shows its own error dialog for it.
 pub fn start_outside_package(
@@ -670,8 +670,8 @@ fn start_through_explorer(exe: &Path, args: &OsStr, show: SHOW_WINDOW_CMD) -> Re
     }
 }
 
-/// The steps of `p9-spike-processes`: the desktop's shell window, its top-level browser, the active view's background
-/// object, its `Application`, then `ShellExecute`. Every interface is released before `CoUninitialize`.
+/// The steps that worked in a test package: the desktop's shell window, its top-level browser, the active view's
+/// background object, its `Application`, then `ShellExecute`. Every interface is released before `CoUninitialize`.
 fn explorer_shell_execute(file: &[u16], args: &[u16], show: i32) -> Result<(), WinError> {
     // SAFETY: plain call on this new thread; paired with `CoUninitialize` below when it succeeds.
     let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };

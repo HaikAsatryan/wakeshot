@@ -423,8 +423,8 @@ impl<G: GuardControl> FileNet<G> {
 
     /// The Store layout's journal folder sits in the profile root, where Explorer shows a plain folder (a leading dot
     /// hides nothing on Windows), and it holds the one file that leads back to the user's values: hidden, a user who
-    /// tidies the profile does not see it (review `p9-power-safety`, finding 2). Checked at each save, so a folder made
-    /// visible again is hidden again. A failure only logs: the journal is written.
+    /// tidies the profile does not see it. Checked at each save, so a folder made visible again is hidden again. A
+    /// failure only logs: the journal is written.
     fn hide_journal_folder(&self) {
         let folder = self.dir.journal_dir();
         if folder == self.dir.root() {
@@ -587,7 +587,7 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
     fn set_run_once(&mut self) -> Result<bool, Failure> {
         let (auto, command) = match &self.run_once {
             // Not added, so a failed apply takes nothing back; the tray's startup restore and the guard cover a
-            // leftover journal instead (`docs/phases/09-store.md`, "Start at sign-in and restore without RunOnce").
+            // leftover journal instead (architecture section 5, "Power settings", the Store build has no RunOnce).
             RunOnce::SetAndClear { auto, .. } if auto.is_off() => {
                 self.note_unset(
                     "Store build: no RunOnce value; the next start's restore and the guard cover a leftover journal",

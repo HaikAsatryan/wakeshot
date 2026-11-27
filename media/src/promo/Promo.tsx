@@ -367,7 +367,7 @@ const TrayShot: React.FC<{f: number}> = ({f}) => {
 /**
  * The glyph flying from the top of the agents shot into the tray, going out as it flies, so it lands as the idle
  * icon. It is drawn from the port at each whole size, never a scaled bitmap (`media/README.md` decision 7), and it
- * fades over its last frames into the capture's own icon, so two icons never show side by side (review m3 of round 4).
+ * fades over its last frames into the capture's own icon, so two icons never show side by side.
  */
 const FlyingGlyph: React.FC<{f: number}> = ({f}) => {
   if (!within(f, T.tray.whip, T.tray.whip + T.tray.whipLen)) return null;

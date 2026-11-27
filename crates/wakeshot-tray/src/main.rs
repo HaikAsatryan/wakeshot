@@ -1,5 +1,5 @@
 //! The tray exe: tray, guard and restore modes (architecture section 4). One flavor per exe: `github`, the default,
-//! with Velopack, or `store`, which the Store installs and updates (`docs/phases/09-store.md`, "How the flavor is made").
+//! with Velopack, or `store`, which the Store installs and updates (architecture section 2, "Two builds").
 
 // A console exe would flash a window at every login.
 #![windows_subsystem = "windows"]

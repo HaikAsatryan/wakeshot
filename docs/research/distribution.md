@@ -557,7 +557,7 @@ Remove-Item -Path "Cert:\CurrentUser\My\$thumb" -DeleteKey
 ### Children, named objects, LocalState and reset (2026-11-21, 10:43 to 10:54 UTC)
 
 A third live test with the same test identity (`WakeshotMsixTest`, family `WakeshotMsixTest_ct5hw8sg3sqqm`, a new
-self-signed certificate), for `docs/tasks/p9-spike-processes.md`. Same machine and tools. The short version is in
+self-signed certificate), for the Store build's processes and files. Same machine and tools. The short version is in
 `docs/research.md`, "MSIX: children, named objects, LocalState and reset (2026-11-21)". Times are UTC.
 
 **The probe package.** Two exes, both Rust with `windows` 0.62.2 (new features: `Storage`, `Storage_Search`,
@@ -712,7 +712,7 @@ test started.
 ### Startup task, alias, deferred updates, restart, bundle and tray icon (2026-11-21, 17:57 to 18:09 UTC)
 
 A fourth live test with the same test identity (`WakeshotMsixTest`, family `WakeshotMsixTest_ct5hw8sg3sqqm`, a new
-self-signed certificate), for `docs/tasks/p9-spike-manifest.md`. Same machine and tools (build 26300, makeappx
+self-signed certificate), for the Store package's manifest. Same machine and tools (build 26300, makeappx
 10.0.26100.9457). The short version is in `docs/research.md`, "MSIX: startup task, alias, deferred updates, restart,
 bundle and tray icon (2026-11-21)". Times are UTC.
 

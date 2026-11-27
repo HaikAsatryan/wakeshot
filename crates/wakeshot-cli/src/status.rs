@@ -246,9 +246,8 @@ impl Look<'static> {
 }
 
 /// [`tray`], and when it is not running, whether a GitHub tray runs instead, which only the Store build's CLI asks:
-/// the case R2 finding 5 names, between the Store install and the Store tray's first start, when the alias already
-/// makes `wakeshot` this CLI while a GitHub tray still runs and reads only its own folder. Asked only then, so a
-/// running tray costs no window search.
+/// between the Store install and the Store tray's first start, when the alias already makes `wakeshot` this CLI while
+/// a GitHub tray still runs and reads only its own folder. Asked only then, so a running tray costs no window search.
 pub(crate) fn seen(dir: &DataDir, look: &Look) -> Tray {
     match tray(dir, look.liveness) {
         Tray::NotRunning if (look.github)() => Tray::Github,
@@ -558,7 +557,7 @@ mod tests {
         assert_eq!(answer, Answer::failed(UNKNOWN));
     }
 
-    /// R2 finding 5: the Store CLI, its own tray not running, while a GitHub tray runs: one line says so.
+    /// The Store CLI, its own tray not running, while a GitHub tray runs: one line says so.
     #[test]
     fn a_github_tray_instead_of_this_one_is_named() {
         let github = Look {

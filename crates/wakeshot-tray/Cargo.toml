@@ -11,7 +11,7 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# One flavor per exe; `main.rs` stops a build with both or neither (`docs/phases/09-store.md`, "How the flavor is made").
+# One flavor per exe; `main.rs` stops a build with both or neither (`docs/architecture.md` section 2, "Two builds").
 # The libs have no flavor feature: their paths and rules follow the package identity the process has at run time, and a
 # lib feature would unify into both bins of a workspace build.
 [features]

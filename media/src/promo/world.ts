@@ -15,8 +15,8 @@ export const PAIN_LAPTOP_AT = {x: PLACES.hook.x - 416, y: 63};
 export const SLEEP_CHIP_AT = {x: PLACES.hook.x + 546, y: -163};
 /**
  * The tray shot's terminal, the cause: its top left, scale and width (terminal pixels), left of the tray capture, the
- * effect, level with the tooltip. At 0.88 its 34 px text reads at 30 px, the spec's least (review m1 of round 4); it
- * shows the prompt and one status line, so it is narrow enough to end left of the capture after the drift (m5).
+ * effect, level with the tooltip. At 0.88 its 34 px text reads at 30 px, the spec's least; it shows the prompt and
+ * one status line, so it is narrow enough to end left of the capture after the drift.
  */
 export const TRAY_TERMINAL = {x: PLACES.tray.x - 840, y: PLACES.tray.y - 170, scale: 0.88, width: 660};
 

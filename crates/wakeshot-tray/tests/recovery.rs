@@ -176,7 +176,7 @@ fn guard_exits_when_its_tray_dies() {
     }
     let dir = TempDir::new("tray-dies");
     // The guard's own folder. The tray's folders on its command line win over it, so the journal the tray wrote is
-    // found whatever the guard's own package identity says (review `p9-power-safety`, finding 1).
+    // found whatever the guard's own package identity says.
     let own = TempDir::new("tray-dies-own");
     let mut tray = Kid::sleeping();
     let name = event_name();

@@ -1,6 +1,6 @@
 //! Which build runs, from the process's package identity: the Store build has one, the GitHub build has none. Also
 //! whether a package family is installed, another process's family, the Store build's LocalState folder and its
-//! restart registration (`docs/phases/09-store.md`, "How the flavor is made").
+//! restart registration (architecture section 2, "Two builds").
 //!
 //! The paths and rules follow the identity the process really has, so this crate needs no cargo feature per build,
 //! and tests pass a `Flavor` value to try both.
@@ -25,7 +25,7 @@ use windows::core::{HSTRING, PWSTR};
 use crate::WinError;
 use crate::store;
 
-/// The Store build's package family name, from Partner Center (`docs/phases/09-store.md`, the identity table).
+/// The Store build's package family name, from Partner Center (architecture section 6, "The Store build's package").
 pub const STORE_FAMILY: &str = "Haik.Wakeshot_ys8fx5e73rvh0";
 
 /// The argument Windows passes when it starts the tray again after closing it for an update.

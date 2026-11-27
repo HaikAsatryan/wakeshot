@@ -214,8 +214,8 @@ fn outer(
     }
 }
 
-/// Plain children of the Store build ran outside the package in every case `p9-spike-processes` tried but one (a
-/// first process started with desktop app policy 0x2), so running the command here beats not running it.
+/// Plain children of the Store build ran outside the package in every case tried in a test package but one (a first
+/// process started with desktop app policy 0x2), so running the command here beats not running it.
 fn not_started(log: &dyn Log, why: &str) {
     let text = format!("run: helper not started, {why}; the command runs in this process");
     log.line(Level::Warn, AREA, &text);
@@ -309,8 +309,8 @@ pub(crate) fn run(
     code
 }
 
-/// After the hold file, so the check never delays it. `p9-spike-processes` saw the helper's children outside the
-/// package in every case, so one that is not, or cannot be read, is worth one line in a field log; the command runs on.
+/// After the hold file, so the check never delays it. A test package saw the helper's children outside the package in
+/// every case, so one that is not, or cannot be read, is worth one line in a field log; the command runs on.
 fn check_outside(family_of: FamilyOf, pid: u32, name: &str, log: &dyn Log) {
     let text = match family_of(pid) {
         Ok(None) => return,
@@ -795,8 +795,8 @@ mod tests {
         assert_eq!(hold_files(&data), Vec::<String>::new());
     }
 
-    /// R2 finding 5: the Store CLI, its own tray not running while a GitHub tray runs, says so; the command still runs
-    /// and keeps its exit code.
+    /// The Store CLI, its own tray not running while a GitHub tray runs, says so; the command still runs and keeps its
+    /// exit code.
     #[test]
     fn names_a_github_tray_instead_of_this_one_and_runs_anyway() {
         let data = TempData::new("run-github");

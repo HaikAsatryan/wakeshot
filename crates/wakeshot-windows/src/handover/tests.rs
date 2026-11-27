@@ -909,9 +909,9 @@ fn a_github_tray_yields_only_when_the_store_query_says_installed() {
     }
 }
 
-/// R2 finding 3: started by its Run value at sign-in, a GitHub tray only exits once the Store tray has run, so the
-/// Store build's own startup entry decides alone and the user's switch for it wins. Before the Store tray's first run
-/// that entry is not on yet, so the tray opens the Store app as at any other start.
+/// Started by its Run value at sign-in, a GitHub tray only exits once the Store tray has run, so the Store build's own
+/// startup entry decides alone and the user's switch for it wins. Before the Store tray's first run that entry is not
+/// on yet, so the tray opens the Store app as at any other start.
 #[test]
 fn at_sign_in_a_github_tray_exits_without_the_open_once_the_store_tray_ran() {
     let log = MemoryLog::default();
@@ -997,8 +997,8 @@ fn the_store_tray_ran_when_its_state_file_is_in_local_state() {
     );
 }
 
-/// R2 finding 5: the Store CLI counts a loop window as a GitHub tray when its process has no package or another app's
-/// package (R2 finding 8); a Store tray's window, no window, or any read that fails is no GitHub tray.
+/// The Store CLI counts a loop window as a GitHub tray when its process has no package or another app's package; a
+/// Store tray's window, no window, or any read that fails is no GitHub tray.
 #[test]
 fn the_store_cli_sees_a_github_tray_by_its_window_and_package() {
     let own = "WakeshotMsixTest_ct5hw8sg3sqqm";
@@ -1108,8 +1108,8 @@ fn the_yield_lets_the_mutex_go_then_opens_the_store_app_through_explorer() {
     ));
 }
 
-/// R1 finding 4: a startup restore that left entries (or a journal that did not read) keeps the GitHub tray running,
-/// so its tick retries them: the Store tray never reads this build's journal.
+/// A startup restore that left entries (or a journal that did not read) keeps the GitHub tray running, so its tick
+/// retries them: the Store tray never reads this build's journal.
 #[test]
 fn a_github_tray_with_a_leftover_does_not_yield() {
     let not_asked = || -> bool { panic!("a leftover keeps the tray whatever the Store tray did") };
@@ -1137,8 +1137,8 @@ fn store_tray() -> TrayWindow {
     }
 }
 
-/// R2 finding 4: after the yield the GitHub tray watches for the Store tray's window; one with the Store family ends
-/// the watch, and this tray exits.
+/// After the yield the GitHub tray watches for the Store tray's window; one with the Store family ends the watch, and
+/// this tray exits.
 #[test]
 fn the_watch_ends_when_the_store_tray_shows_its_window() {
     let os = FakeQuit::new(vec![Ok(None), Ok(Some(store_tray()))], vec![Ok(Some(1))])
