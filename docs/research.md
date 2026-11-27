@@ -3835,7 +3835,7 @@ Checked 2026-11-04 between 01:00 and 01:11 (Windows 11 Pro 10.0.26300, Rust 1.99
 ### `wakeshot run`: when the hold file appears, and a flaky test (2026-11-08)
 
 Checked 2026-11-08 09:08 to 09:35 (Windows 11 Pro 10.0.26300, x64 debug test build, data folders on `%TEMP%`, elevated
-agent shell; card `p8-flaky-run-reason-test`). Another agent's builds ran during part of it.
+agent shell). Another agent's builds ran during part of it.
 
 - **The hold file comes after the child starts**, so a command shorter than the hold write is never seen as held.
   A temporary test (removed) ran the real `run()` with `cmd /d /c "ping -n 2 127.0.0.1 >nul & rem secret-token"` and
@@ -4159,7 +4159,7 @@ LocalState and reset".
 ### MSIX: startup task, alias, deferred updates, restart, bundle and tray icon (2026-11-21)
 
 Tested on the test laptop (Windows 11 26H2, build 26300), 2026-11-21 17:57 to 18:09 UTC, with the throwaway signed
-full-trust MSIX `WakeshotMsixTest` (a new self-signed certificate) for `docs/tasks/p9-spike-manifest.md`. The package
+full-trust MSIX `WakeshotMsixTest` (a new self-signed certificate) for the Store package's manifest. The package
 held a GUI app shaped like the tray, with a startup task, and a console app with an alias. `MinVersion` and
 `MaxVersionTested` were 10.0.26100.0. Updates and the alias ran unelevated (Medium, `whoami /groups` in each log).
 All seen in logs, the registry or a screenshot; the manifest, commands and numbers are in
@@ -4211,15 +4211,16 @@ with short notes in section 7.
   "msixtest.exe" with the balloon's info icon and the body "msixtest.exe / Private", also after the exe got a version
   resource with another FileDescription. So the header did not show the package's display name or logo here. Why the
   text showed as "Private" on this laptop was not found (forum and news reports of the same on recent builds; no
-  Microsoft explanation; not verified). A look at a normal toast is left to `p9-store-e2e` or Haik's check.
+  Microsoft explanation; not verified). A look at a normal toast is left to the Store build's end-to-end test or
+  Haik's check.
 - **Not tested:** a sign-in start from the startup task; the Store's own update path; Windows 24H2 (26100); a
   Store-signed package; the alias turned off in Settings.
 
 ### Store flavor in the Windows layer: package calls, the journal folder and starts (2026-11-21)
 
-Checked 2026-11-21 by `docs/tasks/p9-flavor-windows.md`: unit tests of `wakeshot-windows` run on the test laptop
+Checked 2026-11-21: unit tests of `wakeshot-windows` run on the test laptop
 (build 26300) from an unpackaged, elevated test process, plus reads of the `windows` 0.62.2 source. Nothing here ran
-inside a package; the Store build's own run is `p9-store-e2e`'s.
+inside a package; the Store build's own run is left to its end-to-end test.
 
 - **No package reads as no package.** `GetCurrentPackageFamilyName` in the test process gave
   `APPMODEL_ERROR_NO_PACKAGE` (15700), so `package::Flavor::detect()` is the GitHub flavor with no error.
@@ -4251,8 +4252,8 @@ inside a package; the Store build's own run is `p9-store-e2e`'s.
 - **The GitHub uninstaller on this laptop.** `HKCU\...\Uninstall\HaikAsatryan.Wakeshot` has `UninstallString`
   `"<install folder>\Update.exe" --uninstall` and `QuietUninstallString` with `--silent` added; `Update.exe` is a GUI
   exe (PE subsystem 2), so Explorer's show flag opens no console for it. Read 2026-11-21.
-- **From the phase file's "Facts checked"** (`docs/phases/09-store.md`, items 2, 6 and 15; the Learn pages were read
-  2026-11-21 by `p9-plan-store`, not again here):
+- **From the Store build's planning** (the Learn pages were read 2026-11-21 while the Store build was planned, not
+  again here):
   - Learn, "Understanding how packaged desktop apps run on Windows" (ms.date 2026-09-30, updated 2026-10-12): on 1903
     and later, new files and folders a packaged app makes under `AppData\Local`, `Local\Microsoft`, `Roaming` and two
     more go to a private per-package place, "merged at runtime"; an open tries the private place first, then the real
@@ -4269,10 +4270,10 @@ inside a package; the Store build's own run is `p9-store-e2e`'s.
 
 ### Two builds on one PC: the handover in the tray (2026-11-22)
 
-Checked 2026-11-22 by `docs/tasks/p9-handover.md`: unit tests of `wakeshot-windows` on the test laptop (build 26300)
+Checked 2026-11-22: unit tests of `wakeshot-windows` on the test laptop (build 26300)
 from an unpackaged, elevated test process, with test mutex names, a test window class and a scratch registry key.
 Nothing here ran inside a package, touched the installed tray, read the real uninstall key or opened the Store app;
-the live run is `p9-handover-e2e`'s.
+the live run is left to the handover end-to-end test.
 
 - **A tray's window names its process.** `FindWindowW` on a test-class loop window, then `GetWindowThreadProcessId`,
   gave this process's pid. After the window went, `FindWindowW` found none and `PostMessageW(WM_CLOSE)` to the old
@@ -4303,7 +4304,7 @@ the live run is `p9-handover-e2e`'s.
 
 ### Two builds on one PC: the sign-in start and the Store CLI (2026-11-23)
 
-Checked 2026-11-23 by `docs/tasks/p9-handover-gaps.md` on the test laptop (build 26300).
+Checked 2026-11-23 on the test laptop (build 26300).
 
 - **A Run value's data change keeps its Startup switch value.** On the real `HKCU\...\CurrentVersion\Run` key, with a
   throwaway name (`WakeshotGapsCheck`, data `"C:\WakeshotGapsCheck\none.exe"`, both values deleted after) and
@@ -4320,8 +4321,8 @@ Checked 2026-11-23 by `docs/tasks/p9-handover-gaps.md` on the test laptop (build
   verified**; the code does not rely on the folder.
 - **Not verified:** that a start through `explorer.exe shell:AppsFolder\<family>!App` turns the startup task on (also
   open under "The install command's Store path"). The GitHub tray's quiet exit at sign-in relies on it for a user whose
-  only Store start was the GitHub tray's open. `p9-handover-e2e` can check it: after that first open, sign out and in,
-  and see the Store tray start by its task.
+  only Store start was the GitHub tray's open. The handover end-to-end test can check it: after that first open, sign
+  out and in, and see the Store tray start by its task.
 - **The updated hook sees a 0.1.0 Run value as the old form.** Velopack runs `--veloapp-updated` from the new exe after
   the swap of `current` ("Velopack checks for Wakeshot", item 4), and 0.1.0's install hook wrote
   the quoted `current\wakeshot-tray.exe` alone, so the hook's own exe path matches it and the value gets ` --signin`.
@@ -4331,10 +4332,11 @@ Checked 2026-11-23 by `docs/tasks/p9-handover-gaps.md` on the test laptop (build
 
 ### `wakeshot run` in two hops: the CLI side (2026-11-22)
 
-Checked 2026-11-22 by `docs/tasks/p9-cli-store.md`: the CLI's unit tests and `tests/run.rs` on the test laptop
+Checked 2026-11-22: the CLI's unit tests and `tests/run.rs` on the test laptop
 (build 26300), debug build, unpackaged, elevated test process, data folders in `%TEMP%`. The debug-only switch
 `WAKESHOT_TEST_TWO_HOPS` makes the unpackaged exe take the Store build's path (it starts itself as `--run-helper`,
-which starts the command). Nothing here ran inside a package; the packaged run is `p9-store-e2e`'s.
+which starts the command). Nothing here ran inside a package; the packaged run is left to the Store build's
+end-to-end test.
 
 - **Exit codes pass whole through two processes**: 7, 125, 126, 127, 300, 70000 and 0xC000013A from `cmd /d /c exit
   <n>` reached the test as the outer `wakeshot.exe`'s own code (the helper exits with `std::process::exit`, the outer
@@ -4442,7 +4444,7 @@ The URLs, quotes and the rest are in `docs/research/distribution.md`, section 7.
 
 ### The install command's Store path: winget codes, the Store page, the badge (2026-11-21)
 
-Read and seen 2026-11-21 for `p9-install-store-path`. Nothing was installed: the script's tests fake winget and the
+Read and seen 2026-11-21 for the install command's Store path. Nothing was installed: the script's tests fake winget and the
 release.
 
 - **winget's codes** (`doc/windows/package-manager/winget/returnCodes.md` in microsoft/winget-cli, ms.date
@@ -4488,7 +4490,7 @@ release.
 
 ### MSIX package logos, listing images and the pack script (2026-11-22)
 
-For `packaging/msix/` and `packaging/store/images/` (`docs/tasks/p9-msix-package.md`). Learn read 2026-11-21 UTC
+For `packaging/msix/` and `packaging/store/images/`. Learn read 2026-11-21 UTC
 (2026-11-22 local); the rest seen on the test laptop (Windows 11 26H2, build 26300.9974; Windows SDK 10.0.26100.9457).
 
 - **App icon files** ("Construct your Windows app's icon", ms.date 2026-07-21, updated 2026-08-05): the manifest's
@@ -4531,7 +4533,7 @@ For `packaging/msix/` and `packaging/store/images/` (`docs/tasks/p9-msix-package
 
 ### Publishing to the Store from CI: the msstore CLI, its action, the runners (2026-11-22)
 
-For `.github/workflows/release.yml` (`docs/tasks/p9-release-store.md`). Read 2026-11-22 with `gh api` on the public
+For `.github/workflows/release.yml`. Read 2026-11-22 with `gh api` on the public
 repos (source at the tags named) and on Learn. The CLI was never downloaded or run here, so everything about its
 behavior comes from its source.
 
@@ -4599,6 +4601,65 @@ behavior comes from its source.
   `wakeshot.exe` 886,784 and `wakeshot-tray.exe` 1,643,520 bytes, ARM64 845,824 and 1,491,456; packs x64 1,809,603
   and ARM64 1,727,225 bytes; bundle 3,538,791 bytes (version 1.0.0). PowerShell 7.7: a native command's stderr lines
   taken with `2>&1` do not stop a script under `$ErrorActionPreference = 'stop'`. **Seen.**
+
+### WACK on the Store bundle (2026-11-27)
+
+For the WACK check before the first Store submission. On the test laptop (Windows 11 Pro, build 26300), from the
+elevated agent shell, on the Store flavor built at commit 44ef1a5 and packed with `pack-msix.ps1 -Version 1.0.0`
+(bundle 3,557,047 bytes). Learn read 2026-11-27.
+
+- **Kit**: `C:\Program Files (x86)\Windows Kits\10\App Certification Kit\appcert.exe` 10.0.26100.9457.
+  `appcert.exe querytestids` lists 39 Store test ids. **Seen.**
+- **Command that worked**, elevated: `appcert.exe reset`, then `appcert.exe test -appxpackagepath <file>
+  -reportoutputpath <report.xml>`. It takes the `.msixbundle` (it tests the x64 package in it, `X64_ONLY="TRUE"` in
+  the report) or one `.msix`, the ARM64 one too. Exit 0, about 30 s a run. The report is XML with `OVERALL_RESULT`
+  and one `TEST` per test, each with `OPTIONAL` and `RESULT`. **Seen.**
+- **What it does with a full-trust package**: the log says "Test application type - Centennial" and "Running tests
+  without application deployment". It unpacks to `C:\WINDOWS\temp\appcert_<n>` and deletes it after; it installs
+  nothing and starts nothing, so it needs no signature (an unsigned `.msix` ran the same way). The same 24 tests run:
+  App manifest, Application count, File association verbs, Registry checks, Enterprise Features, Resource Packages,
+  Banned file analyzer, Private code signing, App resources, Branding, Debug configuration, Special use
+  capabilities, the six Windows Runtime metadata tests, Archive files usage, Blocked executables, Platform
+  appropriate files, DPIAwarenessValidation, Install signed driver and executable files, User account control run
+  level. No launch, crash or performance test. **Seen.**
+- **Installed mode** (`-packagefullname` after `Add-AppxPackage` of the bundle signed with a throwaway certificate
+  for `CN=FB1CFE2F-1735-4355-ACAD-29AD439EAEE3`): the same 24 tests, still no Wakeshot process (polled every 0.5 s).
+  DPIAwarenessValidation then says "Failed to process the binary" for both exes under `C:\Program Files\WindowsApps\`.
+  Use the path mode. **Seen.**
+- **Results on the real bundle**: overall WARNING. 21 PASS. Three items:
+  - Application count (77), `OPTIONAL="TRUE"`, FAIL: "The Microsoft Store does not support a package containing more
+    than one applications defined in the manifest" (the `App` and `Cli` apps). **Seen.**
+  - Blocked executables (88), `OPTIONAL="TRUE"`, FAIL: `CreateProcessW` and `ShellExecuteExW` in both exes, and the
+    strings "PowerShell" and "cmd.exe" in `wakeshot.exe` (in the source: `wakeshot run`'s hint for a `.ps1` file in
+    `crates/wakeshot-cli/src/run.rs`, and the command prompt fallback `command_prompt()` in
+    `crates/wakeshot-windows/src/child.rs`). **Seen.**
+  - DPIAwarenessValidation (92), `OPTIONAL="FALSE"`, WARNING: "File wakeshot.exe neither has PerMonitorV2 manifested
+    in the manifest nor calls into DPI Awareness APIs", "The app ... is not DPI Aware". The tray's manifest has it.
+    **Seen.**
+- **The DPI fix**: the same bundle with `wakeshot.exe`'s embedded manifest replaced (`mt.exe -manifest <m>
+  -outputresource:wakeshot.exe;#1`) by `crates/wakeshot-cli/wakeshot.exe.manifest` plus the tray's two lines
+  (`dpiAware` `true/pm`, `dpiAwareness` `PerMonitorV2`): DPIAwarenessValidation PASS and overall PASS, with the two
+  optional fails left. **Tested.**
+- **The fix in the repo, rerun**: the CLI manifest now has those two lines (a test in
+  `crates/wakeshot-cli/tests/manifest.rs` checks the file and that `wakeshot.exe` holds it byte for byte). A fresh
+  Store build of both CPUs: `mt.exe -inputresource:wakeshot.exe;#1` reads both lines back on x64 and ARM64. WACK on
+  the unsigned bundle (3,552,993 bytes; no certificate made, so nothing could be installed): exit 0 in 32 s, overall
+  PASS, 22 of 24 PASS, DPIAwarenessValidation PASS, only Application count and Blocked executables (both optional)
+  FAIL. The installed GitHub Wakeshot ran the whole time: no new Wakeshot process during the run (polled every
+  0.5 s), the active plan's `/qh` text the same before and after, no package installed. **Tested.**
+- **Optional tests do not decide certification**: "Optional tests for Windows Desktop Bridge apps are informational
+  only and will not be used to evaluate your app during Microsoft Store onboarding"; for Blocked executables: "If the
+  flagged file(s) is part of your application, you may ignore the warning" (Learn, "Windows Desktop Bridge app
+  tests", ms.date 2025-07-14). That page lists Application Count as a required test but describes only package
+  count, one main package and the bundle's revision 0, not apps per manifest. **Read.**
+- **The Store takes full-trust packages with several apps**: Python Install Manager (`9NQ7512CXL7T`) and Python 3.13
+  (`9PNRBTZXMB4Z`) are in the Store (`winget search --source msstore`, 2026-11-27). Their manifests in their repos,
+  `python/pymanager` `src/pymanager/appxmanifest.xml` (main, last change 2025-11-13) and `python/cpython`
+  `PC/layout/support/appxmanifest.py` (main), declare 8 and 4 apps with `runFullTrust`, the extra ones with
+  `AppListEntry="none"` behind an execution alias, the shape of Wakeshot's `Cli`. Read with `gh api`. That the
+  packages in the Store were built from those exact files is **not verified**.
+- Not verified: how the Store's own certification treats a WARNING in a required test such as DPIAwarenessValidation
+  (moot since the fix above).
 
 ### Velopack checks for Wakeshot
 
@@ -6114,7 +6175,7 @@ Checked 2026-11-05 from 11:20 on the test laptop, in a build folder of its own, 
 
 ### `windows` features for the Store build
 
-Checked 2026-11-21 by `p9-store-contracts`: reads of the `windows` 0.62.2 source in the local cargo registry, then
+Checked 2026-11-21: reads of the `windows` 0.62.2 source in the local cargo registry, then
 builds with `--locked`.
 
 - **Package identity calls are under `Win32_Storage_Packaging_Appx`.** `Storage/Packaging/mod.rs` declares `pub mod
@@ -6126,12 +6187,12 @@ builds with `--locked`.
   constants `RESTART_NO_CRASH` 1, `RESTART_NO_HANG` 2, `RESTART_NO_PATCH` 4, `RESTART_NO_REBOOT` 8.
 - **Both features leave `Cargo.lock` as it was.** With both in `crates/wakeshot-windows/Cargo.toml`, `cargo clippy`
   and `cargo build --release` of `wakeshot-core` and `wakeshot-windows` with `--locked` passed on x64 and ARM64. No
-  code calls these APIs yet, so an import of each was not compiled: not verified until the cards that call them.
+  code calls these APIs yet, so an import of each was not compiled: not verified until the code that calls them.
 
 ### The tray's Store flavor: features, tree, size and restart errors
 
-Checked 2026-11-22 by `p9-tray-bin-store`: builds of `-p wakeshot-tray` with `--locked` in a build folder of its own,
-no `RUSTFLAGS`, while other cards edited `wakeshot-windows` (numbers from one tree that had been quiet for 10
+Checked 2026-11-22: builds of `-p wakeshot-tray` with `--locked` in a build folder of its own,
+no `RUSTFLAGS`, while other agents edited `wakeshot-windows` (numbers from one tree that had been quiet for 10
 minutes), and Microsoft Learn.
 
 - **Optional `velopack` and `idna_adapter` leave `Cargo.lock` as it was.** Features `default = ["github"]`, `github =
@@ -6377,7 +6438,7 @@ Checked 2026-11-04 for `pages.yml`:
 
 ### Privacy policy page: the Store's rule and what the code does (2026-11-21)
 
-For `site/privacy.html` (`docs/tasks/p9-privacy-page.md`).
+For `site/privacy.html`.
 
 - **Store Policies 10.5.1** (Learn, "Microsoft Store Policies version 7.20", ms.date 2026-09-14, read 2026-11-21): a
   product that accesses, collects or transmits Personal Information must have a privacy policy, its URL entered in
@@ -6398,12 +6459,12 @@ For `site/privacy.html` (`docs/tasks/p9-privacy-page.md`).
   (`diagnostics.rs`, `machine_facts`, `pc_text`). **Read in the code** (grep, 2026-11-21).
 - **Network**: the only network code is Velopack's `GithubSource` in `crates/wakeshot-tray/src/velo.rs` (the GitHub
   build's updater); no other crate names an HTTP client (grep of `crates/` and the `Cargo.toml` files, 2026-11-21).
-  That the Store build makes no network calls follows from the Phase 9 design (no Velopack in the Store exe, a CI
-  check that its tree has none); **not verified** on a built Store exe yet.
+  That the Store build makes no network calls follows from its design (`docs/architecture.md` sections 2 and 10: no
+  Velopack in the Store exe, a CI check that its tree has none); **not verified** on a built Store exe yet.
 
 ### Store listing fields, screenshots and trailers for an MSIX app (2026-11-21)
 
-For `packaging/store/` (`docs/tasks/p9-store-listing.md`). All read on Learn on 2026-11-21; this supersedes the
+For `packaging/store/`. All read on Learn on 2026-11-21; this supersedes the
 listing limits in `research/launch.md` section 3, "Listing needs", where they differ.
 
 - **Listing text** ("Add and edit Store listing info for MSIX app", ms.date 2025-06-05, updated 2026-08-24):
