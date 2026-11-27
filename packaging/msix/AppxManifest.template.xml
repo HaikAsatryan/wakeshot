@@ -3,7 +3,8 @@
   The Store package's manifest. pack-msix.ps1 fills the Identity's Version (X.Y.Z.0) and ProcessorArchitecture (x64
   or arm64); the rest is the same in every package of a bundle, as the Store asks.
   Identity, Publisher and PublisherDisplayName are the Partner Center values, case and all: the Store refuses any
-  other (docs/phases/09-store.md). The logos come from crates/wakeshot-windows/src/tray/art.rs.
+  other (docs/architecture.md section 6, "The Store build's package"). The logos come from
+  crates/wakeshot-windows/src/tray/art.rs.
 -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
@@ -42,8 +43,8 @@
         </uap5:Extension>
       </Extensions>
     </Application>
-    <!-- The wakeshot command: hidden from Start, reached through the alias. Shaped as the alias tested in
-         p9-spike-manifest. -->
+    <!-- The wakeshot command: hidden from Start, reached through the alias. Shaped as the alias tested in a test
+         package (docs/research.md, "MSIX: startup task, alias, deferred updates, restart, bundle and tray icon"). -->
     <Application Id="Cli" Executable="wakeshot.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="Wakeshot command" Description="The wakeshot command for terminals and scripts."
         BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" AppListEntry="none" />

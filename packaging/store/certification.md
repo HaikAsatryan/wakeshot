@@ -59,7 +59,7 @@ functionality, and features", and 10.1.5 limits only acquisition of other produc
 Store's own page that line reads as another place to download it, Learn asks for no URLs in the description, and a
 failed certification costs up to three business days more. The viewer is already on the Store page, so the Store cut
 simply drops the install line (an empty `install` for a Store render, or a second end card); the rest stays. The
-trailer also needs the 16:9 Super hero art to show at the top, which no card makes yet.
+trailer also needs the 16:9 Super hero art to show at the top, which is not made yet.
 
 Change it when: a Store cut of the video and a Super hero art image exist (then upload both in a listing update, with
 the title from the listing files), or Microsoft confirms the repo address is fine in a trailer.
