@@ -4661,6 +4661,105 @@ elevated agent shell, on the Store flavor built at commit 44ef1a5 and packed wit
 - Not verified: how the Store's own certification treats a WARNING in a required test such as DPIAwarenessValidation
   (moot since the fix above).
 
+### Store build end to end (2026-11-27)
+
+On the test laptop (Windows 11 Pro 26H2, build 26300.9974), with `packaging/store-e2e.ps1` run from the elevated
+agent shell: the Store flavor built at commit 3cf93e6, packed with `pack-msix.ps1 -Version 1.0.0` (x64 and ARM64),
+the bundle signed with a throwaway certificate for `CN=FB1CFE2F-1735-4355-ACAD-29AD439EAEE3`, so the family is the
+real one, `Haik.Wakeshot_ys8fx5e73rvh0`. Every install, removal, reset and `wakeshot` call ran at Medium (Windows
+PowerShell 5.1 started through a shortcut that `explorer.exe` opens; each job logged `whoami /groups`); the tray
+started from `shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App` through Explorer. Power writes went to an active copy
+of Balanced. Seen in the script's logs (three runs from 19:43 to 20:57 local, the last two with every step), the
+package's `LocalState\logs\wakeshot.log`, `powercfg`, the power API read every 50 to 100 ms, process lists and, in the
+last run, a `Win32_ProcessStartTrace` watch. The screen was locked (LogonUI ran) in the first two runs and unlocked
+at the last run's first start.
+
+- **Install and first start.** `Add-AppxPackage` of the bundle: 0.7 to 0.9 s, `SignatureKind` Developer. The tray:
+  Medium, identity `Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0`, command line the exe alone, parent Explorer, no
+  guard. Its start header says `Package: Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0 (Store build)` and "the Microsoft
+  Store updates Wakeshot", and the log says "the GitHub build is installed too". Data in LocalState (`config.json`,
+  `state.json`, `logs\wakeshot.log`); no `%USERPROFILE%\.wakeshot` while nothing holds. **Seen.**
+- **The notice of the real package.** Screen unlocked: the "two copies" notice showed with the header "Wakeshot" and
+  the package's logo, the title "Two copies of Wakeshot" and the body "Wakeshot from GitHub is also installed. Only
+  one copy runs at a time. Click to remove the GitHub copy." (a screen capture 4 s after the start; not clicked). So
+  the test package's exe name and "Private" ("MSIX: startup task, alias, ...", "The balloon header") do not happen
+  with the real package. With the screen locked the tray logged no `OtherCopy` line (held until unlock, as the core
+  does), but a first run logged `notice shown: FirstRun`: the core notifies FirstRun while it handles `Started`,
+  before the `Session(Locked)` event that comes next (`core.rs`, `tray_mode.rs` `first_events`). **Seen**, the
+  reason by code reading.
+- **Startup task.** No `...\AppModel\SystemAppData\Haik.Wakeshot_ys8fx5e73rvh0\WakeshotStartup` key after the
+  install, nor after a `wakeshot` call through the alias; `State` 2 after the first start from `shell:AppsFolder`;
+  still 2 after the update to 1.0.1.0. Not tested: a start by the task at sign-in, so whether it passes arguments.
+  **Seen.**
+- **Keep awake through the alias** (`%LOCALAPPDATA%\Microsoft\WindowsApps\wakeshot.exe keep-awake 30m`): the copy's
+  lid action AC and DC 1 to 0 and battery sleep 18000 to 0 within a second; the journal in
+  `%USERPROFILE%\.wakeshot\journal.json`, every entry naming the copy; no `WakeshotRestore` value in the real HKCU
+  `RunOnce` (the log: "Store build: no RunOnce value"); `keep-awake off` put every `powercfg /qh` line of the copy
+  back, deleted the journal and its folder, and the guard ended with 0. **Seen.**
+- **The guard has no package identity.** Medium, parent Explorer, command line `--guard <pid> <start> <event>
+  <LocalState> <profile>\.wakeshot`, and its lines land in LocalState's log, not in the GitHub build's; but
+  `GetPackageFamilyName` on its handle gives 15700 and `GetApplicationUserModelId` 15703 (the tray's handle gives
+  the family and `Haik.Wakeshot_ys8fx5e73rvh0!App`). Every guard of every run. This differs from the test package of
+  2026-11-21, whose Explorer-parented child kept the identity ("MSIX: removal and update while the app runs"); why is
+  not found. **Seen.**
+- **`wakeshot run` through the alias.** Two hops: the alias process and the helper (`--run-helper <pid>:<start>
+  "<LocalState>" "<profile>\.wakeshot" -- <command>`) have the package identity, the command (a C# probe outside the
+  package) has none and runs at Medium; its HKCU value and new `%LOCALAPPDATA%` folder are real. Its line came
+  through a pipe and, in a console, was read back from the console buffer. Exit codes 300, 70000 and -2 came back
+  whole; a missing exe gave 127, a `.ps1` 126; `--run-helper` typed by hand gave "unknown option" and 2.
+  `GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)` to the console while the command waited: `wakeshot` exited 0xC000013A
+  and the command was gone. From the elevated shell: exit 300, the command without identity. With Automatic on, the
+  hold file was `holds\run-<command pid>.json`, the tray logged "Hold file run-<pid>.json counts", `state.json` listed
+  `probe` under `holding`, and the file went when the command ended. Log lines: `run: helper started, pid N`, `run:
+  probe started, pid N`, `run: probe exited with 300 (0x0000012C)`. **Seen.**
+- **Removal during a hold** (Medium `Remove-AppxPackage`): it returned after 0.5 to 0.6 s; the tray's restore had the
+  values back 0.11 s after the call, it stopped the guard (exit 0) and ended with 0 at 0.17 to 0.19 s; then
+  `%LOCALAPPDATA%\Packages\Haik.Wakeshot_ys8fx5e73rvh0` was gone (LocalState with it), the journal and its folder too,
+  and no process of the package was left. **Seen.**
+- **Removal with the tray frozen** (`NtSuspendProcess`): the removal returned after 33.7 to 34.0 s; Windows ended the
+  tray at 33.1 to 33.6 s with exit code 1; the guard, which removal does not end, restored the copy, the active plan,
+  0.09 to 0.12 s later and ended with 0; the package folder went 0.2 to 0.3 s after that restore, though the guard
+  had its log open there. No tray started in the next 150 s. So a guard restores to the active plan after its
+  package is removed. **Seen.**
+- **Give-up after a removal** (the frozen tray, and `Local\Wakeshot.Journal` held by a Medium helper so every restore
+  fails): the guard ended with 1 about 115 s after the tray ended; no `wakeshot-tray.exe` started (a
+  `Win32_ProcessStartTrace` watch saw none); the journal stayed in `.wakeshot`, naming the copy, and the copy stayed
+  held. With no identity the guard has no family, so its package check reads nothing (`recovery.rs`,
+  `package_installed` is `None`) and the give-up took the plain tray start, which cannot start a removed package's
+  exe; the Store rule of two package reads did not run. Why the end came about 5 s later than the retry timing
+  alone gives: not found. While that guard ran on for almost 2 minutes after the removal, with the log it opened in
+  LocalState, the package folder was already gone (checked every 5 s from a second shell). **Seen**, the reason by
+  code reading.
+- **A reinstall restores a leftover journal.** The next `Add-AppxPackage` made the tray start, and its startup restore
+  put the copy back and deleted the journal and its folder before any other work. **Seen.**
+- **Windows starts the tray again after a removal or reset closed it.** After a removal (a clean Quit, or a frozen
+  tray ended by Windows) the next `Add-AppxPackage`, and after a reset the reset itself, made `sihost.exe` start the
+  tray with `--restarted` about 0.1 s later (the `RegisterApplicationRestart` command line). One of those trays had run
+  only 39 s, under the 60 s that `RegisterApplicationRestart` names. Such a tray starts before anything writes
+  `config.json`, so as a first run it copied Automatic from the GitHub build. **Seen.**
+- **Update while the tray runs** (1.0.1.0, the same exes, as a bundle): plain and `-ForceApplicationShutdown` both
+  failed after about 5.4 s with 0x80073D02 ("Unable to install because the following apps need to be closed
+  Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0"), and the same tray ran on and held.
+  `-DeferRegistrationWhenPackagesAreInUse` returned OK in 0.4 to 0.7 s, the tray ran on, 1.0.0.0 stayed the installed
+  one; after `keep-awake off` and a plain `taskkill` (Quit, exit 0) the start from `shell:AppsFolder` ran 1.0.1.0,
+  its start header named it, and only 1.0.1.0 was installed. A plain 1.0.1.0 `.msix` over the bundle install failed in all three ways with 0x80073CF3
+  (the deployment log: "Failure in the Resolved state handler" right after "Preferred package version for package
+  family is changing"); as a bundle it worked. **Seen**; that a bundle install needs a bundle update in general is an
+  inference from this one case.
+- **Reset during a hold** (Medium `Reset-AppxPackage`): it returned after about 0.5 s; the tray got the same close
+  as at a removal and restored at once (values back 0.12 s after the call), stopped the guard and ended with 0; the
+  journal and its folder were gone; LocalState was left empty (seen empty right after the reset; a moment later the
+  restarted tray had written new files); `Get-AppxPackage` read no package right after the reset returned, and the
+  package again 0.4 s after the tray ended. **Seen.**
+- **Give-up after a reset** (the frozen tray, the journal lock held): the reset returned after 33.7 s; Windows ended
+  the frozen tray (exit 1) and sihost.exe started the tray with `--restarted` 1.7 s later; that tray could not restore
+  while the lock was held. The guard ended with 1 about 110 s after the tray ended, and a `wakeshot-tray.exe` started
+  then with Explorer as parent (the guard's give-up start), which no 1 s process poll saw and which wrote nothing to
+  the GitHub build's log, so it ended at once (inference: the tray mutex was taken). The restarted tray put the copy
+  back 0.5 s after the lock was freed. **Seen.**
+- Not tested here: the guard's give-up rule with the package identity (the guard has none), a sign-in start by the
+  startup task, the Store's own update path, a Store-signed package, build 26100.
+
 ### Velopack checks for Wakeshot
 
 Checked 2026-11-03 between 21:50 and 22:15 on the test laptop. A throwaway
