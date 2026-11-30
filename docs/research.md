@@ -4364,6 +4364,68 @@ Checked 2026-11-23 on the test laptop (build 26300).
   2026-11-27. An update from a real 0.1.0 install: **not verified** (`packaging/e2e-update.ps1` builds every version
   from the current source, so its Run value has `--signin` from the first install).
 
+### Two builds on one PC: the handover live (2026-11-30)
+
+On the test laptop (build 26300.9974, on battery, lid open, screen locked: LogonUI ran), code at commit 0e2da97, x64:
+the tester's real GitHub 0.1.0 install; the same code as the Store build 1.0.0.0 (`pack-msix.ps1`, signed with a one-day
+certificate, so the real family) and as a GitHub 1.0.0 (`pack.ps1`; its tray still logs "Wakeshot 0.1.0", the
+version in `Cargo.toml`). Every install, Setup run, removal and tray start went through Explorer at Medium. Holds
+(Automatic, an agent was working) ran on an active copy of Balanced, its battery sleep 3600. Two full runs (22:36 and
+22:41 local); the times are the second run's unless said, the first's are alike. Seen in both builds' logs, process
+handles opened in the script, a process start and stop trace, and a sample every 100 ms of the `wakeshot-tray.exe`
+processes and the `Wakeshot.Loop` windows. The script is not in the repo: it replaces a real install.
+
+- **Store tray opened while GitHub 0.1.0 runs and holds.** Installing the package (0.8 s) changed nothing for the GitHub
+  tray. After `explorer.exe shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App` the Store process was born 0.51 s later,
+  asked 0.04 s after that, and had the mutex **0.094 s after the ask** (0.089 s in the first run). The GitHub tray
+  logged each value back on the copy, "journal deleted", "RunOnce value WakeshotRestore removed", "restore of every
+  plan: found journal entries; 0 entries left" and "ends with code 0"; its guard ended too. The Store log: "a GitHub
+  tray runs (pid N): asked it to quit", "the GitHub tray quit; this tray starts", "first run: Automatic on copied from
+  the GitHub build's config.json", "the GitHub build is installed too". Its `config.json` has Automatic on, as the
+  GitHub one; the GitHub file kept its bytes. The Store tray (Medium, package, no arguments) then held on the copy
+  itself.
+- **The same with GitHub 1.0.0** (the package removed first, so that tray runs; then installed again): 0.100 s from the
+  ask to the mutex, the same lines. Before the first open, `wakeshot status` through the alias said "Wakeshot from
+  GitHub is running; open Wakeshot from Start to switch to the Store copy.", exit 0, and wrote no `config.json`, so
+  the first-run copy still happened.
+- **A GitHub 0.1.0 start while the Store tray runs** (its Start menu shortcut): one process, exit 0, gone before any
+  sample and before a tight poll could open it, no line in the GitHub log, the Store tray untouched (process trace).
+- **GitHub 1.0.0 started while the Store package is installed** (no tray running, no journal): "startup restore done: no
+  journal entry is left", "Wakeshot from the Microsoft Store is installed: this tray hands over to it and exits", "the
+  tray mutex is let go and Explorer opens Wakeshot from the Microsoft Store", 0.50 s later "the Store tray runs (pid N);
+  this tray exits", exit 0. It lived 0.57 s, wrote no power value and no journal, and never had a loop window. The
+  Store tray's log starts 0.40 s after the open. This is the open the older sections call not verified.
+- **The same with `--signin`**, after the Store tray had run and quit: "... the Store copy's own startup entry decides,
+  so this tray exits without opening it", exit 0 after 39 ms, no Store tray in the next 8 s. A real sign-in: **not
+  verified**.
+- **Never two trays.** 1,100 samples in the second run (one gap of 411 ms, else about 110 ms) and 1,162 in the first
+  (one of 437 ms): none with two `Wakeshot.Loop` windows. Two tray processes at once only inside a handover, 4 samples
+  of the second run, under 0.25 s each: a Store tray that waits for the mutex while the GitHub tray quits, or a GitHub
+  tray that gave its mutex away while the Store tray starts. The 0.1.0 start above ended between two samples.
+- **Notices on a locked screen.** On a first run with both events, the log had no notice line in the 44 s and 20 s the
+  tray then ran: neither `FirstRun` nor `OtherCopy` was shown ("Store build end to end", "The notice of the real
+  package": FirstRun waits too now). The unlock was not waited for. The click on an older notice in the notification
+  center: **not tried** (locked).
+- **The click's command.** `UninstallString` is `"<install folder>\Update.exe" --uninstall` after 1.0.0's Setup too, and
+  that exe is there; the code adds `--silent` and asks Yes or No first (`handover.rs`). Not clicked.
+- **Setup downgrades.** `Setup.exe --silent` of the released 0.1.0 over 1.0.0: exit 0 in 0.7 s, no version check, no
+  question. Source read at tag 1.2.161: `install.rs` calls `show_overwrite_repair_dialog`, which answers yes when silent
+  (`l18n/src/dialogs.rs`; with dialogs it says "Downgrade"); it stops processes of the folder, renames the folder,
+  extracts, runs the install hook, and puts the renamed folder back if that fails. 0.1.0's install hook wrote the Run
+  value without `--signin` again, so the old exe never meets an argument it does not know. Against a copy taken before:
+  every file equal (SHA-256) but `packages\.betaId`, which was gone; in the registry only `InstallDate` of the uninstall
+  key differed; shortcut, `config.json`, notice key and Path equal. Setup 1.0.0 over 0.1.0: exit 0 in 0.7 s, the Run
+  value gets `--signin`, no tray is started, `config.json` kept. **Verified**.
+- **For test scripts.** `Win32_ProcessStopTrace` has a cut `ProcessName`: a filter on `wakeshot-tray.exe` matched
+  nothing, `LIKE 'wakeshot-tr%'` matched, while `Win32_ProcessStartTrace` has it whole; the `TIME_CREATED` of both
+  came in steps of about 1 s and up to 1.3 s late, so take times from a process handle. Windows gave an ended tray's
+  pid to a new guard 43 s after its end, so key samples by pid and start time. `New-SelfSignedCertificate` also puts a
+  keyless copy in `Cert:\CurrentUser\CA`, which stays when the one in `CurrentUser\My` is removed. PowerShell 7.7 from
+  the Store is packaged with both write virtualizations off in its manifest; a test value in HKCU and a file in
+  `%LOCALAPPDATA%` it wrote were seen by a process outside its package.
+- **Not verified:** a quit slower than 0.1 s (the 20 s and 120 s waits), an elevated GitHub tray, a real sign-in with
+  both builds, the notices after an unlock, an update (not Setup) from 0.1.0 to 1.0.0, ARM64.
+
 ### `wakeshot run` in two hops: the CLI side (2026-11-22)
 
 Checked 2026-11-22: the CLI's unit tests and `tests/run.rs` on the test laptop
