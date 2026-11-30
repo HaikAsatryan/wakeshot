@@ -39,16 +39,21 @@ The steps:
    34 s, the guard restores and exits (whether before or after LocalState goes is logged), and no tray starts in the
    next 2.5 minutes. LocalState must be gone at the end.
    6b (unless -SkipGiveUp). The same, with Local\Wakeshot.Journal held by a Medium helper so every restore fails: after
-   about 2 minutes the guard gives up and exits 1, no wakeshot-tray.exe starts at all (a process start trace), and the
-   journal stays. 6c. Install again: the first start restores that journal.
+   about 2 minutes the guard reads its package twice, 5 s apart, finds it gone, gives up and exits 1, no
+   wakeshot-tray.exe starts at all (a process start trace), and the journal stays. The log opens its file for each
+   line and makes no folder, so the script makes LocalState\logs again once the removal has deleted it, to read what
+   the guard decided. 6c. Install again: the first start restores that journal.
 7. Covered by unit tests (the give-up rule needs a fault hook); 6b runs it live.
 8. Hold, then Add-AppxPackage of 1.0.1.0 (a bundle when the input is one): plain, -ForceApplicationShutdown and
    -DeferRegistrationWhenPackagesAreInUse. The tray keeps running and holding; after `keep-awake off` and Quit (a plain
    taskkill), the next start runs 1.0.1.0.
 9. Hold, then Reset-AppxPackage at Medium: what the tray logged, LocalState emptied, where the journal is, values back
-   at once or at the next start. 9b (unless -SkipGiveUp). Reset with a frozen tray and the journal lock held: the
-   guard gives up and exits 1, every tray start is listed, one tray with the package identity runs after it (Windows
-   starts the tray again after a reset), and that tray restores once the lock is free.
+   at once or at the next start. 9b (unless -SkipGiveUp). Reset with a frozen tray and the journal lock held: Windows
+   starts the tray again after a reset; the guard gives up, asks Explorer to open the package's app and exits 1; the
+   tray that this starts finds the other one and exits; the first one restores once the lock is free. 9c. The same, but
+   the script ends the tray that Windows started, so the guard's ask has to bring the app: one tray, with the package
+   identity and no arguments, which restores once the lock is free. Every tray start and every explorer.exe start is
+   listed.
 
 The end, whatever stops the run: Quit or end every process of the package, remove the package at Medium, put back the
 active plan and its values if they differ, delete the copy, delete the probe's value and folders, remove the
@@ -79,7 +84,7 @@ param(
     [Parameter(Mandatory)]
     [string] $WorkDir,
 
-    # Leaves out 6b, 6c and 9b, about 8 minutes of waits for the guard's 2 minute give-up.
+    # Leaves out 6b, 6c, 9b and 9c, about 11 minutes of waits for the guard's 2 minute give-up.
     [switch] $SkipGiveUp
 )
 
@@ -453,9 +458,11 @@ function Wait-Tray([double] $Seconds) {
 function Start-Tray([string] $Check) {
     Start-Process -FilePath $Explorer -ArgumentList $AppsFolder
     $tray = Wait-Tray 30
-    Test-Check "$Check`: the tray starts from $AppsFolder" ($null -ne $tray) 'no tray within 30 s'
+    Test-Check "$Check`: a tray runs after the start from $AppsFolder" ($null -ne $tray) 'no tray within 30 s'
     if ($tray) {
-        Info "$Check`: tray $(Format-Process $tray)"
+        # After a removal or a reset Windows may have started the tray already, and then this start only found it.
+        $by = if ($tray.CommandLine -match '\s--restarted\s*$') { 'started by Windows before this start' } else { 'started by this start' }
+        Info "$Check`: tray $by`: $(Format-Process $tray)"
         # Its start header and first state file come within a second or two.
         $null = Wait-Until 10 { Test-Path -LiteralPath $StateFile }
     }
@@ -771,6 +778,136 @@ function Stop-TrayTrace([string] $Id) {
     $starts
 }
 
+# Every start of explorer.exe with its command line, which the process start trace does not carry. Polled by WMI each
+# 0.1 s, so one that ends sooner is missed; the guard's log line is the proof, this is a second sight of it.
+function Start-ExplorerWatch([string] $Id) {
+    $null = Register-CimIndicationEvent -Query "SELECT * FROM __InstanceCreationEvent WITHIN 0.1 WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name='explorer.exe'" -SourceIdentifier $Id
+}
+
+function Stop-ExplorerWatch([string] $Id) {
+    $events = @(Get-Event -SourceIdentifier $Id -ErrorAction SilentlyContinue)
+    Unregister-Event -SourceIdentifier $Id -ErrorAction SilentlyContinue
+    $starts = @(foreach ($e in $events) {
+            $new = $e.SourceEventArgs.NewEvent.TargetInstance
+            "pid $($new.ProcessId) at $(Stamp $new.CreationDate.ToUniversalTime()), parent $($new.ParentProcessId), command line: $($new.CommandLine)"
+        })
+    $events | Remove-Event -ErrorAction SilentlyContinue
+    $starts
+}
+
+# The time at the start of the one log line that matches, or $null.
+function Get-LineTime([string] $Text, [string] $Pattern) {
+    $line = @($Text -split "`r?`n" | Where-Object { $_ -match $Pattern })
+    if ($line.Count -ne 1 -or $line[0] -notmatch '^(\S+)\s') { return $null }
+    [datetimeoffset]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+}
+
+# A locked screen holds the notices back, so the two are shown together.
+function Show-Notices([string] $Check, [string] $Text) {
+    $shown = @([regex]::Matches($Text, 'notice shown: (\w+)') | ForEach-Object { $_.Groups[1].Value })
+    Info "$Check`: screen locked now (LogonUI runs) $([bool](Get-Process -Name LogonUI -ErrorAction SilentlyContinue)); notices shown: $(if ($shown) { $shown -join ', ' } else { 'none' })"
+}
+
+# Steps 9b and 9c: a reset with a frozen tray and the journal lock held. Windows starts the tray again after the reset;
+# -EndRestarted ends that tray, so only the guard's own ask to Explorer can bring the app. Gives back the tray that runs
+# in the end.
+function Invoke-ResetGiveUp([string] $Check, $Tray, [string] $Target, [switch] $EndRestarted) {
+    $guard = Start-Hold $Check
+    if (-not $guard) { throw "no guard, so $Check cannot go on" }
+    $trayWatch = [StoreE2e.Watch]::new([int]$Tray.ProcessId)
+    $guardWatch = [StoreE2e.Watch]::new([int]$guard.ProcessId)
+    $lock = Start-Lock $Check
+    Freeze $Check $Tray
+    # Every tray that comes, once each: Windows' restart after the reset, the guard's start, a start that hands over.
+    $script:traysSeen = [ordered]@{}
+    $record = {
+        foreach ($t in @(Get-StoreTrays)) {
+            # A string key: an int on an ordered dictionary is a position, not a key.
+            if (-not $script:traysSeen.Contains("$($t.ProcessId)")) {
+                $script:traysSeen["$($t.ProcessId)"] = "seen $(Stamp (Get-Date).ToUniversalTime()): $(Format-Process $t)"
+            }
+        }
+    }
+    $githubFrom = Get-FileLength $GithubLog
+    $trace = "trace-$($Check -replace '\W')"
+    Start-TrayTrace $trace
+    Start-ExplorerWatch "$trace-explorer"
+    $r = Invoke-Appx $Check 'Reset' $Target
+    Test-Check "$Check`: reset" ($null -ne $r -and $r.Ok) "$(if ($r) { "$($r.HResult) $($r.Error)" })"
+    # The reset emptied LocalState, so a tray started now would copy Automatic from the GitHub build and hold for the
+    # agents that run this test.
+    Invoke-OneCli $Check @('automatic', 'off') 'Automatic is off.'
+    $restarted = Wait-Tray 30
+    Test-Check "$Check`: Windows started the tray again after the reset" ($restarted -and $restarted.CommandLine -match '\s--restarted\s*$') "$(if ($restarted) { Format-Process $restarted } else { 'no tray within 30 s' })"
+    & $record
+    $early = ''
+    if ($EndRestarted -and $restarted) {
+        # Its startup restore has met the held lock by now.
+        Start-Sleep -Seconds 5
+        $early = Read-Text $StoreLog
+        Info "$Check`: guards before the restarted tray is ended: $((@(Get-StoreGuards) | ForEach-Object { "pid $($_.ProcessId) $($_.CommandLine)" }) -join '; ')"
+        Stop-Process -Id ([int]$restarted.ProcessId) -Force
+        $null = Wait-Until 10 { -not (Get-Process -Id ([int]$restarted.ProcessId) -ErrorAction SilentlyContinue) } 100
+        Info "$Check`: ended the restarted tray pid $($restarted.ProcessId) by $(Stamp (Get-Date).ToUniversalTime()); trays left: $(@(Get-StoreTrays).Count)"
+    }
+    $null = Wait-Until 220 { & $record; $guardWatch.Ended } 1000
+    Info "$Check`: tray ended $(Stamp $trayWatch.ExitUtc) code $($trayWatch.ExitCode), guard ended $(Stamp $guardWatch.ExitUtc) code $($guardWatch.ExitCode)"
+    $script:Times["give-up after reset ($Check): guard end after the tray end (s)"] = Seconds $trayWatch.ExitUtc $guardWatch.ExitUtc
+    Test-Check "$Check`: the guard gave up and ended with code 1" ($guardWatch.Ended -and $guardWatch.ExitCode -eq 1) "ended $($guardWatch.Ended), code $($guardWatch.ExitCode)"
+    $null = Wait-Until 40 { & $record; $false } 1000
+    foreach ($k in $script:traysSeen.Keys) { Info "$Check`: tray $($script:traysSeen[$k])" }
+    $starts = @(Stop-TrayTrace $trace)
+    Info "$Check`: wakeshot-tray.exe starts seen from the reset on: $(if ($starts) { $starts -join '; ' } else { 'none' })"
+    $explorers = @(Stop-ExplorerWatch "$trace-explorer")
+    Info "$Check`: explorer.exe starts seen from the reset on: $(if ($explorers) { $explorers -join '; ' } else { 'none' })"
+    $text = Read-Text $StoreLog
+    Show-Lines "$Check`: the guard's last lines" ($text -split "`r?`n" | Where-Object { $_ -match '\sguard\s.*(failed, the last|still fails|gave up)' } | Out-String)
+    $asked = 'restore still fails after \d+ s: asked Explorer to open Wakeshot''s package to keep trying and warn'
+    Test-Check "$Check`: the guard asked Explorer to open the package's app" ($text -match $asked -and $text -match 'gave up after \d+ s and asked Explorer to open Wakeshot''s package') 'no such lines'
+    Test-Check "$Check`: the guard started no exe by its path" ($text -notmatch 'started the tray \(pid') 'such a line is there'
+    Test-Check "$Check`: two tray starts in all: Windows' restart and the guard's ask" ($starts.Count -eq 2) ($starts -join '; ')
+    $askedAt = Get-LineTime $text $asked
+    Info "$Check`: the guard asked Explorer at $(if ($askedAt) { Stamp $askedAt } else { 'no line' })"
+    # Windows starts the tray again after a reset that closed it (RegisterApplicationRestart), so --restarted is a right
+    # start here too; it is the one argument the tray takes alone (mode.rs).
+    $withId = @(Get-StoreTrays | Where-Object { [StoreE2e.Native]::PackageOf([int]$_.ProcessId) -eq $Target })
+    $new = if ($withId.Count -eq 1) { $withId[0] } else { $null }
+    $seenNow = "$((@(Get-StoreTrays) | ForEach-Object { Format-Process $_ }) -join '; ')"
+    if ($EndRestarted) {
+        $fresh = $new -and $restarted -and [int]$new.ProcessId -ne [int]$restarted.ProcessId -and (Test-NoArguments $new)
+        Test-Check "$Check`: the ask brought one tray, with the package identity and no arguments" $fresh $seenNow
+        if ($new) {
+            $bornAt = $new.CreationDate.ToUniversalTime()
+            Info "$Check`: the tray the ask brought: $(Format-Process $new), started $(Stamp $bornAt), Explorer is pid $([StoreE2e.Native]::ShellPid())"
+            Test-Check "$Check`: it runs at Medium" ([StoreE2e.Native]::Integrity([int]$new.ProcessId) -like 'Medium*') ([StoreE2e.Native]::Integrity([int]$new.ProcessId))
+            Test-Check "$Check`: it started within 10 s of the ask" ($askedAt -and [math]::Abs(($bornAt - $askedAt).TotalSeconds) -le 10) "started $(Stamp $bornAt)"
+            $from = $text.IndexOf("starts: tray, pid $($new.ProcessId)")
+            Test-Check "$Check`: its start header names the package and the Store build" ($from -ge 0 -and $text.Substring($from) -match "start: Package: $([regex]::Escape($Target)) \(Store build\)") 'no such line'
+        }
+    } else {
+        $rightLine = $new -and ((Test-NoArguments $new) -or $new.CommandLine -match '^\s*"[^"]+"\s+--restarted\s*$')
+        Test-Check "$Check`: one tray with the package identity runs after the give-up" $rightLine $seenNow
+        # Only a tray that counts itself as the Store build looks for another tray's package and logs this.
+        $exits = $restarted -and $text -match "another Store tray runs \(pid $($restarted.ProcessId), package $([regex]::Escape($Family))\); this one exits"
+        Test-Check "$Check`: the tray the ask brought counts as the Store build, saw the running one and exited" $exits 'no such line'
+    }
+    Show-Lines "$Check`: lines added to the GitHub build's log" (Read-Text $GithubLog $githubFrom)
+    Test-Check "$Check`: the copy is still held while the lock is held" (Test-Held (Get-CopyValues)) (Format-Values (Get-CopyValues))
+    $freed = Stop-Lock $Check $lock
+    $back = Wait-Until 120 { (Test-Start (Get-CopyValues)) -and -not (Test-Path -LiteralPath $JournalDir) } 500
+    $backSeen = (Get-Date).ToUniversalTime()
+    Info "$Check`: values back by $(Seconds $freed $backSeen) s after the lock was free: $back"
+    Test-Check "$Check`: the running tray restores once the lock is free" $back "$(Format-Values (Get-CopyValues)); journal folder $(Test-Path -LiteralPath $JournalDir)"
+    Test-CopyBack $Check
+    $text = Read-Text $StoreLog
+    Show-Notices $Check $text
+    Save-Log "$($Check -replace '\W')-tray.log" $text
+    if ($early) { Save-Log "$($Check -replace '\W')-tray-early.log" $early }
+    $trayWatch.Dispose()
+    $guardWatch.Dispose()
+    if ($new) { $new } else { $Tray }
+}
+
 # ---- Refusals: nothing has changed yet.
 
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -875,6 +1012,7 @@ $script:CopyStart = $null
 $script:Frozen = [Collections.Generic.List[int]]::new()
 $script:Locks = [Collections.Generic.List[string]]::new()
 $script:CertAdded = $false
+$script:MadeData = $false
 $null = [StoreE2e.Native]::KeepSystemOn($true)
 
 try {
@@ -1309,7 +1447,7 @@ static class Probe {
     Test-Check 'step 6: the guard ended with code 0' ($guardWatch.Ended -and $guardWatch.ExitCode -eq 0) "ended $($guardWatch.Ended), code $($guardWatch.ExitCode)"
     Test-CopyBack 'step 6'
     Test-Check 'step 6: journal and its folder gone' (-not (Test-Path -LiteralPath $JournalDir)) "$JournalDir exists"
-    Test-Check 'step 6: LocalState gone, though the guard had its log open' (-not (Test-Path -LiteralPath $LocalState)) "$LocalState exists: $((Get-ChildItem -LiteralPath $LocalState -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object FullName) -join ', ')"
+    Test-Check 'step 6: LocalState gone' (-not (Test-Path -LiteralPath $LocalState)) "$LocalState exists: $((Get-ChildItem -LiteralPath $LocalState -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object FullName) -join ', ')"
     $script:Times['frozen tray: guard restore after the tray end (s)'] = if ($script:backAt) { Seconds $trayEnd $script:backAt } else { $null }
     Watch-NoTray 'step 6' 150
     Test-NoStoreProcess 'step 6'
@@ -1333,6 +1471,13 @@ static class Probe {
         $r = Invoke-Appx 'step 6b' 'Remove' $script:OldFull
         Test-Check 'step 6b: removal' ($null -ne $r -and $r.Ok) "$(if ($r) { "$($r.HResult) $($r.Error)" })"
         $started = if ($r) { ([datetime]$r.Started).ToUniversalTime() } else { (Get-Date).ToUniversalTime() }
+        $goneAfter = Wait-Until 10 { -not (Test-Path -LiteralPath $PackageData) } 100
+        Test-Check 'step 6b: the package data folder gone while the guard runs' ($goneAfter -and -not $guardWatch.Ended) "folder gone $goneAfter, guard ended $($guardWatch.Ended)"
+        if ($goneAfter) {
+            $script:MadeData = $true
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $StoreLog) | Out-Null
+            Info "step 6b: made $(Split-Path -Parent $StoreLog) again, for the guard's lines only, at $(Stamp (Get-Date).ToUniversalTime())"
+        }
         $script:trayDuring = @()
         # Get-StoreTrays leaves out the frozen tray, so any tray seen here is a new one.
         $null = Wait-Until 220 { if (-not $script:trayDuring) { $script:trayDuring = @(Get-StoreTrays) }; $guardWatch.Ended } 1000
@@ -1348,7 +1493,22 @@ static class Probe {
         Test-Check 'step 6b: the copy is still held' (Test-Held (Get-CopyValues)) (Format-Values (Get-CopyValues))
         $j = Get-JournalFile
         Test-Check 'step 6b: the journal stays in the profile folder and names the copy' ($j -and -not (@($j.entries) | Where-Object plan -ne $script:Copy)) "journal $(Test-Path -LiteralPath $Journal)"
-        Test-Check 'step 6b: LocalState gone' (-not (Test-Path -LiteralPath $LocalState)) "$LocalState exists"
+        $text = Read-Text $StoreLog
+        Show-Lines 'step 6b: what the guard logged into the folder made again' $text
+        Save-Log 'step6b-guard.log' $text
+        $lastTry = Get-LineTime $text 'recovery: try \d+ failed, the last: '
+        $ruled = Get-LineTime $text 'restore still fails after \d+ s, and Wakeshot''s package is no longer installed: no tray started; journal\.json stays for a reinstall to restore'
+        Test-Check 'step 6b: the guard ruled that its package is gone' ($ruled -and $text -match 'gave up after \d+ s; the package is removed, so no tray was started') 'no such lines'
+        $between = if ($lastTry -and $ruled) { Seconds $lastTry $ruled } else { $null }
+        $script:Times['give-up after removal: from the last try to the rule (s)'] = $between
+        Test-Check 'step 6b: two package reads 5 s apart before the rule' ($null -ne $between -and $between -ge 4.9 -and $between -le 6) "$between s from the last try to the rule"
+        Test-Check 'step 6b: the guard asked for no tray start' ($text -notmatch 'asked Explorer|started the tray|the tray did not start') 'such a line is there'
+        $others = @(Get-ChildItem -LiteralPath $PackageData -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object FullName -ne $StoreLog)
+        Test-Check 'step 6b: nothing else in the folder made again' ($others.Count -eq 0) (($others | ForEach-Object FullName) -join ', ')
+        if ($script:MadeData) {
+            Remove-Item -LiteralPath $PackageData -Recurse -Force
+            $script:MadeData = $false
+        }
         $null = Stop-Lock 'step 6b' $lock
         Test-NoStoreProcess 'step 6b'
         $trayWatch.Dispose()
@@ -1364,6 +1524,8 @@ static class Probe {
         Test-CopyBack 'step 6c'
         $text = Read-Text $StoreLog
         Show-Lines 'step 6c: restore lines of the first start' ($text -split "`r?`n" | Where-Object { $_ -match 'restore|journal' } | Out-String)
+        Show-Notices 'step 6c' $text
+        Save-Log 'step6c-tray.log' $text
     } else {
         Step 'step 6c: install again (6b and 6c skipped)'
         Install-Old 'step 6c'
@@ -1454,60 +1616,19 @@ static class Probe {
     $back = Wait-Until 20 { (Test-Start (Get-CopyValues)) -and -not (Test-Path -LiteralPath $JournalDir) } 250
     Test-Check 'step 9: values back and the journal folder gone, at close or at the next start' $back "$(Format-Values (Get-CopyValues)); journal folder $(Test-Path -LiteralPath $JournalDir)"
     Test-CopyBack 'step 9'
+    $text = Read-Text $StoreLog
+    # The check above also passes when the log could not be read at that moment; this one needs the new tray's line.
+    Test-Check 'step 9: the log is a new one' ($text -match "starts: tray, pid $($tray.ProcessId)\b" -and $text -notmatch "\bpid $($trayWatch.Pid)\b") "no start line of tray pid $($tray.ProcessId), or it still names tray pid $($trayWatch.Pid)"
+    Show-Notices 'step 9' $text
+    Save-Log 'step9-tray-after.log' $text
     $trayWatch.Dispose()
     if ($guardWatch) { $guardWatch.Dispose() }
 
     if (-not $SkipGiveUp) {
-        Step 'step 9b: reset with a frozen tray and the journal lock held: the guard gives up and starts a tray'
-        $guard = Start-Hold 'step 9b'
-        if (-not $guard) { throw 'no guard, so step 9b cannot go on' }
-        $trayWatch = [StoreE2e.Watch]::new([int]$tray.ProcessId)
-        $guardWatch = [StoreE2e.Watch]::new([int]$guard.ProcessId)
-        $lock = Start-Lock 'step 9b'
-        Freeze 'step 9b' $tray
-        # Every tray that comes, once each: Windows' restart after the reset, the guard's start, a start that hands over.
-        $script:traysSeen = [ordered]@{}
-        $record = {
-            foreach ($t in @(Get-StoreTrays)) {
-                # A string key: an int on an ordered dictionary is a position, not a key.
-                if (-not $script:traysSeen.Contains("$($t.ProcessId)")) {
-                    $script:traysSeen["$($t.ProcessId)"] = "seen $(Stamp (Get-Date).ToUniversalTime()): $(Format-Process $t)"
-                }
-            }
-        }
-        $githubFrom = Get-FileLength $GithubLog
-        Start-TrayTrace 'trace-9b'
-        $r = Invoke-Appx 'step 9b' 'Reset' $resetTarget
-        Test-Check 'step 9b: reset' ($null -ne $r -and $r.Ok) "$(if ($r) { "$($r.HResult) $($r.Error)" })"
-        # The reset emptied LocalState, so a tray started now would copy Automatic from the GitHub build and hold for
-        # the agents that run this test.
-        Invoke-OneCli 'step 9b' @('automatic', 'off') 'Automatic is off.'
-        $null = Wait-Until 220 { & $record; $guardWatch.Ended } 1000
-        Info "step 9b: tray ended $(Stamp $trayWatch.ExitUtc) code $($trayWatch.ExitCode), guard ended $(Stamp $guardWatch.ExitUtc) code $($guardWatch.ExitCode)"
-        $script:Times['give-up after reset: guard end after the tray end (s)'] = Seconds $trayWatch.ExitUtc $guardWatch.ExitUtc
-        Test-Check 'step 9b: the guard gave up and ended with code 1' ($guardWatch.Ended -and $guardWatch.ExitCode -eq 1) "ended $($guardWatch.Ended), code $($guardWatch.ExitCode)"
-        $null = Wait-Until 40 { & $record; $false } 1000
-        foreach ($k in $script:traysSeen.Keys) { Info "step 9b: tray $($script:traysSeen[$k])" }
-        $starts = @(Stop-TrayTrace 'trace-9b')
-        Info "step 9b: wakeshot-tray.exe starts seen from the reset on: $(if ($starts) { $starts -join '; ' } else { 'none' })"
-        # Windows starts the tray again after a reset that closed it (RegisterApplicationRestart), so --restarted is a
-        # right start here too; it is the one argument the tray takes alone (mode.rs).
-        $withId = @(Get-StoreTrays | Where-Object { [StoreE2e.Native]::PackageOf([int]$_.ProcessId) -eq $resetTarget })
-        $rightLine = $withId.Count -eq 1 -and ((Test-NoArguments $withId[0]) -or $withId[0].CommandLine -match '^\s*"[^"]+"\s+--restarted\s*$')
-        Test-Check 'step 9b: one tray with the package identity runs after the give-up' $rightLine "$((@(Get-StoreTrays) | ForEach-Object { Format-Process $_ }) -join '; ')"
-        $newTray = if ($withId) { $withId[0] } else { $null }
-        Show-Lines "step 9b: lines added to the GitHub build's log" (Read-Text $GithubLog $githubFrom)
-        Test-Check 'step 9b: the copy is still held while the lock is held' (Test-Held (Get-CopyValues)) (Format-Values (Get-CopyValues))
-        $freed = Stop-Lock 'step 9b' $lock
-        $back = Wait-Until 120 { (Test-Start (Get-CopyValues)) -and -not (Test-Path -LiteralPath $JournalDir) } 500
-        $backSeen = (Get-Date).ToUniversalTime()
-        Info "step 9b: values back by $(Seconds $freed $backSeen) s after the lock was free: $back"
-        Test-Check 'step 9b: the started tray restores once the lock is free' $back "$(Format-Values (Get-CopyValues)); journal folder $(Test-Path -LiteralPath $JournalDir)"
-        Test-CopyBack 'step 9b'
-        Save-Log 'step9b-tray.log' (Read-Text $StoreLog)
-        if ($newTray) { $tray = $newTray }
-        $trayWatch.Dispose()
-        $guardWatch.Dispose()
+        Step 'step 9b: reset with a frozen tray and the journal lock held: the guard asks Explorer for the app, while a tray runs'
+        $tray = Invoke-ResetGiveUp 'step 9b' $tray $resetTarget
+        Step 'step 9c: the same, with no other tray: the guard''s ask brings the app'
+        $tray = Invoke-ResetGiveUp 'step 9c' $tray $resetTarget -EndRestarted
     }
 } catch {
     Fail 'steps' "line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
@@ -1560,6 +1681,13 @@ static class Probe {
                 } else {
                     Fail 'end: the journal folder was left and names another plan' "$Journal kept: restore it with the Store build"
                 }
+            }
+        },
+        {
+            # A run that stops inside step 6b leaves the folder it made for the guard's lines.
+            if ($script:MadeData -and @(Get-Installed).Count -eq 0 -and (Test-Path -LiteralPath $PackageData)) {
+                Remove-Item -LiteralPath $PackageData -Recurse -Force
+                Info "end: deleted $PackageData, made in step 6b"
             }
         },
         {

@@ -4708,6 +4708,12 @@ package's `LocalState\logs\wakeshot.log`, `powercfg`, the power API read every 5
 last run, a `Win32_ProcessStartTrace` watch. The screen was locked (LogonUI ran) in the first two runs and unlocked
 at the last run's first start.
 
+Run again in full on 2026-11-30 (17:46 to 18:00 local, same Windows build, on AC, screen not locked) at commit 5e172c6,
+where the guard takes its build from its command line: 228 checks, all passed. Two things are new in that run: 6b makes
+`LocalState\logs` again after the removal, to read the guard's lines, and 9c does 9b's reset with no other tray running.
+"2026-11-30" below is that run; where a line does not name it, both days saw the same, the times of the same size (the
+battery sleep on the copy was 180 that day, not 18000).
+
 - **Install and first start.** `Add-AppxPackage` of the bundle: 0.7 to 0.9 s, `SignatureKind` Developer. The tray:
   Medium, identity `Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0`, command line the exe alone, parent Explorer, no
   guard. Its start header says `Package: Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0 (Store build)` and "the Microsoft
@@ -4720,7 +4726,9 @@ at the last run's first start.
   with the real package. With the screen locked the tray logged no `OtherCopy` line (held until unlock, as the core
   does), but a first run logged `notice shown: FirstRun`: the core notifies FirstRun while it handles `Started`,
   before the `Session(Locked)` event that comes next (`core.rs`, `tray_mode.rs` `first_events`). **Seen**, the
-  reason by code reading.
+  reason by code reading. Since 2026-11-30 the lock is fed before `Started`, so FirstRun waits too. That
+  was **not seen** live: the screen was not locked in that run, and FirstRun and OtherCopy both showed at once, in the
+  trays Windows started after a reinstall and after a reset.
 - **Startup task.** No `...\AppModel\SystemAppData\Haik.Wakeshot_ys8fx5e73rvh0\WakeshotStartup` key after the
   install, nor after a `wakeshot` call through the alias; `State` 2 after the first start from `shell:AppsFolder`;
   still 2 after the update to 1.0.1.0. Not tested: a start by the task at sign-in, so whether it passes arguments.
@@ -4733,9 +4741,11 @@ at the last run's first start.
 - **The guard has no package identity.** Medium, parent Explorer, command line `--guard <pid> <start> <event>
   <LocalState> <profile>\.wakeshot`, and its lines land in LocalState's log, not in the GitHub build's; but
   `GetPackageFamilyName` on its handle gives 15700 and `GetApplicationUserModelId` 15703 (the tray's handle gives
-  the family and `Haik.Wakeshot_ys8fx5e73rvh0!App`). Every guard of every run. This differs from the test package of
-  2026-11-21, whose Explorer-parented child kept the identity ("MSIX: removal and update while the app runs"); why is
-  not found. **Seen.**
+  the family and `Haik.Wakeshot_ys8fx5e73rvh0!App`). Every guard of every run, 2026-11-30 too. This differs from the
+  test package of 2026-11-21, whose Explorer-parented child kept the identity ("MSIX: removal and update while the app
+  runs"); why: the next section. **Seen.** 2026-11-30: the line ends with
+  `build=store:Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0`, and the guard's own start line in LocalState's log says
+  `build store:Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0` (1.0.1.0 after the update). **Seen.**
 - **`wakeshot run` through the alias.** Two hops: the alias process and the helper (`--run-helper <pid>:<start>
   "<LocalState>" "<profile>\.wakeshot" -- <command>`) have the package identity, the command (a C# probe outside the
   package) has none and runs at Medium; its HKCU value and new `%LOCALAPPDATA%` folder are real. Its line came
@@ -4752,25 +4762,36 @@ at the last run's first start.
   and no process of the package was left. **Seen.**
 - **Removal with the tray frozen** (`NtSuspendProcess`): the removal returned after 33.7 to 34.0 s; Windows ended the
   tray at 33.1 to 33.6 s with exit code 1; the guard, which removal does not end, restored the copy, the active plan,
-  0.09 to 0.12 s later and ended with 0; the package folder went 0.2 to 0.3 s after that restore, though the guard
-  had its log open there. No tray started in the next 150 s. So a guard restores to the active plan after its
-  package is removed. **Seen.**
+  0.03 to 0.12 s later and ended with 0; the package folder went 0.2 to 0.3 s after that restore. The guard holds no
+  handle there: the log opens its file for each line and makes no folder (`log.rs`, read 2026-11-30; the next item saw
+  its lines land in a folder made again). No tray started in the next 150 s (a 1 s poll of the process list, which a
+  tray that ends at once can slip through). So a guard restores to the active plan after its package is removed.
+  **Seen.**
 - **Give-up after a removal** (the frozen tray, and `Local\Wakeshot.Journal` held by a Medium helper so every restore
   fails): the guard ended with 1 about 115 s after the tray ended; no `wakeshot-tray.exe` started (a
   `Win32_ProcessStartTrace` watch saw none); the journal stayed in `.wakeshot`, naming the copy, and the copy stayed
-  held. With no identity the guard has no family, so its package check reads nothing (`recovery.rs`,
-  `package_installed` is `None`) and the give-up took the plain tray start, which cannot start a removed package's
-  exe; the Store rule of two package reads did not run. Why the end came about 5 s later than the retry timing
-  alone gives: not found. While that guard ran on for almost 2 minutes after the removal, with the log it opened in
-  LocalState, the package folder was already gone (checked every 5 s from a second shell). **Seen**, the reason by
-  code reading.
+  held. While the guard ran on for almost 2 minutes, the package folder was already gone (checked every 5 s from a
+  second shell on 2026-11-27, once right after the removal returned on 2026-11-30). **Seen.**
+  - **The package rule ran (2026-11-30).** Lines the guard writes after the folder went are dropped, so the script made
+    `LocalState\logs` again 0.4 s after the tray ended; the guard's next lines landed there. Try 6, the last, failed at
+    17:52:45.363; at 17:52:50.365, 5.002 s later (`PACKAGE_RECHECK_MS` is 5 s), it logged "restore still fails after
+    120 s, and Wakeshot's package is no longer installed: no tray started; journal.json stays for a reinstall to
+    restore", then "gave up after 120 s; the package is removed, so no tray was started", and ended with 1 at
+    17:52:50.369. The code writes that line only after two reads that both say gone; the reads themselves are not
+    logged. **Seen.**
+  - That is the same time to the end as on 2026-11-27 (115.08 s against 115.07 s), so the guard of 3cf93e6, which asked
+    for its own identity, most likely ran the rule too (inference: its log lines were dropped). So this step alone does
+    not tell the old way from the new; the command line, the guard's start line and the give-up after a reset do.
 - **A reinstall restores a leftover journal.** The next `Add-AppxPackage` made the tray start, and its startup restore
   put the copy back and deleted the journal and its folder before any other work. **Seen.**
 - **Windows starts the tray again after a removal or reset closed it.** After a removal (a clean Quit, or a frozen
   tray ended by Windows) the next `Add-AppxPackage`, and after a reset the reset itself, made `sihost.exe` start the
   tray with `--restarted` about 0.1 s later (the `RegisterApplicationRestart` command line). One of those trays had run
   only 39 s, under the 60 s that `RegisterApplicationRestart` names. Such a tray starts before anything writes
-  `config.json`, so as a first run it copied Automatic from the GitHub build. **Seen.**
+  `config.json`, so as a first run it copied Automatic from the GitHub build. **Seen.** So after a removal or a reset a
+  start from `shell:AppsFolder` only finds that tray and exits: its log says "another Store tray runs (pid N, package
+  Haik.Wakeshot_ys8fx5e73rvh0); this one exits" (2026-11-30, at the reinstall after the give-up and at the reset).
+  **Seen.**
 - **Update while the tray runs** (1.0.1.0, the same exes, as a bundle): plain and `-ForceApplicationShutdown` both
   failed after about 5.4 s with 0x80073D02 ("Unable to install because the following apps need to be closed
   Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0"), and the same tray ran on and held.
@@ -4784,15 +4805,35 @@ at the last run's first start.
   as at a removal and restored at once (values back 0.12 s after the call), stopped the guard and ended with 0; the
   journal and its folder were gone; LocalState was left empty (seen empty right after the reset; a moment later the
   restarted tray had written new files); `Get-AppxPackage` read no package right after the reset returned, and the
-  package again 0.4 s after the tray ended. **Seen.**
-- **Give-up after a reset** (the frozen tray, the journal lock held): the reset returned after 33.7 s; Windows ended
-  the frozen tray (exit 1) and sihost.exe started the tray with `--restarted` 1.7 s later; that tray could not restore
-  while the lock was held. The guard ended with 1 about 110 s after the tray ended, and a `wakeshot-tray.exe` started
-  then with Explorer as parent (the guard's give-up start), which no 1 s process poll saw and which wrote nothing to
-  the GitHub build's log, so it ended at once (inference: the tray mutex was taken). The restarted tray put the copy
-  back 0.5 s after the lock was freed. **Seen.**
-- Not tested here: the guard's give-up rule with the package identity (the guard has none), a sign-in start by the
-  startup task, the Store's own update path, a Store-signed package, build 26100.
+  package again 0.4 s after the tray ended. **Seen.** 2026-11-30: no file was listed in LocalState 0.25 s after the tray
+  ended, the restarted tray's log holds only its own lines, and that tray counted as a first run (FirstRun shown), so
+  `config.json` was gone too. **Seen.**
+- **Give-up after a reset** (the frozen tray, the journal lock held): the reset returned after 33.7 to 34.3 s; Windows
+  ended the frozen tray (exit 1) and sihost.exe started the tray with `--restarted` 0.7 to 0.8 s later by its start
+  line (2026-11-30; the 1.7 s of 2026-11-27 were most likely the start trace's time, which ran 1.0 to 1.7 s late on
+  2026-11-30); that tray could not restore while the lock was held, and showed RestoreFailed. The guard ended with 1
+  about 110 s after the tray ended. On 2026-11-27 its give-up started the package's exe by its path. Since 2026-11-30 it
+  asks Explorer for the app:
+  - **With a tray running (2026-11-30):** at 17:56:09.250 try 6 failed, at 17:56:09.318 the guard logged "restore still
+    fails after 120 s: asked Explorer to open Wakeshot's package to keep trying and warn" and ended with 1 (no 5 s wait:
+    the first read found the package). The process start trace saw exactly two tray starts from the reset on: sihost's,
+    and one with Explorer as parent. The second one counts as the Store build: it logged "another Store tray runs (pid
+    27100, package Haik.Wakeshot_ys8fx5e73rvh0); this one exits" at 17:56:09.589. A shell-parented `explorer.exe`
+    started at 17:56:09.292. The restarted tray put the copy back 0.5 s after the lock was freed. **Seen.**
+  - **With no other tray (2026-11-30):** the script ended the tray Windows had restarted, 7 s after the frozen one
+    ended. At 17:59:19.114 the guard logged the same line; `explorer.exe
+    shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App` started with the shell Explorer as parent at 17:59:19.105, and at
+    17:59:19.389 a tray with Explorer as parent, Medium, `GetPackageFullName`
+    `Haik.Wakeshot_1.0.1.0_x64__ys8fx5e73rvh0`, no arguments, whose start header names the package and the Store build.
+    The trace saw two starts in all, Windows' restart and this one. It found the lock held (startup restore: "3 journal
+    entries left for the retry on the tick"), showed RestoreFailed, and put the copy back 0.5 s after the lock was
+    freed. **Seen.**
+- Nothing of the damaged-journal code showed in any saved log of 2026-11-30 (no line with damaged, corrupt or lost; the
+  log of step 6 and of 6b up to the removal went with the package). The warnings in the logs are the held lock's, the
+  two `wakeshot run` refusals that were asked for, and a Copilot session check. **Seen.**
+- Not tested here: FirstRun held on a locked screen; that a Store guard's restore leaves a GitHub
+  `RunOnce\WakeshotRestore` value alone (no such value was there in any run); a sign-in start by the startup task; the
+  Store's own update path; a Store-signed package; build 26100.
 
 ### The Store guard's identity, read from inside and from outside (2026-11-30)
 
