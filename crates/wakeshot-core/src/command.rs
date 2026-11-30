@@ -68,8 +68,8 @@ pub enum FileKind {
 ///   The apply restores this plan's journal entries for other keys in the same run (architecture section 5, Apply).
 /// - `Restore`: `plan: None` takes every entry, `Some` only that plan's.
 /// - `ResetLost`: the journal is lost (product "User settings safety" 7): on the plan in use, each key at a value
-///   Wakeshot writes (a hold's 0, the sleep route's 1 minute) goes to the plan's Windows default, and the bad file is
-///   set aside (`ownership::reset`). It first loads the journal once more: a file with known entries read after all,
+///   Wakeshot writes (a hold's 0, the sleep route's 1 minute) goes to the plan's Windows default, the bad file is set
+///   aside, and once every call worked the set-aside file is marked seen (`ownership::reset`). It first loads the journal once more: a file with known entries read after all,
 ///   and nothing is reset. A missing file, or one with no known entry, means someone else restored it, unless
 ///   `damaged`: then a corrupt file was set aside just before, and the values it named are still in force. Answers as
 ///   `Outcome::ResetLost`.
@@ -181,11 +181,12 @@ pub enum SoundEnd {
 /// In `Applied` and `Restored`, `journal` is every entry left after the command, so the core's mirror is a copy of
 /// it, never its own guess. A failed `Restored` kept the journal; the core retries on the tick while a restore is
 /// still wanted. `ResetLost`: `reset` names each key set to the plan's Windows default; `result` is the first failed
-/// call (the set-aside of the bad file is logged only); `journal` holds the known entries when the file read after
-/// all, and then nothing was reset. `Update(Ok)`: Velopack's updater now waits (at most 60 s) for this process to
-/// exit, so the core issues `Quit`; `Update(Err)`: nothing changed, and the core waits for the next `UpdateReady`.
-/// That comes at most once per version per run, so the failed version is not tried again until a newer one is found
-/// or the tray starts again.
+/// call (the bad file's set-aside and seen mark are logged only); `journal` holds the known entries when the file read
+/// after all, and then nothing was reset. It also follows a Quit's or a session end's `Restored`, unasked, when a
+/// damaged journal was set aside. `Update(Ok)`: Velopack's updater now waits (at most 60 s) for this process to exit,
+/// so the core issues `Quit`; `Update(Err)`: nothing changed, and the core waits for the next `UpdateReady`. That comes
+/// at most once per version per run, so the failed version is not tried again until a newer one is found or the tray
+/// starts again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Requests(Result<(), Failure>),

@@ -344,8 +344,8 @@ impl Core {
 
     /// `ResetLost` answered. Entries mean the file read after all: the copy takes them, and the retry goes on as
     /// before. Otherwise the journal is known and empty, whatever the result: a reset that failed leaves values only
-    /// the user can tell apart, and the notice says so; with the lid closed since the window it also locks
-    /// ([`Core::lost_reset_failed`]). One notice when anything was reset or a call failed; nothing reset is the log's
+    /// the user can tell apart, and the notice says so (the file stays for the next start's reset); with the lid closed
+    /// since the window it also locks ([`Core::lost_reset_failed`]). One notice when anything was reset or a call failed; nothing reset is the log's
     /// only. A running hold and the countdown's short timeouts apply again, since the reset may have taken their values
     /// too. A read follows, since the plan copy still shows the values from before.
     ///

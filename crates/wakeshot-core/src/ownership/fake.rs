@@ -52,6 +52,7 @@ pub enum Call {
     SaveJournal(JournalFile),
     DeleteJournal,
     SetAsideJournal,
+    MarkSeen,
     SetRunOnce,
     ClearRunOnce,
     EnsureGuard,
@@ -209,6 +210,8 @@ pub struct FakeState {
     pub journal: FakeJournal,
     /// How many journals were set aside as corrupt.
     pub set_aside: u32,
+    /// `journal.json.corrupt` is there: a damaged journal set aside whose reset has not run.
+    pub corrupt: bool,
     pub run_once: bool,
     pub guard: FakeGuard,
     pub guards_started: u32,
@@ -375,6 +378,7 @@ impl FakePlans {
             defaults: BTreeMap::new(),
             journal: FakeJournal::Missing,
             set_aside: 0,
+            corrupt: false,
             run_once: false,
             guard: FakeGuard::None,
             guards_started: 0,
@@ -551,6 +555,12 @@ impl SafetyNet for FakePlans {
         let mut state = self.begin(Call::SetAsideJournal, "FakePlans::set_aside_journal")?;
         state.journal = FakeJournal::Missing;
         state.set_aside += 1;
+        state.corrupt = true;
+        Ok(())
+    }
+
+    fn mark_seen(&mut self) -> Result<(), Failure> {
+        self.begin(Call::MarkSeen, "FakePlans::mark_seen")?.corrupt = false;
         Ok(())
     }
 

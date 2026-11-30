@@ -1999,8 +1999,59 @@ fn a_damaged_leftover_journal_ends_at_the_defaults() {
         world.trace()
     );
     assert_eq!(world.plans().state().set_aside, 1);
+    assert!(!world.plans().state().corrupt, "its reset ran");
     check(&world, restored_at_the_end);
     check(&world, every_action_is_explained);
+}
+
+/// A holding tray whose journal is damaged: nothing acts on it while the hold runs.
+fn damaged_while_holding() -> World {
+    let start = WorldStart {
+        ac: false,
+        ..WorldStart::default()
+    };
+    let mut world = World::new(&start);
+    world.play(&WorldStep::Agent {
+        pid: 1,
+        now: AgentNow::Working,
+    });
+    assert!(!world.plans().state().held().is_empty());
+    world.plans().state().journal = FakeJournal::Corrupt;
+    world.play(&WorldStep::Run(MINUTE));
+    assert_eq!(world.plans().state().journal, FakeJournal::Corrupt);
+    world
+}
+
+#[test]
+fn a_journal_damaged_during_a_hold_is_reset_by_the_last_restore() {
+    for end in [End::Quit, End::SessionEnd] {
+        let mut world = damaged_while_holding();
+        world.end(end);
+        assert!(!world.plans().state().corrupt, "{}", world.trace());
+        check(&world, restored_at_the_end);
+    }
+}
+
+#[test]
+fn a_session_end_that_reset_a_damaged_journal_and_was_cancelled_applies_the_hold_again() {
+    let mut world = damaged_while_holding();
+    world.play(&WorldStep::Ending);
+    assert!(world.plans().state().held().is_empty(), "{}", world.trace());
+    world.play(&WorldStep::EndCancelled);
+    assert!(
+        !world.plans().state().held().is_empty(),
+        "{}",
+        world.trace()
+    );
+    let lost = lost_notices(&world);
+    assert!(
+        matches!(&lost[..], [Notice::JournalLost { reset, failed: false }] if !reset.is_empty()),
+        "{lost:?}\n{}",
+        world.trace()
+    );
+    world.end(End::LastHold);
+    assert_eq!(lost_notices(&world).len(), 1);
+    check(&world, restored_at_the_end);
 }
 
 // A journal lost while the sleep route's 1-minute timeouts are in force: the reset puts each short key that holds

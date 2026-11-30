@@ -716,6 +716,13 @@ mutexes; test runner elevated, High).
 - **A set-aside over an older `.seen` keeps the newer bytes.** `corrupt_journal_gives_event_once` set two corrupt
   journals aside through `FileNet::dry_run` and marked each seen; `journal.json.corrupt.seen` then held the second
   file's bytes, as "Journal file and mutex" found for `std::fs::rename` over an existing target.
+- **No stop or failed call loses a damaged journal** (2026-11-30). `damaged_journal_stop_points` stopped or failed every
+  call of five parts of a tray's run (start, Quit, session end, a work end then Quit, an apply between the set-aside and
+  the reset) over a damaged `journal.json` or a `journal.json.corrupt`, with real files in both builds' layouts and
+  `FakePlans` for the plan: 1008 points. At each point the hold keys were back, stored and in force, or one of the two
+  files was there; the next start put them back, and the start after it found only `.corrupt.seen`.
+- **`Path::try_exists` gives an error, not "no", for a name Windows refuses** (2026-11-30): one with `?`, in
+  `corrupt_left_until_seen`.
 - **Not tested here: the executor on real plans.** Every test here ran on `FakePlans`; the harness and the
   real-laptop tests drive it over a plan copy.
 

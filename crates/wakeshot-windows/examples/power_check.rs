@@ -1763,6 +1763,13 @@ impl<T: SafetyNet> SafetyNet for Timed<T> {
         result
     }
 
+    fn mark_seen(&mut self) -> Result<(), Failure> {
+        let started = Instant::now();
+        let result = self.inner.mark_seen();
+        self.note("journal marked seen", started, &result);
+        result
+    }
+
     fn set_run_once(&mut self) -> Result<bool, Failure> {
         let started = Instant::now();
         let result = self.inner.set_run_once();

@@ -62,7 +62,7 @@ pub enum DataFile {
 /// `%USERPROFILE%\.wakeshot`, a real, hidden folder outside the package, which exists only while one of them does:
 /// Windows deletes LocalState at removal and at a Store reset, and the journal must outlive both so a guard or a
 /// reinstall can still restore. `journal.json.corrupt.seen`, the last copy of a corrupt journal's bytes after its
-/// notice showed, stays in the data folder, and goes with a removal or a reset. `--dry-run` uses a `dry-run` folder
+/// reset ran, stays in the data folder, and goes with a removal or a reset. `--dry-run` uses a `dry-run` folder
 /// under each; tests use any folders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataDir {

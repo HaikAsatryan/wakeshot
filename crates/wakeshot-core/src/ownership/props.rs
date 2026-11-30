@@ -579,6 +579,7 @@ fn call_text(call: &Call) -> String {
         Call::SetRunOnce => "set RunOnce".into(),
         Call::ClearRunOnce => "clear RunOnce".into(),
         Call::EnsureGuard => "ensure guard".into(),
+        Call::MarkSeen => "mark seen".into(),
         Call::StopGuard => "stop guard".into(),
     }
 }
@@ -770,6 +771,11 @@ impl SafetyNet for Probe {
 
     fn set_aside_journal(&mut self) -> Result<(), Failure> {
         let result = self.fake.set_aside_journal();
+        self.after(result)
+    }
+
+    fn mark_seen(&mut self) -> Result<(), Failure> {
+        let result = self.fake.mark_seen();
         self.after(result)
     }
 

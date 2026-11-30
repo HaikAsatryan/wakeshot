@@ -62,8 +62,10 @@ pub trait SafetyNet {
     /// Atomic and write-through: after `Ok` the file is on disk whole.
     fn save_journal(&mut self, journal: &JournalFile) -> Result<(), Failure>;
     fn delete_journal(&mut self) -> Result<(), Failure>;
-    /// Moves a corrupt file to `journal.json.corrupt`.
+    /// Moves a corrupt file to `journal.json.corrupt`, the mark of a damaged journal whose reset has not run.
     fn set_aside_journal(&mut self) -> Result<(), Failure>;
+    /// Takes `journal.json.corrupt` away once its reset ran, so no later start resets again. No such file is `Ok`.
+    fn mark_seen(&mut self) -> Result<(), Failure>;
     /// `true`: this call added the value.
     fn set_run_once(&mut self) -> Result<bool, Failure>;
     fn clear_run_once(&mut self) -> Result<(), Failure>;

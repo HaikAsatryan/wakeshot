@@ -7,9 +7,9 @@
 //! its call in `tray_mode` comes with the source's registration. The mutex locks are not `Send` (only the thread that
 //! took a mutex can release it), so the loop thread takes them and keeps them until the tray exits.
 //!
-//! A corrupt journal left by restore mode, the guard or a hook needs no function here: the executor's `startup` finds
-//! `journal.json.corrupt`, renames it `.seen` and says so in `Startup::corrupt`, so the tray posts `JournalCorrupt`
-//! after `Started` (and after `Session(Locked)`) when that is `true`.
+//! A corrupt journal left by restore mode, a hook or an earlier tray needs no function here: the executor's `startup`
+//! finds `journal.json.corrupt` and says so in `Startup::corrupt`, so the tray posts `JournalCorrupt` after `Started`
+//! (and after `Session(Locked)`) when that is `true`.
 
 use std::io::ErrorKind;
 use std::os::windows::fs::MetadataExt;
@@ -319,11 +319,14 @@ fn retry_unread<P: PlanIo, G: GuardControl>(
     pause: impl FnOnce(),
 ) -> Startup {
     let first = executor.startup();
-    // Only a read that failed is worth a second try: a missing, corrupt or read file has given its answer.
+    // Only a read that failed, or a damaged file that did not go aside, is worth a second try: any other file has given
+    // its answer.
     if !first.unread {
         return first;
     }
-    let text = format!("journal.json did not read at start; one more try in {JOURNAL_RETRY_MS} ms");
+    let text = format!(
+        "journal.json did not read or go aside at start; one more try in {JOURNAL_RETRY_MS} ms"
+    );
     log.line(Level::Info, AREA, &text);
     pause();
     let second = executor.startup();
@@ -332,14 +335,10 @@ fn retry_unread<P: PlanIo, G: GuardControl>(
         log.line(
             Level::Warn,
             AREA,
-            "journal.json still does not read after one retry; the core retries it on each tick",
+            "journal.json still does not read or go aside after one retry; the core retries it on each tick",
         );
     }
-    Startup {
-        journal: second.journal,
-        corrupt: first.corrupt || second.corrupt,
-        unread: second.unread,
-    }
+    second
 }
 
 /// `config.json` at start, and whether this is the first run. `first_run` only for a missing file: the core then shows
@@ -1112,8 +1111,9 @@ mod tests {
         holder.join().unwrap();
     }
 
+    /// Until a reset worked, which is the core's to send: a start that ends before it reports the file again.
     #[test]
-    fn corrupt_journal_left_by_others_is_reported_once() {
+    fn corrupt_journal_left_by_others_is_reported_until_its_reset() {
         let (_dir, boot) = boot("corrupt-left");
         let rig = Rig::new();
         fs::write(
@@ -1125,10 +1125,15 @@ mod tests {
         let first = startup_restore(&mut rig.executor(&boot), rig.log.as_ref());
         assert!(first.corrupt);
         assert_eq!(first.journal, None);
+        assert_eq!(names_in(boot.dir.root()), ["journal.json.corrupt"]);
+
+        let mut second = rig.executor(&boot);
+        assert!(startup_restore(&mut second, rig.log.as_ref()).corrupt);
+        second.run(&wakeshot_core::command::Command::ResetLost { damaged: true });
         assert_eq!(names_in(boot.dir.root()), ["journal.json.corrupt.seen"]);
 
-        let second = startup_restore(&mut rig.executor(&boot), rig.log.as_ref());
-        assert!(!second.corrupt);
+        let third = startup_restore(&mut rig.executor(&boot), rig.log.as_ref());
+        assert!(!third.corrupt);
         assert_eq!(names_in(boot.dir.root()), ["journal.json.corrupt.seen"]);
     }
 
@@ -1256,7 +1261,10 @@ mod tests {
                 unread: true,
             }
         );
-        assert_eq!(rig.warned("still does not read after one retry"), 1);
+        assert_eq!(
+            rig.warned("still does not read or go aside after one retry"),
+            1
+        );
         // The executor's own line for each of the two reads.
         assert_eq!(rig.warned("startup: journal.json does not read"), 2);
         assert!(

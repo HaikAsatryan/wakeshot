@@ -142,6 +142,7 @@ pub trait SafetyNet {
     fn save_journal(&mut self, journal: &JournalFile) -> Result<(), Failure>;  // atomic, write-through
     fn delete_journal(&mut self) -> Result<(), Failure>;
     fn set_aside_journal(&mut self) -> Result<(), Failure>;   // to journal.json.corrupt
+    fn mark_seen(&mut self) -> Result<(), Failure>;           // .corrupt to .corrupt.seen, once its reset worked
     fn set_run_once(&mut self) -> Result<bool, Failure>;      // true: this call added it
     fn clear_run_once(&mut self) -> Result<(), Failure>;
     fn ensure_guard(&mut self) -> Result<bool, Failure>;      // true: this call started one
@@ -232,8 +233,9 @@ pub enum Event {
     ActivePlan(Guid),                           // the active plan changed (GUID_ACTIVE_POWERSCHEME); the core
                                                 // sends ReadPlan when it differs from the last read, never more
     UserChanged(OwnedKey),                      // the IO thread saw a value we wrote change; it dropped the entry
-    JournalCorrupt,                             // a corrupt journal was set aside; once per corrupt file; the
-                                                // journal is lost: the core sends ResetLost { damaged: true }
+    JournalCorrupt,                             // a corrupt journal was set aside (by this run, or before it and
+                                                // not reset since); the journal is lost: the core sends
+                                                // ResetLost { damaged: true }
     InputIdle { ms: u64 },                      // read on each tick
     Suspending, Resumed,
     Session(SessionChange),                     // Locked, Unlocked, Ending, EndCancelled, Ended,
@@ -266,7 +268,8 @@ pub enum Command {
     ResetLost { damaged: bool },                // a lost journal ("A journal that cannot be read" below): on the
                                                 // plan in use each key at a value Wakeshot writes (a hold's 0,
                                                 // the sleep route's 1 minute) goes to the plan's Windows
-                                                // default, the bad file goes aside (ownership::reset)
+                                                // default, the bad file goes aside, and is marked seen once
+                                                // every call worked (ownership::reset)
     Lock,
     SleepCheck { reason: CountdownReason, floor_pct: u8, last_resume_mono_ms: Option<u64> },
                                                 // the countdown is due: the hibernate thread's last check and the
@@ -516,7 +519,8 @@ sends `ResetLost { damaged: true }` at once. The reset (`ownership::reset`, unde
 more: known entries mean it read after all, nothing is reset, and the mirror takes them; a missing file, or one with no
 known entry, means someone else restored it, unless `damaged`. Otherwise, on the plan in use, each key that holds
 exactly a value Wakeshot writes gets the plan's Windows default (`PowerRead*DefaultIndex` of the plan's personality,
-research "Windows defaults of the three keys"), then `PowerSetActiveScheme`; any other value is the user's and stays.
+research "Windows defaults of the three keys"), then `PowerSetActiveScheme` (also when nothing was written: a run
+stopped right before it left defaults stored but not in force); any other value is the user's and stays.
 Those values are a hold's (lid Do nothing, battery sleep Never) and the sleep route's (sleep and screen off after 1
 minute, AC and battery), so a crash while the 1-minute timeouts are in force does not leave them for good (the cost is
 the same: a user's own 1 minute goes to the default). With `damaged`, known entries are this tray's own apply when it
@@ -524,15 +528,22 @@ owns the settings (only the owner applies): it ran between the set-aside and the
 already, and took the values in force as its originals, Wakeshot's own among them (a hold that starts over the 1-minute
 timeouts journals battery sleep at 60 s). So the core sends `Restore { plan: None }`, the reset again and the apply
 again (and the short timeouts, if they are in force), in that order on the IO queue; once only, so a second find keeps
-the entries. The bad file goes aside afterwards (a failed move is logged, nothing more), and the executor marks it seen,
-so the next start does not reset again. The log has a line per key with its old and new value, or why it stayed. The
-answer makes the journal known and empty, also when a call failed; then a read goes out, since the plan copy shows the
-old values. A running hold and the short timeouts apply again: a reset whose own load failed right after their apply
-wrote put their values to the defaults too; an apply still out runs after the reset, so none goes out twice. One
-`JournalLost` notice when a key was reset or a call failed, kept for the user's return like `HibernateFailed`; nothing
-reset is the log's only. A reset whose answer never comes goes out again two minutes later. Only the plan in use is
-reset: a lost journal's values on another plan stay (rare: a crash after a plan switch whose restore failed, then a
-journal that never reads).
+the entries. The bad file goes aside afterwards (a failed move is logged, nothing more). The routine's last step, still
+under the mutex and only when every call of the reset worked, marks the set-aside file seen: `journal.json.corrupt`
+becomes `.corrupt.seen`, so the next start does not reset again. Until then `.corrupt` stays, and each start of the tray
+reports it and resets, so no stop between two steps, and no failed call, leaves the values with nothing that leads back;
+a second run finds the defaults in place and changes nothing. A `Restore` for Quit or the end of the session that finds
+a `.corrupt`, its own or an older one, runs the reset itself, in the same IO thread job and so within the waits of those
+paths (up to 10 s at Quit, 4 s at the session's end, section 4), and answers `Done(ResetLost)` in place of
+`JournalCorrupt`: the core takes no event after Quit, and may take none after the session's end. Such a reset shows no
+notice, unless a cancelled session end lets the core hear of it. The log has a line per key with its old and new value,
+or why it stayed. The answer makes the journal known and empty, also when a call failed; then a read goes out, since the
+plan copy shows the old values. A running hold and the short timeouts apply again: a reset whose own load failed right
+after their apply wrote put their values to the defaults too; an apply still out runs after the reset, so none goes out
+twice. One `JournalLost` notice when a key was reset or a call failed, kept for the user's return like
+`HibernateFailed`; nothing reset is the log's only. A reset whose answer never comes goes out again two minutes later.
+Only the plan in use is reset: a lost journal's values on another plan stay (rare: a crash after a plan switch whose
+restore failed, then a journal that never reads).
 
 Countdown: due when input idle (clamped at resume and unlock as above) reaches 5 minutes. Cancelled by a new hold (not
 while stepped back, at the floor or after a failed lock, since no hold holds then), lid open, or AC back (Floor reason;
@@ -737,9 +748,10 @@ How they talk: files, and one window message between the two builds' trays. No p
    it would run beside the IO thread, which may be mid-apply. The guard restores when the tray dies; the next start
    covers the rest.
 6. Restore if a journal exists and its owner (pid and start time) is Gone (section 5, "Liveness"). Unknown: retry on
-   each tick. A journal that does not read (a read error, not a parse error) is read once more after 500 ms; still
-   unread, `Started` carries `journal_unread`, and the core retries it on each tick as a leftover restore, for two
-   minutes, then resets it as a lost journal (section 3, "A journal that cannot be read"; `app/startup.rs`). A tray
+   each tick. A journal that does not read (a read error, not a parse error), or that is damaged and does not go aside
+   (another program has it open, or the journal mutex was not free), is tried once more after 500 ms; still so,
+   `Started` carries `journal_unread`, and the core retries it on each tick as a leftover restore, for two minutes, then
+   resets it as a lost journal (section 3, "A journal that cannot be read"; `app/startup.rs`). A tray
    that writes the journal makes itself the owner and keeps the entries already in it (section 5, Apply step 3).
    Right after it, before step 7, a GitHub tray that finds the Store package installed may hand over and exit, so it
    leaves no settings owner and no icon behind ("Two builds on one PC").
@@ -749,10 +761,10 @@ How they talk: files, and one window message between the two builds' trays. No p
 8. Window, icon (retry until the taskbar exists; re-add on `TaskbarCreated`, tested; its GUID per build, section 5),
    notifications (one banner at a time, section 5), watchers, first reads, then `Session(Locked)` when the session was
    locked at start, then `Started` (after the lock, so the first-run notice it raises waits for the unlock like every
-   other notice), then `JournalCorrupt` when a corrupt journal was set aside at start or left by
-   another process (the core resets it as a lost journal), then `Updated` when Velopack restarted the tray, then
-   `OtherCopy` when the Store build finds the GitHub build installed. After Quit: the IO
-   thread runs what is queued (up to 10 s), the update and watch threads stop, the icon and the requests go, the
+   other notice), then `JournalCorrupt` when a `journal.json.corrupt` is there (set aside at start, or left by
+   another process or an earlier tray whose reset did not run; the core resets it as a lost journal), then `Updated`
+   when Velopack restarted the tray, then `OtherCopy` when the Store build finds the GitHub build installed. After Quit:
+   the IO thread runs what is queued (up to 10 s), the update and watch threads stop, the icon and the requests go, the
    mutexes are released.
 
 ### CLI
@@ -808,7 +820,7 @@ only Automatic is copied, once.
 | The Store tray starts while the GitHub build is installed | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\HaikAsatryan.Wakeshot` has an `UninstallString` (a packaged app reads the real HKCU where it has no private copy). `Event::OtherCopy` at start, so the notice "Two copies of Wakeshot" once per run. A value that does not read counts as not installed |
 | The user clicks that notice | A Yes/No question, No the default. Only Yes runs the key's command, read again then, with Velopack's `--silent` added, through Explorer (`process::start_outside_package`), so the uninstaller runs outside the package and its hooks write the real HKCU and AppData: the GitHub journal restored; Run, RunOnce, Path, the notice key and the StartupApproved value removed; `%LocalAppData%\Wakeshot` deleted. None of that is the Store build's. A command that cannot start opens Settings > Apps > Installed apps instead; an Explorer time-out does nothing more, since it may still start. The log never names the command: its path holds the user name |
 | The Store tray's first run | Automatic from the GitHub build's `config.json` (step 7) |
-| A GitHub tray starts while the Store package is installed (`GetPackagesByPackageFamily`) | Right after its startup restore, and only when that restore left no work (no entries kept, no journal that did not read, no damaged journal waiting for the core's reset), it lets the tray mutex go and opens the Store app (`explorer.exe shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App`), then watches up to 30 s for a loop window of a Store tray. None comes (an app that needs repair, is blocked by policy or fails at start): it takes the mutex back and runs, with no second handover in that run. The mutex held by another by then: it exits. With work left it runs, finishes it on its tick, and hands over at a later start. A failed package query counts as not installed |
+| A GitHub tray starts while the Store package is installed (`GetPackagesByPackageFamily`) | Right after its startup restore, and only when that restore left no work (no entries kept, no journal that did not read or go aside, no damaged journal waiting for the core's reset), it lets the tray mutex go and opens the Store app (`explorer.exe shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App`), then watches up to 30 s for a loop window of a Store tray. None comes (an app that needs repair, is blocked by policy or fails at start): it takes the mutex back and runs, with no second handover in that run. The mutex held by another by then: it exits. With work left it runs, finishes it on its tick, and hands over at a later start. A failed package query counts as not installed |
 | The same at sign-in (`--signin`), once the Store tray has run before | It exits after its startup restore and opens nothing, so the Store build's startup task alone decides, and the user's switch for it in Settings > Apps > Startup wins. "Has run before": the Store package's `LocalState\state.json` exists; only a running Store tray writes it. Before that first Store start the task is not on yet, so it opens the Store app as at any other start |
 | The Store CLI, its own tray not running, a GitHub tray running | the line under "CLI" above |
 
@@ -941,8 +953,9 @@ guard, restore mode, Velopack hooks and the CLI, always under `Local\Wakeshot.Jo
    `journal.json.corrupt`; the routine changes no value. In the tray the journal is then lost (`JournalCorrupt`): the
    reset puts each key that holds a value Wakeshot writes back to Windows' default, with one notice ("A journal that
    cannot be read", section 3). The guard, restore mode, the install and updated hooks and `wakeshot restore` only set
-   the file aside, and the tray's next start resets; the uninstall hook runs the reset itself, since no tray starts
-   after it (section 6). The log holds the old values (every settings write is logged with old and new values). An
+   the file aside, and the tray's next start resets; the uninstall hook runs the reset itself, also for a file set aside
+   before it, since no tray starts after it (section 6); a `Restore` for Quit or the end of the session resets in the
+   same run (section 3). The log holds the old values (every settings write is logged with old and new values). An
    apply that finds the file corrupt writes nothing and fails with `SafetyNet(JOURNAL_CORRUPT)`; the core then sends
    one `Restore { plan: None }`, once per corrupt file and not per apply, so this step sets the file aside and
    `JournalCorrupt` reaches the user.
@@ -1089,10 +1102,15 @@ hook restores.
 Until the next tray start resets them to Windows' defaults: a journal file that reads but does not parse, met by the
 guard, restore mode, the install or updated hook or `wakeshot restore` (restore step 1). It is moved aside; the log
 holds the old values. The uninstall hook resets at once, since no tray starts after it. The reset covers the sleep
-route's 1-minute timeouts too, so a lost journal while they were in force ends at the defaults. A
-`journal.json.corrupt` whose rename to `.seen` fails is reported once and then deleted, so it is reset at most once
-(when it cannot be deleted either, each start reports it): reported at each start, it would reset each time, by then
-maybe over values the user set. One left by `wakeshot restore` while a tray ran is reported only at
+route's 1-minute timeouts too, so a lost journal while they were in force ends at the defaults. A reset with a failed
+call, or one that did not get the journal mutex in 10 s, is not tried again in that run: its notice says to set the
+values by hand, `.corrupt` stays, and each later start resets again, with the notice, until one works. Meanwhile a
+GitHub tray does not hand over to the Store build, as with a restore that keeps failing. A reset that ran twice (a stop
+right before its mark) changes only what holds exactly a value Wakeshot writes by then: a user's own Do nothing, Never
+or 1 minute set in between goes to the default, as at any reset, with the notice. A `.corrupt` whose rename to `.seen`
+fails after its reset is deleted instead; when it cannot be deleted either, each start resets again, which finds nothing
+to set and so shows no notice (but for such a value of the user's own), and a GitHub tray stays until the file can go.
+One left by `wakeshot restore` while a tray ran is reported only at
 that tray's next start; the late reset is kept, since nothing else would ever take back the values that file named.
 
 The Store build's own gap list. With no RunOnce, the cases above that wait "until the next sign-in" wait until the
@@ -1225,11 +1243,11 @@ empties LocalState) and a reinstall all need it, and a race with the removal's o
 settings come back. A file a packaged app writes in the profile outside AppData is real and stayed through three
 resets and two removals (seen). The journal folder exists only while settings are overridden: the journal clean-up
 deletes it once it is empty, and each journal save hides it again. `.corrupt.seen`, the last copy of a corrupt
-journal's bytes once its notice showed, stays in LocalState, so the profile folder goes with its last journal file;
-after a Store reset that notice can show once more. LocalState's path comes from the documented layout, not from WinRT
-`ApplicationData` (equal in the test package; change it when a Windows build moves LocalState). Every file Wakeshot
-keeps open there (the log above all, which a guard may hold after removal) opens with delete sharing: a file held
-without it kept its LocalState folder after a removal (seen). The two journals are never shared; the
+journal's bytes once its reset ran, stays in LocalState, so the profile folder goes with its last journal file; a
+`.corrupt` whose reset did not run stays in the profile. LocalState's path comes from the documented layout, not from
+WinRT `ApplicationData` (equal in the test package; change it when a Windows build moves LocalState). Every file
+Wakeshot keeps open there (the log above all, which a guard may hold after removal) opens with delete sharing: a file
+held without it kept its LocalState folder after a removal (seen). The two journals are never shared; the
 `Local\Wakeshot.Journal` mutex still serializes both builds. `--dry-run` uses `dry-run` under each folder; a debug
 build's `WAKESHOT_DATA_DIR` holds everything, the journal too.
 
@@ -1347,22 +1365,23 @@ removes the Run value, the RunOnce value, the Path entry, the notice app id key 
 restore then fails), and right after the Run value its `Explorer\StartupApproved\Run\Wakeshot` value: Windows writes
 that one for the Settings > Apps > Startup switch, install and updated leave it, so an off switch outlasts `winget
 upgrade`, and uninstall removes it, so a later install starts as on a new PC. Then it restores, then cleans the data
-folder: after a restore that worked or found no journal, `%LocalAppData%\Wakeshot` goes whole; otherwise `journal.json`
-and `logs\` stay (section 5, "Gap left"). A failed restore is tried again every 2 s until the hook's inner limit,
-counted from its start: 25 s for install and uninstall, 10 s for updated (section 5, restore step 7). An owner that is
-alive or Unknown, or a journal that does not parse or holds only a newer version's entries, ends the tries at once with
-one log line; the journal stays as it is, but for one that does not parse at uninstall: no tray starts after it, so the
-hook runs the tray's lost-journal reset (`power::journal::reset_locked`, `damaged`), each lid, sleep and screen value at
-exactly Wakeshot's goes to the plan's Windows default and the file goes aside, with log lines only, and `logs\` stays
-for the old values. The obsolete hook only logs. Updates apply only when nothing holds and nothing is overridden. Tested
-on a real install with a local feed: a downloaded update did not apply for 120 s while Keep awake held; after Keep awake
-off the plan copy came back, then the update applied and Velopack started the new tray. Setup.exe over the install and
-an uninstall, each during a hold, put the copy back through the hook (checklist 14; research "Update end to end: a local
-feed, the wait for holds and Setup over a hold"). The `current` folder keeps its path across updates, though the folder
-itself is new each time, so Run, RunOnce and Path can point at it (tested, research "Velopack checks for Wakeshot",
-point 3). Accepted (the README says so): `winget upgrade` runs Setup.exe silent, which does not start the app, and a
-hook cannot start it (`research/distribution.md`), so after such an upgrade Wakeshot is off until the next sign-in or a
-manual start.
+folder: after a restore that worked or found no journal, `%LocalAppData%\Wakeshot` goes whole; otherwise `journal.json`,
+a `journal.json.corrupt` whose reset did not work, and `logs\` stay (section 5, "Gap left"). A failed restore is tried
+again every 2 s until the hook's inner limit, counted from its start: 25 s for install and uninstall, 10 s for updated
+(section 5, restore step 7). An owner that is alive or Unknown, or a journal that does not parse or holds only a newer
+version's entries, ends the tries at once with one log line; the journal stays as it is, but for one that does not parse
+at uninstall: no tray starts after it, so the hook runs the tray's lost-journal reset (`power::journal::reset_locked`,
+`damaged`), each lid, sleep and screen value at exactly Wakeshot's goes to the plan's Windows default and the file goes
+aside, with log lines only, and `logs\` stays for the old values. The same for a `journal.json.corrupt` set aside before
+the hook, after the restore and only when that left no entry of `journal.json` in force. The obsolete hook only logs.
+Updates apply only when nothing holds and nothing is overridden. Tested on a real install with a local feed: a
+downloaded update did not apply for 120 s while Keep awake held; after Keep awake off the plan copy came back, then the
+update applied and Velopack started the new tray. Setup.exe over the install and an uninstall, each during a hold, put
+the copy back through the hook (checklist 14; research "Update end to end: a local feed, the wait for holds and Setup
+over a hold"). The `current` folder keeps its path across updates, though the folder itself is new each time, so Run,
+RunOnce and Path can point at it (tested, research "Velopack checks for Wakeshot", point 3). Accepted (the README says
+so): `winget upgrade` runs Setup.exe silent, which does not start the app, and a hook cannot start it
+(`research/distribution.md`), so after such an upgrade Wakeshot is off until the next sign-in or a manual start.
 
 The Store build's package (`packaging/msix/`): one `.msix` per CPU, packed by `pack-msix.ps1` from
 `AppxManifest.template.xml` with the Store-feature exes, and a bundle of both. Identity `Haik.Wakeshot`, publisher
@@ -1559,7 +1578,7 @@ fallback. The one exception is `watch::read` (the watch thread's file reads, std
 | Active plan read fails at the start of an apply | nothing written; requests only for the episode, notice |
 | Plan read fails | nothing released; log; retried at the next read |
 | Restore fails | journal kept; the tray retries at a tick, at most once per 10 s, while the restore is still wanted and warns once; restore mode and the guard retry for 2 minutes while the journal's owner is still the dead process, then start the tray; the Velopack hooks retry every 2 s for up to 25 s (updated: 10 s) |
-| Journal corrupt | moved aside; the tray resets each key at a value Wakeshot writes to Windows' default, with one `JournalLost` notice (section 3, "A journal that cannot be read"); the guard, restore mode, the install and updated hooks and the CLI only move it aside, and the tray's next start resets; the uninstall hook resets itself, with log lines only (section 5, "Gap left") |
+| Journal corrupt | moved aside; the tray resets each key at a value Wakeshot writes to Windows' default, with one `JournalLost` notice (section 3, "A journal that cannot be read"); the guard, restore mode, the install and updated hooks and the CLI only move it aside, and each start of the tray resets until a reset worked; Quit, the end of the session and the uninstall hook reset themselves, with log lines only (section 3; section 5, "Gap left") |
 | Liveness Unknown | last state kept, retried on the next tick; no file deleted, no restore started |
 | Settings mutex held by another session | requests only; retried on each tick |
 | Hibernate not allowed, fails, or lid state unknown | notice, once per countdown; the hold's settings were already restored and the sleep route's 1-minute timeouts stay, so Windows sleeps the laptop once nothing holds it; while the lid stays closed, `Lock` with the chime at each input reading 5 minutes idle with the session unlocked and on the PC's screen, at most every 5 minutes, until the lid opens, unless the user's own lid action for the power source is Do nothing; a notice raised with the lid closed and the session unlocked is shown again with the closed-lid report |

@@ -27,7 +27,9 @@ use crate::agent_hooks::{self, Agent, CopyRun, Folders};
 use crate::install::{PathChange, UserPath};
 use crate::log::{self, Level, Log, Proc};
 use crate::notify::{NOTICE_APP_ID, NOTICE_ICON_FILE, NoticeAppId};
-use crate::power::journal::{FileNet, NoGuard, RUN_ONCE_NAME, reset_locked, restore_locked};
+use crate::power::journal::{
+    FileNet, NoGuard, RUN_ONCE_NAME, corrupt_left, reset_locked, restore_locked,
+};
 use crate::power::plan::Win32Power;
 use crate::process::{self, Liveness, SystemLiveness};
 use crate::recovery::open_log;
@@ -84,6 +86,8 @@ pub trait HookEnv {
     fn remove_run_once(&mut self) -> Result<bool, WinError>;
     /// One restore attempt, if a journal exists and its owner is Gone.
     fn try_restore(&mut self) -> Attempt;
+    /// `journal.json.corrupt` is there (`power::journal::corrupt_left`).
+    fn corrupt_left(&self) -> bool;
     /// The lost-journal reset of a journal that does not parse (`power::journal::reset_locked`, `damaged`).
     fn reset_lost(&mut self) -> Reset;
     /// The uninstall's data folder step. Empty: done.
@@ -175,7 +179,8 @@ pub enum DataFolder {
     /// After a restore that left no journal: `%LocalAppData%\Wakeshot` goes whole.
     DeleteAll,
     /// Otherwise: `journal.json` and `logs\` stay, so a reinstall's install hook restores and the log holds the old
-    /// values; the rest goes.
+    /// values; so does a `journal.json.corrupt`, whose reset did not work, for a reinstall's tray to reset. The rest
+    /// goes.
     KeepJournalAndLogs,
 }
 
@@ -272,12 +277,21 @@ pub fn on_uninstall(env: &mut impl HookEnv, version: &str) {
     remove_path(env);
     remove_notices(env);
     env.remove_agent_hooks();
-    let step = match restore(env, Hook::Uninstall, started) {
-        Attempt::Restored | Attempt::Nothing => DataFolder::DeleteAll,
-        Attempt::Unrestorable(Unrestorable::DoesNotParse) => {
-            reset_lost(env);
-            DataFolder::KeepJournalAndLogs
-        }
+    let attempt = restore(env, Hook::Uninstall, started);
+    let lost = match attempt {
+        Attempt::Unrestorable(Unrestorable::DoesNotParse) => true,
+        // A damaged journal set aside before this hook waits for a reset only a tray start would run.
+        Attempt::Restored
+        | Attempt::Nothing
+        | Attempt::Unrestorable(Unrestorable::NewerVersion) => env.corrupt_left(),
+        // The journal's entries are still in force, and a reset never touches those; both files stay.
+        Attempt::OwnerAlive(_) | Attempt::OwnerUnknown(_) | Attempt::Failed(_) => false,
+    };
+    if lost {
+        reset_lost(env);
+    }
+    let step = match attempt {
+        Attempt::Restored | Attempt::Nothing if !lost => DataFolder::DeleteAll,
         _ => DataFolder::KeepJournalAndLogs,
     };
     clean(env, step);
@@ -287,10 +301,17 @@ pub fn on_uninstall(env: &mut impl HookEnv, version: &str) {
 /// No tray starts after an uninstall, so a journal that does not parse would leave Wakeshot's values with nothing that
 /// ever resets them (product "User settings safety" 5 and 7). So the uninstall runs the tray's lost-journal reset
 /// itself: each lid, sleep and screen value at exactly Wakeshot's goes to the plan's Windows default, and the file is
-/// set aside. `damaged`: the file was there and did not parse a moment ago, so one gone since is that file, set aside
-/// by the restore routine, and its values are still in force. A hook shows no notice; the log keeps each old value
-/// (the reset's own lines) and this summary, and the data folder step keeps the logs.
+/// set aside and, after a reset that worked, marked seen. `damaged`: the file was there and did not parse, so one gone
+/// since is that file, set aside by the restore routine, restore mode, the CLI or a tray that ended before its own
+/// reset, and its values are still in force. A hook shows no notice; the log keeps each old value (the reset's own
+/// lines) and this summary, and the data folder step keeps the logs.
 fn reset_lost(env: &mut impl HookEnv) {
+    if env.corrupt_left() {
+        env.log(
+            Level::Warn,
+            "journal.json.corrupt is there: the lost-journal reset follows",
+        );
+    }
     let done = env.reset_lost();
     let keys = done.reset_keys();
     let (level, text) = match done.result {
@@ -619,7 +640,7 @@ fn clean(env: &mut impl HookEnv, step: DataFolder) {
         let text = match step {
             DataFolder::DeleteAll => "data folder deleted",
             DataFolder::KeepJournalAndLogs => {
-                "data folder emptied but for journal.json and the logs"
+                "data folder emptied but for the journal's files and the logs"
             }
         };
         env.log(Level::Info, text);
@@ -877,6 +898,10 @@ impl<P: PlanIo> HookEnv for RealHookEnv<P> {
         }
     }
 
+    fn corrupt_left(&self) -> bool {
+        self.dir.as_ref().is_ok_and(corrupt_left)
+    }
+
     fn reset_lost(&mut self) -> Reset {
         match &mut self.net {
             Ok(net) => reset_locked(&mut self.plans, net, true, &self.names, &*self.log),
@@ -885,6 +910,7 @@ impl<P: PlanIo> HookEnv for RealHookEnv<P> {
                 plan: None,
                 keys: Vec::new(),
                 set_aside: None,
+                seen: None,
                 result: Err((*e).into()),
                 journal: Vec::new(),
             },
@@ -926,12 +952,17 @@ impl Log for NoLog {
 fn clean_on_disk(dir: &DataDir, step: DataFolder) -> Vec<Undeleted> {
     let root = dir.root();
     let journal = dir.file(DataFile::Journal);
+    let corrupt = dir.file(DataFile::JournalCorrupt);
     let logs = dir.logs();
     let logs_name = logs.file_name().unwrap_or_default();
     let mut undeleted = Vec::new();
     let keep = match step {
         DataFolder::DeleteAll => vec![logs_name],
-        DataFolder::KeepJournalAndLogs => vec![logs_name, journal.file_name().unwrap_or_default()],
+        DataFolder::KeepJournalAndLogs => vec![
+            logs_name,
+            journal.file_name().unwrap_or_default(),
+            corrupt.file_name().unwrap_or_default(),
+        ],
     };
     let exists = remove_children(root, &keep, &mut undeleted);
     if !exists || step == DataFolder::KeepJournalAndLogs || !undeleted.is_empty() {

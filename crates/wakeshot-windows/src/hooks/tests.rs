@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use wakeshot_core::files::{JournalFile, JournalFileEntry, JournalKey};
 use wakeshot_core::ownership::fake::{
-    Call as PlanCall, FAKE_DEFAULT_LID, FAKE_DEFAULT_OTHER, FAKE_DEFAULT_SLEEP_DC, FakePlans, SetBy,
+    Action, Call as PlanCall, FAKE_DEFAULT_LID, FAKE_DEFAULT_OTHER, FAKE_DEFAULT_SLEEP_DC,
+    FakePlans, SetBy,
 };
 use wakeshot_core::ownership::journal::JournalParts;
 use wakeshot_core::ownership::reset::KeyReset;
@@ -80,6 +81,8 @@ struct FakeEnv {
     notice_icon: bool,
     /// The updated hook's read of the Run value, apart from `registry_error`, so a failed write after a good read shows.
     run: Result<RunForm, WinError>,
+    /// `journal.json.corrupt` is there, left before this hook.
+    corrupt: bool,
 }
 
 impl FakeEnv {
@@ -102,6 +105,7 @@ impl FakeEnv {
             switch_used: true,
             notice_icon: true,
             run: Ok(RunForm::Current),
+            corrupt: false,
         }
     }
 
@@ -213,6 +217,10 @@ impl HookEnv for FakeEnv {
         attempt
     }
 
+    fn corrupt_left(&self) -> bool {
+        self.corrupt
+    }
+
     /// The battery keys reset, as for a crashed tray's hold.
     fn reset_lost(&mut self) -> Reset {
         self.calls.push(Call::ResetLost);
@@ -230,6 +238,7 @@ impl HookEnv for FakeEnv {
                 ),
             ],
             set_aside: Some(Ok(())),
+            seen: Some(Ok(())),
             result: Ok(()),
             journal: Vec::new(),
         }
@@ -576,7 +585,10 @@ fn restore_that_fails_until_the_limit() {
         Some(&Call::Clean(DataFolder::KeepJournalAndLogs))
     );
     assert_eq!(env.count("a reinstall restores the values"), 1);
-    assert_eq!(env.count("emptied but for journal.json and the logs"), 1);
+    assert_eq!(
+        env.count("emptied but for the journal's files and the logs"),
+        1
+    );
     assert_eq!(env.at_level(Level::Error), 1, "{:?}", env.lines());
 }
 
@@ -675,11 +687,51 @@ fn unrestorable_journal_is_tried_once_and_kept() {
         env.lines()
     );
 
-    // Install and update leave it to the tray's next start, which can warn.
+    // Install and update leave it to the tray's next start, which can warn; one set aside before them too.
     let mut env = FakeEnv::new(&[Attempt::Unrestorable(Unrestorable::DoesNotParse); 2]);
+    env.corrupt = true;
     on_install(&mut env, "0.1.0");
     on_updated(&mut env, "0.1.1");
     assert!(!env.calls.contains(&Call::ResetLost));
+}
+
+/// Restore mode, the CLI or a tray that ended before its reset set the damaged journal aside, so the restore finds no
+/// `journal.json`. No tray starts after an uninstall, so its reset runs before anything is deleted, once no entry is
+/// left; entries that are still in force are no reset's to touch.
+#[test]
+fn an_uninstall_resets_a_journal_set_aside_before_it() {
+    let keep = Call::Clean(DataFolder::KeepJournalAndLogs);
+    for (attempt, reset) in [
+        (Attempt::Nothing, true),
+        (Attempt::Restored, true),
+        (Attempt::Unrestorable(Unrestorable::NewerVersion), true),
+        (Attempt::Unrestorable(Unrestorable::DoesNotParse), true),
+        (Attempt::OwnerAlive(OWNER), false),
+        (Attempt::OwnerUnknown(OWNER), false),
+    ] {
+        let mut env = FakeEnv::new(&[attempt]);
+        env.corrupt = true;
+        on_uninstall(&mut env, "0.1.1");
+        let want = match reset {
+            true => vec![TRY, Call::ResetLost, keep],
+            false => vec![TRY, keep],
+        };
+        assert_eq!(order(&env)[6..], want, "{attempt:?}");
+        assert_eq!(
+            env.count("journal.json.corrupt is there: the lost-journal reset follows"),
+            usize::from(reset),
+            "{attempt:?}"
+        );
+    }
+
+    let mut env = FakeEnv::new(&[]);
+    env.corrupt = true;
+    on_uninstall(&mut env, "0.1.1");
+    assert!(
+        !env.calls.contains(&Call::ResetLost),
+        "a restore that failed"
+    );
+    assert_eq!(env.calls.last(), Some(&keep));
 }
 
 #[test]
@@ -1376,6 +1428,84 @@ fn real_uninstall_resets_a_journal_that_does_not_parse() {
     ));
 }
 
+/// The damaged journal was set aside by restore mode, so only `journal.json.corrupt` is there.
+#[test]
+fn real_uninstall_resets_a_journal_set_aside_before_it() {
+    let rig = Rig::new("hooks::tests::real_uninstall_resets_a_journal_set_aside_before_it");
+    fs::write(rig.dir.file(DataFile::JournalCorrupt), b"{ not json").unwrap();
+    fs::write(rig.dir.file(DataFile::Config), b"{}").unwrap();
+    let fake = applied();
+    let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+    on_uninstall(&mut env, "0.1.1");
+    let s = fake.state();
+    for (key, default) in [(LidDc, FAKE_DEFAULT_LID), (SleepDc, FAKE_DEFAULT_SLEEP_DC)] {
+        assert_eq!(s.in_force(P1, key), Some(default), "{key:?}");
+    }
+    drop(s);
+    assert_eq!(rig.left(), ["logs"], "the logs keep the old values");
+    assert!(rig.log.has("lost journal: lidDc on plan"));
+    // A reset that ran leaves nothing for a second uninstall to reset.
+    let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+    assert!(!env.corrupt_left());
+    on_uninstall(&mut env, "0.1.1");
+    assert!(!rig.dir.root().exists());
+
+    // A journal a dead tray wrote after the damaged one named the 1-minute battery sleep in force as the user's own,
+    // and left out the lid, which was at its target: its entry goes back first, then the reset takes back both.
+    let rig = Rig::new("hooks::tests::real_uninstall_resets_after_the_restore");
+    fs::write(rig.dir.file(DataFile::JournalCorrupt), b"{ not json").unwrap();
+    let mut file = journal(dead_owner(), vec![]);
+    file.entries.retain(|e| e.key == JournalKey::Known(SleepDc));
+    file.entries[0].original = wakeshot_core::settings::SHORT_TIMEOUT_S;
+    rig.save_journal(&file);
+    let fake = applied();
+    let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+    on_uninstall(&mut env, "0.1.1");
+    let s = fake.state();
+    for (key, default) in [(LidDc, FAKE_DEFAULT_LID), (SleepDc, FAKE_DEFAULT_SLEEP_DC)] {
+        assert_eq!(s.in_force(P1, key), Some(default), "{key:?}");
+    }
+    drop(s);
+    assert_eq!(rig.left(), ["logs"]);
+}
+
+/// A reset that failed leaves the file that leads back, beside what a failed restore leaves.
+#[test]
+fn real_uninstall_keeps_a_journal_whose_reset_failed() {
+    for (name, file) in [
+        ("set_aside", DataFile::JournalCorrupt),
+        ("in_place", DataFile::Journal),
+    ] {
+        let rig = Rig::new(&format!("hooks::tests::real_uninstall_keeps_{name}"));
+        fs::write(rig.dir.file(file), b"{ not json").unwrap();
+        fs::write(rig.dir.file(DataFile::Config), b"{}").unwrap();
+        let fake = applied();
+        // The reset's first plan call; the restore makes none for a journal that is missing or does not parse.
+        let at = fake.state().calls.len();
+        fake.script(at, Action::Fail(5));
+        let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+        on_uninstall(&mut env, "0.1.1");
+        assert_eq!(fake.state().calls[at], PlanCall::ActivePlan, "{name}");
+        assert_eq!(
+            fs::read(rig.dir.file(DataFile::JournalCorrupt)).unwrap(),
+            b"{ not json",
+            "{name}"
+        );
+        assert_eq!(rig.left(), ["journal.json.corrupt", "logs"], "{name}");
+        assert!(rig.log.has("lost journal reset failed"), "{name}");
+
+        // The reinstall's tray finds it, as any tray does; so does a second uninstall.
+        let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+        on_uninstall(&mut env, "0.1.1");
+        assert_eq!(
+            fake.state().in_force(P1, LidDc),
+            Some(FAKE_DEFAULT_LID),
+            "{name}"
+        );
+        assert_eq!(rig.left(), ["logs"], "{name}");
+    }
+}
+
 /// Every kind of thing the data folder holds.
 fn fill(dir: &DataDir) {
     let root = dir.root();
@@ -1403,7 +1533,7 @@ fn real_keep_journal_and_logs() {
     fill(&rig.dir);
     let mut env = rig.env(applied(), Box::new(SystemLiveness));
     assert_eq!(env.clean_data_folder(DataFolder::KeepJournalAndLogs), []);
-    assert_eq!(rig.left(), ["journal.json", "logs"]);
+    assert_eq!(rig.left(), ["journal.json", "journal.json.corrupt", "logs"]);
     let mut logs: Vec<String> = fs::read_dir(rig.dir.logs())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

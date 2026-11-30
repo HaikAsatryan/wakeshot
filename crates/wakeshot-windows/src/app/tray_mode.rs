@@ -232,9 +232,9 @@ fn asks_github_tray_to_quit(role: Role) -> bool {
 }
 
 /// Whether the startup restore left work that only this tray's run finishes: journal entries its tick retries, a
-/// journal that did not read, or a damaged journal it set aside, whose values only the core's reset takes back. The
-/// set-aside file is marked seen in the same step, so no later start reports it again: a tray that yielded now would
-/// leave those values in force with nothing that leads back to them.
+/// journal that did not read or is damaged and still in place, or a damaged journal set aside, whose values only the
+/// core's reset takes back. A set-aside file counts until its reset worked, so a tray that ended before that stays and
+/// resets at its next start.
 fn left_work(restored: &Startup) -> bool {
     restored.journal.is_some() || restored.unread || restored.corrupt
 }

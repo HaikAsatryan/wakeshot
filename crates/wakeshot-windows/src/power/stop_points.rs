@@ -69,7 +69,7 @@ const TRAY_EXE: &str = r"C:\Wakeshot stop points\wakeshot-tray.exe";
 
 /// What the shared counter does at its scripted index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Act {
+pub(super) enum Act {
     /// Panics before the call reaches the real part, as a crash there would end the routine.
     Stop,
     /// Returns `SCRIPTED` without reaching the real part.
@@ -83,13 +83,13 @@ struct StopMarker;
 /// One call counter for both wrappers of a run, so index k counts plan calls and safety net calls in the order the
 /// routine made them, as the core's fake does.
 #[derive(Debug)]
-struct Script {
+pub(super) struct Script {
     at: Option<(usize, Act)>,
     calls: RefCell<Vec<String>>,
 }
 
 impl Script {
-    fn new(at: Option<(usize, Act)>) -> Rc<Self> {
+    pub(super) fn new(at: Option<(usize, Act)>) -> Rc<Self> {
         Rc::new(Self {
             at,
             calls: RefCell::new(Vec::new()),
@@ -110,19 +110,19 @@ impl Script {
     }
 
     /// Every call so far, the scripted one included.
-    fn calls(&self) -> Vec<String> {
+    pub(super) fn calls(&self) -> Vec<String> {
         self.calls.borrow().clone()
     }
 }
 
 /// A `PlanIo` or `SafetyNet` over the real part below it that counts each call on the shared script.
-struct StopAt<'a, T> {
+pub(super) struct StopAt<'a, T> {
     inner: &'a mut T,
     script: Rc<Script>,
 }
 
 impl<'a, T> StopAt<'a, T> {
-    fn new(inner: &'a mut T, script: &Rc<Script>) -> Self {
+    pub(super) fn new(inner: &'a mut T, script: &Rc<Script>) -> Self {
         Self {
             inner,
             script: script.clone(),
@@ -197,6 +197,11 @@ impl<N: SafetyNet> SafetyNet for StopAt<'_, N> {
         self.inner.set_aside_journal()
     }
 
+    fn mark_seen(&mut self) -> Result<(), Failure> {
+        self.script.step("mark_seen".into())?;
+        self.inner.mark_seen()
+    }
+
     fn set_run_once(&mut self) -> Result<bool, Failure> {
         self.script.step("set_run_once".into())?;
         self.inner.set_run_once()
@@ -220,7 +225,7 @@ impl<N: SafetyNet> SafetyNet for StopAt<'_, N> {
 
 /// Runs `f`; `None` when it reached the scripted stop. Dev and test builds unwind (release aborts), and any other
 /// panic is passed on.
-fn until_stop<T>(f: impl FnOnce() -> T) -> Option<T> {
+pub(super) fn until_stop<T>(f: impl FnOnce() -> T) -> Option<T> {
     quiet_stops();
     match panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(done) => Some(done),

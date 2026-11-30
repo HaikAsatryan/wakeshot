@@ -1867,30 +1867,16 @@ impl World {
                     result: restored.result,
                     journal: restored.journal,
                 })];
-                if restored.found == Found::SetAside && restored.result.is_ok() {
+                // The core may never hear of a file set aside by the last restore of a run, so that one resets too.
+                let last = matches!(why, RestoreWhy::Quit | RestoreWhy::SessionEnd);
+                if last && restored.result.is_ok() && self.plans.state().corrupt {
+                    events.push(self.run_reset(true));
+                } else if restored.found == Found::SetAside && restored.result.is_ok() {
                     events.push(Event::JournalCorrupt);
                 }
                 events
             }
-            Command::ResetLost { damaged } => {
-                let reset = reset_lost(&mut io, &mut net, *damaged);
-                // What the reset put in force is now the user's own as far as the world goes: product "User settings
-                // safety" 7 gives the default in place of a value no record names. So it is not Wakeshot's either,
-                // also when the reset's own load failed on a file that still named the key.
-                if let Some(plan) = reset.plan {
-                    for (key, outcome) in &reset.keys {
-                        if let KeyReset::Reset { default, .. } = outcome {
-                            self.user.insert((plan, *key), *default);
-                            self.plans.state().mark_reset(plan, *key, *default);
-                        }
-                    }
-                }
-                vec![Event::Done(Outcome::ResetLost {
-                    reset: reset.reset_keys(),
-                    result: reset.result,
-                    journal: reset.journal,
-                })]
-            }
+            Command::ResetLost { damaged } => vec![self.run_reset(*damaged)],
             _ => Vec::new(),
         };
         let answers: Vec<String> = events.iter().map(event_text).collect();
@@ -1902,5 +1888,26 @@ impl World {
         self.posted.extend(events);
         let truth = self.truth();
         self.log.push(Entry::Io { command, truth });
+    }
+
+    fn run_reset(&mut self, damaged: bool) -> Event {
+        let (mut io, mut net) = (self.plans.clone(), self.plans.clone());
+        let reset = reset_lost(&mut io, &mut net, damaged);
+        // What the reset put in force is now the user's own as far as the world goes: product "User settings safety" 7
+        // gives the default in place of a value no record names. So it is not Wakeshot's either, also when the reset's
+        // own load failed on a file that still named the key.
+        if let Some(plan) = reset.plan {
+            for (key, outcome) in &reset.keys {
+                if let KeyReset::Reset { default, .. } = outcome {
+                    self.user.insert((plan, *key), *default);
+                    self.plans.state().mark_reset(plan, *key, *default);
+                }
+            }
+        }
+        Event::Done(Outcome::ResetLost {
+            reset: reset.reset_keys(),
+            result: reset.result,
+            journal: reset.journal,
+        })
     }
 }

@@ -80,8 +80,9 @@ pub fn apply_locked(
 }
 
 /// `ownership::reset::reset_lost` under `Local\Wakeshot.Journal`, with one log line per key: its old and new value,
-/// or why it was left. A lock not taken within the wait comes back as a failed `result`, and nothing was done;
-/// `journal` then holds the file's known entries, read without the lock.
+/// or why it was left. A lock not taken within the wait comes back as a failed `result`, and nothing was done, so a
+/// set-aside file stays for the next start's reset; `journal` then holds the file's known entries, read without the
+/// lock.
 pub fn reset_locked(
     plans: &mut impl PlanIo,
     net: &mut impl SafetyNet,
@@ -181,6 +182,7 @@ fn reset_within(
                 plan: None,
                 keys: Vec::new(),
                 set_aside: None,
+                seen: None,
                 result: Err(failure),
                 journal,
             }
@@ -574,7 +576,7 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
             self.path(DataFile::JournalCorrupt),
         )
         .map_err(|e| Failure::from(io_error("MoveFileExW", &e)))?;
-        // The tray's reset puts what looks like Wakeshot's back to Windows' defaults; a guard, restore mode or a hook
+        // The tray's reset puts what looks like Wakeshot's back to Windows' defaults; restore mode, a hook or the CLI
         // leaves that to the tray's next start.
         self.note(
             Level::Warn,
@@ -582,6 +584,41 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
              held",
         );
         Ok(())
+    }
+
+    /// A rename that fails deletes the file instead, as its reset ran and nothing can read it anyway: left there, each
+    /// start would reset again, by then maybe over the user's own values. A delete that fails too is logged: the next
+    /// start resets again.
+    fn mark_seen(&mut self) -> Result<(), Failure> {
+        let e = match mark_corrupt_seen(&self.dir) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {
+                self.note(
+                    Level::Info,
+                    "journal.json.corrupt moved to journal.json.corrupt.seen: its reset ran",
+                );
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        let deleted = store::remove(&self.path(DataFile::JournalCorrupt));
+        let then = match deleted {
+            Ok(_) => {
+                // The Store layout's journal folder may be empty now; it should not outlive its last journal file.
+                self.remove_journal_folder();
+                "deleted instead, so no later start resets again".to_owned()
+            }
+            Err(d) => format!(
+                "not deleted either ({}): the next start resets again",
+                error_text(d.into())
+            ),
+        };
+        let text = format!(
+            "journal.json.corrupt not renamed to .seen after its reset: {}; {then}",
+            error_text(e.into())
+        );
+        self.note(Level::Warn, &text);
+        Ok(deleted.map(drop)?)
     }
 
     fn set_run_once(&mut self) -> Result<bool, Failure> {
@@ -674,10 +711,18 @@ pub(crate) fn remove_empty_journal_folder(dir: &DataDir) -> Result<bool, WinErro
     }
 }
 
-/// Renames `journal.json.corrupt` to `journal.json.corrupt.seen`, replacing an older one, once the tray has shown the
-/// notice for it. `true`: there was one. In the Store layout the `.seen` file goes to the data folder, so the journal
-/// folder in the profile holds only journal files and goes when it is empty.
-pub fn mark_corrupt_seen(dir: &DataDir) -> Result<bool, WinError> {
+/// `journal.json.corrupt` is there: a damaged journal set aside whose reset has not run, so the values it named may
+/// still be in force. A file that cannot be looked up counts as there, since nothing else would look at it again.
+pub fn corrupt_left(dir: &DataDir) -> bool {
+    dir.file(DataFile::JournalCorrupt)
+        .try_exists()
+        .unwrap_or(true)
+}
+
+/// Renames `journal.json.corrupt` to `journal.json.corrupt.seen`, replacing an older one. `true`: there was one. In the
+/// Store layout the `.seen` file goes to the data folder, so the journal folder in the profile holds only journal files
+/// and goes when it is empty.
+fn mark_corrupt_seen(dir: &DataDir) -> Result<bool, WinError> {
     let corrupt = dir.file(DataFile::JournalCorrupt);
     let renamed = std::fs::rename(&corrupt, dir.file(DataFile::JournalCorruptSeen));
     match renamed.map_err(|e| io_error("MoveFileExW", &e)) {
@@ -686,7 +731,7 @@ pub fn mark_corrupt_seen(dir: &DataDir) -> Result<bool, WinError> {
             let _ = remove_empty_journal_folder(dir);
             Ok(true)
         }
-        // A missing target folder is an error, not "none": the corrupt file is still there to report.
+        // A missing target folder is an error, not "none": the corrupt file is still there.
         Err(e)
             if (e.code == ERROR_FILE_NOT_FOUND.0 || e.code == ERROR_PATH_NOT_FOUND.0)
                 && !corrupt.exists() =>
@@ -1360,6 +1405,41 @@ mod tests {
             fs::read(data.file(DataFile::JournalCorruptSeen)).unwrap(),
             b"two"
         );
+    }
+
+    #[test]
+    fn corrupt_left_until_seen() {
+        let dir = TempDir::new("left");
+        let log = Arc::new(MemoryLog::default());
+        let data = dir.data();
+        assert!(!corrupt_left(&data));
+        assert!(!corrupt_left(&DataDir::at(dir.0.join("none"))));
+        // A `.seen` file is one whose reset ran.
+        fs::write(data.file(DataFile::JournalCorruptSeen), b"older").unwrap();
+        assert!(!corrupt_left(&data));
+        fs::write(data.file(DataFile::JournalCorrupt), b"one").unwrap();
+        assert!(corrupt_left(&data));
+        let mut net = dry(&dir, &log);
+        assert_eq!(net.mark_seen(), Ok(()));
+        assert!(!corrupt_left(&data));
+        assert_eq!(count_containing(&log, "its reset ran"), 1);
+        assert_eq!(net.mark_seen(), Ok(()), "nothing to mark");
+        assert_eq!(lines(&log).len(), 1);
+        // Held open without delete sharing, it can be neither renamed nor deleted, and the caller hears it.
+        let corrupt = data.file(DataFile::JournalCorrupt);
+        fs::write(&corrupt, b"two").unwrap();
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&corrupt)
+            .unwrap();
+        assert!(net.mark_seen().is_err());
+        assert!(corrupt_left(&data));
+        drop(holder);
+        assert_eq!(net.mark_seen(), Ok(()));
+        assert!(!corrupt_left(&data));
+        // A name Windows refuses to look up tells nothing, so it counts as there.
+        assert!(corrupt_left(&DataDir::at(dir.0.join("no?name"))));
     }
 
     /// The Store layout: the `.seen` file goes to the data folder, and the journal folder goes when that leaves it

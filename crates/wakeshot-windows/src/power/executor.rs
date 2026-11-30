@@ -18,12 +18,11 @@ use windows::Win32::Foundation::ERROR_BUSY;
 
 use crate::log::{Level, Log};
 use crate::power::journal::{
-    self, FileNet, NoGuard, apply_locked, check_locked, mark_corrupt_seen, reset_locked,
-    restore_locked,
+    FileNet, NoGuard, apply_locked, check_locked, corrupt_left, reset_locked, restore_locked,
 };
 use crate::power::plan::{DryRunPower, Win32Power};
 use crate::process::Liveness;
-use crate::store::{DataDir, DataFile, Names};
+use crate::store::{DataDir, Names};
 
 const AREA: &str = "power";
 
@@ -48,13 +47,15 @@ pub struct Startup {
     /// `None` when there are none. The core retries what is left as `Restore { why: Leftover }`. `None` also when
     /// `journal.json` did not read at all (logged): nothing can be known then.
     pub journal: Option<Journal>,
-    /// `Event::Started`'s `journal_unread`: `journal.json` did not read (`JournalRead::Failed`), so nothing was
-    /// restored and what it holds is not known. The core then retries it as `Restore { why: Leftover }` on each tick,
-    /// whose run reads the file again, checks its owner and restores. `false` for a missing, corrupt or read file.
+    /// `Event::Started`'s `journal_unread`: `journal.json` did not read (`JournalRead::Failed`), or it is damaged and
+    /// could not be set aside, so nothing was restored and what it holds is not known. The core then retries it as
+    /// `Restore { why: Leftover }` on each tick, whose run reads the file again, checks its owner and restores, or sets
+    /// it aside. `false` for a missing or read file, and for a damaged one that went aside.
     pub unread: bool,
-    /// A corrupt journal was found: set aside by this restore, or left as `journal.json.corrupt` by restore mode, the
-    /// guard or a hook. It is renamed `journal.json.corrupt.seen` already, so post `Event::JournalCorrupt` once, after
-    /// `Started` (and after `Session(Locked)` when that comes).
+    /// `journal.json.corrupt` is there: set aside by this restore, or left by restore mode, a hook, `wakeshot restore`
+    /// or a tray that ended before its reset worked. Post `Event::JournalCorrupt` once, after `Started` (and after
+    /// `Session(Locked)` when that comes). The file stays until the reset that event brings worked
+    /// (`ownership::reset`), so a tray that ends before that leaves it to the next start.
     pub corrupt: bool,
 }
 
@@ -72,8 +73,10 @@ pub struct Startup {
 ///   replaced (architecture section 5, "Logon restore" and "Guard");
 /// - `Restore { why: Leftover }` runs only when the journal's owner is Gone or this tray; otherwise it answers a failed
 ///   `Restored` (`OWNER_ALIVE`, `OWNER_UNKNOWN`) with the file's known entries, so the core retries on the tick;
-/// - a restore that sets a corrupt journal aside answers `Done(Restored)`, then `JournalCorrupt`, and the file is
-///   renamed `journal.json.corrupt.seen`.
+/// - a restore that sets a corrupt journal aside answers `Done(Restored)`, then `JournalCorrupt`, and the file stays
+///   `journal.json.corrupt` until a `ResetLost` worked;
+/// - a `Restore` for Quit or the end of the session that worked runs that reset itself when a `journal.json.corrupt` is
+///   there, and answers `Done(ResetLost)` in place of `JournalCorrupt`: the core may take no event after it.
 pub struct PowerExecutor<P, N> {
     plans: P,
     net: N,
@@ -95,7 +98,7 @@ const _: () = {
 impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
     /// `me`: this tray, which every apply writes as the journal's owner (pid, start time and session). `names`: the
     /// mutex names of this process, real or dry run. `dir`: the folder of `net`'s journal, where a set-aside journal is
-    /// marked seen.
+    /// looked for.
     pub fn new(
         plans: P,
         net: N,
@@ -129,7 +132,8 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
     /// - `ReadPlan`: `Plan` with the active plan's values (`Err` when that read fails), then one `UserChanged` per
     ///   entry the ownership check dropped. An entry whose read fails is kept and logged, and `Plan` is still `Ok`.
     /// - `Apply`: `Done(Applied)`.
-    /// - `Restore`: `Done(Restored)`, then `JournalCorrupt` when this run set a corrupt journal aside.
+    /// - `Restore`: `Done(Restored)`, then `JournalCorrupt` when this run set a corrupt journal aside; for Quit and the
+    ///   end of the session `Done(ResetLost)` instead, when one is set aside, by this run or before it.
     /// - `ResetLost`: `Done(ResetLost)`.
     pub fn run(&mut self, command: &Command) -> Vec<Event> {
         match command {
@@ -151,8 +155,6 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
         }
     }
 
-    /// A file the reset set aside is marked seen at once: its own notice tells of it, so the next start must not
-    /// report it as a damaged journal again (which would reset again, then over a value the user set since).
     fn reset(&mut self, damaged: bool) -> Event {
         let done = reset_locked(
             &mut self.plans,
@@ -161,9 +163,6 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
             &self.names,
             self.log.as_ref(),
         );
-        if done.set_aside == Some(Ok(())) {
-            self.mark_seen();
-        }
         Event::Done(Outcome::ResetLost {
             reset: done.reset_keys(),
             result: done.result,
@@ -174,12 +173,10 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
     /// Tray startup step 6, on the tray's main thread before any other thread starts. A journal whose owner is Gone is
     /// restored at once; one whose owner is alive or Unknown, or one that does not read (`Startup::unread`), is left
     /// for the core's `Leftover` retry on the tick. A corrupt `journal.json` is set aside, as any restore would: no
-    /// owner can be read from it, and setting it aside writes no setting. A `journal.json.corrupt` left by restore
-    /// mode, the guard or a hook is reported once.
+    /// owner can be read from it, and setting it aside writes no setting. One that cannot be set aside is left for the
+    /// same retry. A `journal.json.corrupt` is reported by each start until its reset worked.
     pub fn startup(&mut self) -> Startup {
-        let read = self.net.load_journal();
-        let unread = matches!(read, JournalRead::Failed(_));
-        let (journal, set_aside) = match read {
+        let (journal, unread) = match self.net.load_journal() {
             JournalRead::Missing => (None, false),
             JournalRead::Failed(f) => {
                 let text = format!(
@@ -188,20 +185,30 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
                     error_text(f)
                 );
                 self.note(Level::Warn, &text);
-                (None, false)
+                (None, true)
             }
             JournalRead::Corrupt => {
                 let done = self.restore_now(None, None);
-                (None, was_set_aside(&done))
+                if let Err(f) = done.result {
+                    self.note_not_set_aside(f);
+                }
+                (None, done.result.is_err())
             }
             JournalRead::Read(file) => self.leftover_at_start(JournalParts::split(file).known),
         };
-        let left_by_others = self.mark_seen();
         Startup {
             journal: journal.filter(|j| !j.entries.is_empty()),
-            corrupt: set_aside || left_by_others,
+            corrupt: corrupt_left(&self.dir),
             unread,
         }
+    }
+
+    fn note_not_set_aside(&self, f: Failure) {
+        let text = format!(
+            "startup: journal.json is damaged and not set aside: {}; the core retries it on each tick",
+            error_text(f)
+        );
+        self.note(Level::Warn, &text);
     }
 
     fn leftover_at_start(&mut self, known: Journal) -> (Option<Journal>, bool) {
@@ -220,8 +227,12 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
             return (Some(known), false);
         }
         let done = self.restore_now(None, Some(owner));
-        let set_aside = was_set_aside(&done);
         let journal = match done.found {
+            // Damaged since the read above, and still in place: the next read decides, as at a start that found it so.
+            Found::SetAside if let Err(f) = done.result => {
+                self.note_not_set_aside(f);
+                return (None, true);
+            }
             // The routine could not read the file, so it changed nothing and the entries read above are still there.
             // `Started` carries no result, so an empty journal would read as "nothing owned" and never be retried.
             Found::Nothing if done.result.is_err() => known,
@@ -234,7 +245,7 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
                 entries: done.journal,
             },
         };
-        (Some(journal), set_aside)
+        (Some(journal), false)
     }
 
     /// Keeps the safety net of a journal that holds a known entry: the RunOnce value whatever its owner, and a guard
@@ -341,16 +352,23 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
             _ => None,
         };
         let done = self.restore_now(plan, expect_owner);
-        let set_aside = was_set_aside(&done);
+        // With `Err` the move failed and the file is still in place, so no notice yet.
+        let set_aside = done.found == Found::SetAside && done.result.is_ok();
         let result = match done.found {
             // Another process wrote the journal between the owner check and the lock: alive a moment ago.
             Found::OtherOwner(_) => Err(OWNER_ALIVE),
             _ => done.result,
         };
         let mut events = vec![restored(plan, why, result, done.journal)];
-        if set_aside {
+        // The core takes no event after Quit, and may take none after the end of the session, so nothing would send
+        // `ResetLost` before the next start, which a Store tray that asked this one to quit, or a closed laptop at the
+        // sign-in screen, may never bring. Not after a failed restore: the reset would find its entries, or wait for
+        // the same lock.
+        let last = matches!(why, RestoreWhy::Quit | RestoreWhy::SessionEnd);
+        if last && result.is_ok() && corrupt_left(&self.dir) {
+            events.push(self.reset(true));
+        } else if set_aside {
             events.push(Event::JournalCorrupt);
-            self.mark_seen();
         }
         events
     }
@@ -403,33 +421,6 @@ impl<P: PlanIo, N: SafetyNet> PowerExecutor<P, N> {
         )
     }
 
-    /// The notice shows once per corrupt file, so the file is renamed once it is reported. `true`: a
-    /// `journal.json.corrupt` was there to report. A rename that fails still reports it, since the values it named may
-    /// be in force and only the reset takes them back; the file is then deleted instead, as nothing can read it anyway,
-    /// so later starts do not report it and reset again, by then maybe over the user's own values. A delete that fails
-    /// too is logged: the next start reports it again.
-    fn mark_seen(&self) -> bool {
-        let e = match mark_corrupt_seen(&self.dir) {
-            Ok(found) => return found,
-            Err(e) => e,
-        };
-        let corrupt = self.dir.file(DataFile::JournalCorrupt);
-        let then = match std::fs::remove_file(&corrupt) {
-            Ok(()) => {
-                // The Store layout's journal folder may be empty now; it should not outlive its last journal file.
-                let _ = journal::remove_empty_journal_folder(&self.dir);
-                "deleted instead, so no later start reports it again".to_owned()
-            }
-            Err(d) => format!("not deleted either ({d}): the next start reports it again"),
-        };
-        let text = format!(
-            "journal.json.corrupt not renamed to .seen: {} failed with {}; reported now, {then}",
-            e.call, e.code
-        );
-        self.note(Level::Warn, &text);
-        true
-    }
-
     fn note(&self, level: Level, text: &str) {
         self.log.line(level, AREA, text);
     }
@@ -441,11 +432,6 @@ enum Leftover {
     Run(Option<JournalOwner>),
     /// Answer this without running it.
     Answer(Result<(), Failure>, Vec<JournalEntry>),
-}
-
-/// `Found::SetAside` with `Err` means the move failed and the file is still in place, so no notice yet.
-fn was_set_aside(done: &Restored) -> bool {
-    done.found == Found::SetAside && done.result.is_ok()
 }
 
 fn restored(
@@ -489,12 +475,13 @@ mod tests {
         Action, Call, FakeGuard, FakeJournal, FakePlans, FakeState, SetBy,
     };
     use wakeshot_core::process::FileTime;
-    use wakeshot_core::settings::{OwnedKey, PlanValues};
+    use wakeshot_core::settings::{OwnedKey, PlanValues, SHORT_TIMEOUT_S};
     use wakeshot_core::view::Notice;
 
     use super::*;
     use crate::log::MemoryLog;
     use crate::power::journal::{RUN_ONCE_NAME, RecordingGuard};
+    use crate::power::stop_points::{Act, Script, StopAt, until_stop};
     use crate::process::FakeLiveness;
     use crate::store::{AutoStart, DataFile, NamedMutex, ScratchKey, StartKey};
 
@@ -610,6 +597,41 @@ mod tests {
             )
         }
 
+        /// The plan calls are the fake's, the journal files real, in `data`: the dry-run net renames and deletes them and
+        /// touches no registry key.
+        fn executor_at(&self, data: &DataDir) -> PowerExecutor<FakePlans, FileNet<NoGuard>> {
+            self.executor_named(data, self.names.clone())
+        }
+
+        /// The same with a journal mutex that cannot be taken: Windows refuses the name at once, where one that another
+        /// process holds is refused after the 10 s wait, and both give the caller the same answer.
+        fn executor_without_lock(
+            &self,
+            data: &DataDir,
+        ) -> PowerExecutor<FakePlans, FileNet<NoGuard>> {
+            let names = Names {
+                journal: r"Local\no such folder\journal".to_owned(),
+                ..self.names.clone()
+            };
+            self.executor_named(data, names)
+        }
+
+        fn executor_named(
+            &self,
+            data: &DataDir,
+            names: Names,
+        ) -> PowerExecutor<FakePlans, FileNet<NoGuard>> {
+            PowerExecutor::new(
+                self.fake.clone(),
+                FileNet::dry_run(data.clone(), self.log.clone()),
+                ME,
+                names,
+                data.clone(),
+                self.liveness.clone(),
+                self.log.clone(),
+            )
+        }
+
         fn calls(&self) -> Vec<Call> {
             self.fake.state().calls.clone()
         }
@@ -714,6 +736,56 @@ mod tests {
 
     fn restore(why: RestoreWhy) -> Command {
         Command::Restore { plan: None, why }
+    }
+
+    /// What the core sends for `JournalCorrupt`.
+    const LOST: Command = Command::ResetLost { damaged: true };
+
+    fn reset_answer(reset: &[SettingKey]) -> Event {
+        Event::Done(Outcome::ResetLost {
+            reset: reset.to_vec(),
+            result: Ok(()),
+            journal: Vec::new(),
+        })
+    }
+
+    /// A crashed tray's values of the three hold keys, stored and in force.
+    fn held_by_a_dead_tray(fake: &FakePlans) {
+        let mut s = fake.state();
+        for key in KEYS {
+            s.set_stored(BALANCED, key, 0, SetBy::Override);
+            s.set_in_force(BALANCED, key, 0, SetBy::Override);
+        }
+    }
+
+    /// No hold key is at a value Wakeshot writes, stored or in force.
+    fn all_back(fake: &FakePlans) -> bool {
+        let s = fake.state();
+        let ours = |value: Option<u32>| value == Some(0) || value == Some(SHORT_TIMEOUT_S);
+        s.held().is_empty()
+            && KEYS
+                .iter()
+                .all(|&k| !ours(s.stored(BALANCED, k)) && !ours(s.in_force(BALANCED, k)))
+    }
+
+    /// Opens `path` without delete sharing, so it can be neither renamed, replaced nor deleted.
+    fn held_open(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)
+            .unwrap()
+    }
+
+    /// `rig`'s folder as the Store build lays it out: the data in LocalState, the journal in `.wakeshot`.
+    fn store_layout(rig: &Rig) -> DataDir {
+        let (root, folder) = (rig.dir.0.join("LocalState"), rig.dir.0.join(".wakeshot"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        DataDir::split(root, folder)
     }
 
     fn user_changed(plan: Guid, key: SettingKey) -> Event {
@@ -884,8 +956,11 @@ mod tests {
         let ended = restore(RestoreWhy::WorkEnded);
         let done = restored(None, RestoreWhy::WorkEnded, Ok(()), Vec::new());
         assert_eq!(executor.run(&ended), [done.clone(), Event::JournalCorrupt]);
-        assert_eq!(names_in(&rig.dir.0), ["journal.json.corrupt.seen"]);
+        // Not seen before its reset ran: a tray that ends here leaves it to the next start.
+        assert_eq!(names_in(&rig.dir.0), ["journal.json.corrupt"]);
         assert_eq!(executor.run(&ended), [done]);
+        assert_eq!(executor.run(&LOST), [reset_answer(&[])]);
+        assert_eq!(names_in(&rig.dir.0), ["journal.json.corrupt.seen"]);
 
         // A new corrupt file is a new notice, also for a leftover restore, which has no owner to check then.
         fs::write(&journal_path, b"[1, 2").unwrap();
@@ -895,6 +970,7 @@ mod tests {
             executor.run(&leftover),
             [done.clone(), Event::JournalCorrupt]
         );
+        assert_eq!(executor.run(&LOST), [reset_answer(&[])]);
         assert_eq!(names_in(&rig.dir.0), ["journal.json.corrupt.seen"]);
         assert_eq!(
             fs::read(rig.dir.data().file(DataFile::JournalCorruptSeen)).unwrap(),
@@ -935,20 +1011,13 @@ mod tests {
             state.set_stored(BALANCED, key, 0, SetBy::Override);
             state.set_in_force(BALANCED, key, 0, SetBy::Override);
         };
-        let answer = |reset: Vec<SettingKey>| {
-            Event::Done(Outcome::ResetLost {
-                reset,
-                result: Ok(()),
-                journal: Vec::new(),
-            })
-        };
         // A crashed tray's battery lid action, and a damaged journal that names it.
         ours(SettingKey::LidDc);
         fs::write(rig.dir.data().file(DataFile::Journal), b"{ not a journal").unwrap();
         // The dry-run net renames real files and touches no registry key.
         let mut executor = rig.executor_over(FileNet::dry_run(rig.dir.data(), rig.log.clone()));
         let lost = Command::ResetLost { damaged: false };
-        assert_eq!(executor.run(&lost), [answer(vec![SettingKey::LidDc])]);
+        assert_eq!(executor.run(&lost), [reset_answer(&[SettingKey::LidDc])]);
         let state = rig.fake.state();
         assert_eq!(
             state.in_force(BALANCED, SettingKey::LidDc),
@@ -962,14 +1031,13 @@ mod tests {
 
         // The file is gone now: a journal that did not read was restored elsewhere, so nothing is reset.
         ours(SettingKey::SleepDc);
-        assert_eq!(executor.run(&lost), [answer(Vec::new())]);
+        assert_eq!(executor.run(&lost), [reset_answer(&[])]);
         assert_eq!(
             rig.fake.state().in_force(BALANCED, SettingKey::SleepDc),
             Some(0)
         );
         // After a damaged one was set aside, its values are still in force: reset.
-        let damaged = Command::ResetLost { damaged: true };
-        assert_eq!(executor.run(&damaged), [answer(vec![SettingKey::SleepDc])]);
+        assert_eq!(executor.run(&LOST), [reset_answer(&[SettingKey::SleepDc])]);
         assert_eq!(
             rig.fake.state().in_force(BALANCED, SettingKey::SleepDc),
             Some(FAKE_DEFAULT_SLEEP_DC)
@@ -1596,11 +1664,10 @@ mod tests {
         }
     }
 
+    /// Left by restore mode, the CLI or a hook, set aside by a tray's own start, or left by 0.1.0: each start reports it
+    /// until the reset it brings worked, then no start does. A `.seen` file, 0.1.0's too, is never reported.
     #[test]
-    fn startup_reports_corrupt_left_by_restore_mode() {
-        let rig = Rig::new("start-corrupt-left");
-        let corrupt = rig.dir.data().file(DataFile::JournalCorrupt);
-        fs::write(&corrupt, b"{ set aside by restore mode").unwrap();
+    fn startup_reports_a_damaged_journal_until_its_reset_worked() {
         let none_found = Startup {
             journal: None,
             corrupt: false,
@@ -1611,103 +1678,381 @@ mod tests {
             corrupt: true,
             unread: false,
         };
+        for file in [DataFile::JournalCorrupt, DataFile::Journal] {
+            for store in [false, true] {
+                let case = format!("{file:?}, store {store}");
+                let rig = Rig::new("start-corrupt");
+                let data = match store {
+                    true => store_layout(&rig),
+                    false => rig.dir.data(),
+                };
+                held_by_a_dead_tray(&rig.fake);
+                fs::write(data.file(DataFile::JournalCorruptSeen), b"older").unwrap();
+                fs::write(data.file(file), b"{ not a journal").unwrap();
+                let start = || rig.executor_at(&data).startup();
 
-        assert_eq!(rig.executor().startup(), found);
-        assert_eq!(names_in(&rig.dir.0), ["journal.json.corrupt.seen"]);
-        assert_eq!(rig.executor().startup(), none_found);
+                // The first start ends before its reset, as a crash, a failed window or a sign-out would end it.
+                assert_eq!(start(), found, "{case}");
+                assert_eq!(start(), found, "{case}");
+                assert!(corrupt_left(&data), "{case}");
+                let mut executor = rig.executor_at(&data);
+                assert_eq!(executor.startup(), found, "{case}");
+                assert_eq!(executor.run(&LOST), [reset_answer(&KEYS)], "{case}");
+                assert!(all_back(&rig.fake), "{case}");
+                assert_eq!(start(), none_found, "{case}");
+                assert_eq!(
+                    fs::read(data.file(DataFile::JournalCorruptSeen)).unwrap(),
+                    b"{ not a journal",
+                    "{case}"
+                );
+                assert_eq!(data.journal_dir().exists(), !store, "{case}");
+            }
+        }
+    }
 
-        // A corrupt journal.json found at start is set aside and reported the same way.
-        rig.fake.state().journal = FakeJournal::Corrupt;
-        assert_eq!(rig.executor().startup(), found);
-        assert_eq!(rig.fake.state().set_aside, 1);
-        assert_eq!(rig.executor().startup(), none_found);
+    /// A reset that could not take the journal mutex ran nothing, so its file stays for the next start.
+    #[test]
+    fn a_reset_without_the_journal_mutex_leaves_the_file_to_the_next_start() {
+        let rig = Rig::new("reset-no-lock");
+        let data = rig.dir.data();
+        held_by_a_dead_tray(&rig.fake);
+        fs::write(data.file(DataFile::JournalCorrupt), b"{ set aside").unwrap();
+        let mut executor = rig.executor_without_lock(&data);
+        let events = executor.run(&LOST);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Done(Outcome::ResetLost { reset, result: Err(_), .. })] if reset.is_empty()
+            ),
+            "{events:?}"
+        );
+        assert_eq!(names_in(&rig.dir.0), ["journal.json.corrupt"]);
 
-        // The same with real files: set aside, then marked seen, in one start.
-        let rig = Rig::new("start-corrupt-file");
-        fs::write(rig.dir.data().file(DataFile::Journal), b"not json").unwrap();
-        let mut executor = rig.executor_over(FileNet::dry_run(rig.dir.data(), rig.log.clone()));
-        assert_eq!(executor.startup(), found);
-        assert_eq!(names_in(&rig.dir.0), ["journal.json.corrupt.seen"]);
-        assert_eq!(executor.startup(), none_found);
+        let mut next = rig.executor_at(&data);
+        assert!(next.startup().corrupt);
+        assert_eq!(next.run(&LOST), [reset_answer(&KEYS)]);
+        assert!(all_back(&rig.fake));
+        assert!(!rig.executor_at(&data).startup().corrupt);
+    }
+
+    /// A damaged journal that cannot go aside, another program holding it open or the journal mutex not taken, is work
+    /// this start left, so the core retries it; the retry sets it aside once it can.
+    #[test]
+    fn startup_says_when_a_damaged_journal_stays_in_place() {
+        for held in [true, false] {
+            let rig = Rig::new("start-corrupt-in-place");
+            let data = rig.dir.data();
+            held_by_a_dead_tray(&rig.fake);
+            let journal = data.file(DataFile::Journal);
+            fs::write(&journal, b"{ not a journal").unwrap();
+            let holder = held.then(|| held_open(&journal));
+            let mut executor = match held {
+                true => rig.executor_at(&data),
+                false => rig.executor_without_lock(&data),
+            };
+            assert_eq!(
+                executor.startup(),
+                Startup {
+                    journal: None,
+                    corrupt: false,
+                    unread: true,
+                },
+                "held {held}"
+            );
+            assert!(rig.warned("startup: journal.json is damaged and not set aside"));
+            let leftover = restore(RestoreWhy::Leftover);
+            let retried = executor.run(&leftover);
+            assert!(
+                matches!(
+                    retried.as_slice(),
+                    [Event::Done(Outcome::Restored { result: Err(_), .. })]
+                ),
+                "held {held}: {retried:?}"
+            );
+            assert_eq!(names_in(&rig.dir.0), ["journal.json"], "held {held}");
+
+            drop(holder);
+            let mut executor = rig.executor_at(&data);
+            assert_eq!(
+                executor.run(&leftover),
+                [
+                    restored(None, RestoreWhy::Leftover, Ok(()), Vec::new()),
+                    Event::JournalCorrupt
+                ],
+                "held {held}"
+            );
+            assert_eq!(executor.run(&LOST), [reset_answer(&KEYS)], "held {held}");
+            assert!(all_back(&rig.fake), "held {held}");
+        }
+
+        // Damaged between the owner check's read and the routine's, and not set aside: the same.
+        let rig = Rig::new("start-corrupt-between");
+        overridden(&rig.fake, DEAD, &ALL, vec![]);
+        rig.script_next(
+            1,
+            Action::Run(Box::new(|s: &mut FakeState| {
+                s.journal = FakeJournal::Corrupt;
+            })),
+        );
+        rig.script_next(2, Action::Fail(32));
+        let startup = rig.executor().startup();
+        assert_eq!(rig.calls()[2], Call::SetAsideJournal);
+        assert_eq!((startup.journal, startup.unread), (None, true));
+    }
+
+    /// The core takes no event after Quit, and may take none after the end of the session, so their own restore resets,
+    /// also a file whose reset an earlier event of this run never brought or that failed. Any other restore leaves the
+    /// reset to the core.
+    #[test]
+    fn the_last_restore_resets_a_damaged_journal_itself() {
+        for why in [RestoreWhy::Quit, RestoreWhy::SessionEnd] {
+            for file in [DataFile::Journal, DataFile::JournalCorrupt] {
+                let case = format!("{why:?} {file:?}");
+                let rig = Rig::new("last-restore");
+                let data = rig.dir.data();
+                held_by_a_dead_tray(&rig.fake);
+                fs::write(data.file(file), b"{ not a journal").unwrap();
+                assert_eq!(
+                    rig.executor_at(&data).run(&restore(why)),
+                    [restored(None, why, Ok(()), Vec::new()), reset_answer(&KEYS)],
+                    "{case}"
+                );
+                assert!(all_back(&rig.fake), "{case}");
+                assert_eq!(
+                    names_in(&rig.dir.0),
+                    ["journal.json.corrupt.seen"],
+                    "{case}"
+                );
+                assert!(!rig.executor_at(&data).startup().corrupt, "{case}");
+            }
+        }
+
+        let rig = Rig::new("last-restore-none");
+        let data = rig.dir.data();
+        assert_eq!(
+            rig.executor_at(&data).run(&restore(RestoreWhy::Quit)),
+            [restored(None, RestoreWhy::Quit, Ok(()), Vec::new())]
+        );
+        assert!(
+            !rig.calls().contains(&Call::ActivePlan),
+            "nothing damaged: no reset"
+        );
+
+        // A restore that failed, here at the move: no reset, which would wait for the lock a second time or find the
+        // entries the restore kept. The next start has the file.
+        for why in [RestoreWhy::Quit, RestoreWhy::SessionEnd] {
+            let rig = Rig::new("last-restore-failed");
+            let data = rig.dir.data();
+            held_by_a_dead_tray(&rig.fake);
+            let journal = data.file(DataFile::Journal);
+            fs::write(&journal, b"{ not a journal").unwrap();
+            fs::write(data.file(DataFile::JournalCorrupt), b"{ an older one").unwrap();
+            let holder = held_open(&journal);
+            let events = rig.executor_at(&data).run(&restore(why));
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [Event::Done(Outcome::Restored { result: Err(_), .. })]
+                ),
+                "{why:?}: {events:?}"
+            );
+            drop(holder);
+            assert!(rig.executor_at(&data).startup().corrupt, "{why:?}");
+        }
     }
 
     #[test]
-    fn a_corrupt_file_it_cannot_mark_seen_is_reported_once_then_deleted() {
-        // The values the file named may be in force, so the first report still goes out; a report at every start would
-        // reset at every start, so the file goes instead.
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
-
-        let held = |path: &Path| {
-            fs::OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ.0)
-                .open(path)
-                .unwrap()
-        };
-        let rig = Rig::new("start-corrupt-stuck");
+    fn a_corrupt_file_it_cannot_mark_seen_is_deleted_after_its_reset() {
+        // Left there, it would be reset again at every start, by then maybe over the user's own values.
+        let rig = Rig::new("corrupt-stuck");
         let data = rig.dir.data();
         let corrupt = data.file(DataFile::JournalCorrupt);
         let seen = data.file(DataFile::JournalCorruptSeen);
+        held_by_a_dead_tray(&rig.fake);
         fs::write(&corrupt, b"{ set aside by restore mode").unwrap();
         fs::write(&seen, b"an older one").unwrap();
         // Held open without delete sharing, so the rename over it fails.
-        let seen_held = held(&seen);
-        assert!(rig.executor().startup().corrupt);
-        assert!(rig.warned("reported now, deleted instead, so no later start reports it again"));
+        let seen_held = held_open(&seen);
+        let mut executor = rig.executor_at(&data);
+        assert!(executor.startup().corrupt);
+        assert_eq!(executor.run(&LOST), [reset_answer(&KEYS)]);
+        assert!(rig.warned("deleted instead, so no later start resets again"));
         assert!(!corrupt.exists());
-        assert!(!rig.executor().startup().corrupt);
+        assert!(!rig.executor_at(&data).startup().corrupt);
         drop(seen_held);
 
-        // A file that cannot be deleted either is reported at each start: the reset is worth more than a quiet log.
-        fs::write(&corrupt, b"{ set aside by the guard").unwrap();
-        let corrupt_held = held(&corrupt);
+        // One that cannot be deleted either is reset again by each start, which answers nothing reset, so the core
+        // shows no notice for it.
+        fs::write(&corrupt, b"{ set aside by a hook").unwrap();
+        let corrupt_held = held_open(&corrupt);
         for _ in 0..2 {
-            assert!(rig.executor().startup().corrupt);
+            let mut executor = rig.executor_at(&data);
+            assert!(executor.startup().corrupt);
+            assert_eq!(executor.run(&LOST), [reset_answer(&[])]);
         }
         assert!(rig.warned("not deleted either"));
         drop(corrupt_held);
-        assert!(rig.executor().startup().corrupt);
-        assert_eq!(fs::read(&seen).unwrap(), b"{ set aside by the guard");
-        assert!(!rig.executor().startup().corrupt);
+        assert_eq!(rig.executor_at(&data).run(&LOST), [reset_answer(&[])]);
+        assert_eq!(fs::read(&seen).unwrap(), b"{ set aside by a hook");
+        assert!(!rig.executor_at(&data).startup().corrupt);
     }
 
     /// The Store layout: when the move to `.seen` fails and the corrupt file is deleted instead, the journal folder in
     /// the profile goes too once it is empty.
     #[test]
-    fn startup_corrupt_fallback_takes_the_empty_store_journal_folder() {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
-
-        let rig = Rig::new("start-corrupt-split");
-        let root = rig.dir.0.join("LocalState");
-        let folder = rig.dir.0.join(".wakeshot");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&folder).unwrap();
-        let data = DataDir::split(root.clone(), folder.clone());
+    fn the_corrupt_fallback_takes_the_empty_store_journal_folder() {
+        let rig = Rig::new("corrupt-split");
+        let data = store_layout(&rig);
         fs::write(data.file(DataFile::JournalCorrupt), b"{ set aside").unwrap();
         let seen = data.file(DataFile::JournalCorruptSeen);
         fs::write(&seen, b"an older one").unwrap();
         // Held open without delete sharing, so the move over it fails.
-        let seen_held = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ.0)
-            .open(&seen)
-            .unwrap();
-        let mut executor = PowerExecutor::new(
-            rig.fake.clone(),
-            rig.fake.clone(),
-            ME,
-            rig.names.clone(),
-            data,
-            rig.liveness.clone(),
-            rig.log.clone(),
-        );
-        assert!(executor.startup().corrupt);
+        let seen_held = held_open(&seen);
+        rig.executor_at(&data).run(&LOST);
         drop(seen_held);
         assert!(rig.warned("deleted instead"));
-        assert!(!folder.exists(), "the emptied journal folder goes");
-        assert!(root.is_dir());
+        assert!(
+            !data.journal_dir().exists(),
+            "the emptied journal folder goes"
+        );
+        assert!(data.root().is_dir());
+    }
+
+    type Walked<'a> = PowerExecutor<StopAt<'a, FakePlans>, StopAt<'a, FileNet<NoGuard>>>;
+
+    /// A tray's start, with the commands its core sends for what the start and each answer report.
+    fn start_of_a_run(executor: &mut Walked<'_>) {
+        let startup = executor.startup();
+        let mut lost = startup.corrupt;
+        if startup.unread {
+            let events = executor.run(&restore(RestoreWhy::Leftover));
+            lost |= events.contains(&Event::JournalCorrupt);
+        }
+        if lost {
+            executor.run(&LOST);
+        }
+    }
+
+    fn quit(executor: &mut Walked<'_>) {
+        executor.run(&restore(RestoreWhy::Quit));
+    }
+
+    fn session_end(executor: &mut Walked<'_>) {
+        executor.run(&restore(RestoreWhy::SessionEnd));
+    }
+
+    /// The hold ended and its `JournalCorrupt` is on its way to the core as the user quits.
+    fn work_end_then_quit(executor: &mut Walked<'_>) {
+        executor.run(&restore(RestoreWhy::WorkEnded));
+        quit(executor);
+    }
+
+    /// A hold's apply waits on the IO queue as the damaged file goes aside, so it runs before the reset and journals
+    /// values of the damaged one as the user's: the core sends its entries back and resets once more.
+    fn apply_before_the_reset(executor: &mut Walked<'_>) {
+        executor.run(&restore(RestoreWhy::WorkEnded));
+        executor.run(&all_three());
+        executor.run(&LOST);
+        executor.run(&restore(RestoreWhy::WorkEnded));
+        executor.run(&LOST);
+    }
+
+    /// A stop, or a failure, at each call of each part of a run that meets a damaged journal, on real files in both
+    /// builds' layouts: until every value is back, stored and in force, a file leads back; the next start finishes, and
+    /// the start after it reports nothing.
+    #[test]
+    fn damaged_journal_stop_points() {
+        // One call of a run: the plan calls are the fake's, the journal's files are real.
+        fn run(
+            rig: &Rig,
+            data: &DataDir,
+            at: Option<(usize, Act)>,
+            part: fn(&mut Walked<'_>),
+        ) -> (bool, Vec<String>) {
+            let (mut plans, mut net) = (
+                rig.fake.clone(),
+                FileNet::dry_run(data.clone(), rig.log.clone()),
+            );
+            let script = Script::new(at);
+            let mut executor = PowerExecutor::new(
+                StopAt::new(&mut plans, &script),
+                StopAt::new(&mut net, &script),
+                ME,
+                rig.names.clone(),
+                data.clone(),
+                rig.liveness.clone(),
+                rig.log.clone(),
+            );
+            let ended = until_stop(|| part(&mut executor)).is_some();
+            (ended, script.calls())
+        }
+        type Part = (&'static str, fn(&mut Walked<'_>));
+        let parts: [Part; 5] = [
+            ("start", start_of_a_run),
+            ("quit", quit),
+            ("session end", session_end),
+            ("work end, then quit", work_end_then_quit),
+            ("an apply before the reset", apply_before_the_reset),
+        ];
+        let mut points = 0;
+        for (name, part) in parts {
+            for file in [DataFile::Journal, DataFile::JournalCorrupt] {
+                for store in [false, true] {
+                    let damaged = || {
+                        let rig = Rig::new("damaged-walk");
+                        let data = match store {
+                            true => store_layout(&rig),
+                            false => rig.dir.data(),
+                        };
+                        held_by_a_dead_tray(&rig.fake);
+                        {
+                            // Battery sleep at the sleep route's 1 minute, so an apply has a value to journal.
+                            let mut s = rig.fake.state();
+                            let (key, short) = (SettingKey::SleepDc, SHORT_TIMEOUT_S);
+                            s.set_stored(BALANCED, key, short, SetBy::Override);
+                            s.set_in_force(BALANCED, key, short, SetBy::Override);
+                        }
+                        fs::write(data.file(file), b"{ not a journal").unwrap();
+                        (rig, data)
+                    };
+                    let calls = {
+                        let (rig, data) = damaged();
+                        let (ended, calls) = run(&rig, &data, None, part);
+                        assert!(ended && all_back(&rig.fake), "{name} {file:?}: {calls:?}");
+                        assert_eq!(calls.last().map(String::as_str), Some("mark_seen"));
+                        let saves = calls.iter().any(|c| c.starts_with("save_journal"));
+                        assert_eq!(saves, name == "an apply before the reset", "{name}");
+                        calls
+                    };
+                    for (k, call) in calls.iter().enumerate() {
+                        for act in [Act::Stop, Act::Fail] {
+                            let case =
+                                format!("{name} {file:?} store {store}: {act:?} at {k} ({call})");
+                            let (rig, data) = damaged();
+                            let (ended, _) = run(&rig, &data, Some((k, act)), part);
+                            assert_eq!(ended, act == Act::Fail, "{case}");
+                            let left = corrupt_left(&data) || data.file(DataFile::Journal).exists();
+                            assert!(left || all_back(&rig.fake), "{case}");
+
+                            run(&rig, &data, None, start_of_a_run);
+                            assert!(all_back(&rig.fake), "{case}, then a start");
+                            assert_eq!(
+                                rig.executor_at(&data).startup(),
+                                Startup {
+                                    journal: None,
+                                    corrupt: false,
+                                    unread: false,
+                                },
+                                "{case}, then a start"
+                            );
+                            assert_eq!(names_in(data.root()), ["journal.json.corrupt.seen"]);
+                            points += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("{points} points of a damaged journal walked");
     }
 
     #[test]
