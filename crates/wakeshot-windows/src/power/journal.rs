@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use wakeshot_core::command::{ApplyError, Failure};
-use wakeshot_core::files::{JournalFile, JournalFileEntry, JournalKey};
+use wakeshot_core::files::{JournalFile, JournalFileEntry, JournalKey, ResetLeft};
 use wakeshot_core::ownership::apply::{Applied, apply};
 use wakeshot_core::ownership::check::{Checked, check};
-use wakeshot_core::ownership::io::{JournalRead, PlanIo, SafetyNet};
+use wakeshot_core::ownership::io::{JournalRead, PlanIo, ResetFacts, SafetyNet};
 use wakeshot_core::ownership::journal::JournalParts;
 use wakeshot_core::ownership::reset::{Found as ResetFound, KeyReset, Reset, reset_lost};
 use wakeshot_core::ownership::restore::{Found, Restored, restore};
@@ -183,6 +183,7 @@ fn reset_within(
                 keys: Vec::new(),
                 set_aside: None,
                 seen: None,
+                left: None,
                 result: Err(failure),
                 journal,
             }
@@ -586,6 +587,61 @@ impl<G: GuardControl> SafetyNet for FileNet<G> {
         Ok(())
     }
 
+    fn reset_facts(&mut self) -> ResetFacts {
+        let left = match store::read_whole(&self.path(DataFile::JournalCorrupt)) {
+            Ok(bytes) => bytes.and_then(|bytes| split_left(&bytes).1),
+            // Every key then: a value that a later try could reset must not be lost for a list that does not read.
+            Err(e) => {
+                let text = format!(
+                    "journal.json.corrupt does not read: {}",
+                    error_text(e.into())
+                );
+                self.note(Level::Warn, &text);
+                None
+            }
+        };
+        let other = match self.dir.other_journal() {
+            None => JournalRead::Missing,
+            Some(Err(e)) => JournalRead::Failed(e.into()),
+            Some(Ok(path)) => match store::read_whole(&path) {
+                Ok(None) => JournalRead::Missing,
+                Ok(Some(bytes)) => parse(&bytes).map_or(JournalRead::Corrupt, JournalRead::Read),
+                Err(e) => JournalRead::Failed(e.into()),
+            },
+        };
+        ResetFacts { left, other }
+    }
+
+    fn mark_left(&mut self, left: &ResetLeft) -> Result<(), Failure> {
+        let path = self.path(DataFile::JournalCorrupt);
+        let written = store::read_whole(&path)
+            .map_err(Failure::from)
+            .and_then(|bytes| {
+                let Some(bytes) = bytes else { return Ok(false) };
+                store::write_atomic(&path, &with_left(&bytes, left)?)?;
+                Ok(true)
+            });
+        match written {
+            Ok(false) => {}
+            Ok(true) => {
+                let text = format!(
+                    "journal.json.corrupt kept for the next start, whose reset takes on plan {}: {}",
+                    left.plan,
+                    key_list(&left.keys)
+                );
+                self.note(Level::Warn, &text);
+            }
+            Err(f) => {
+                let text = format!(
+                    "journal.json.corrupt kept as it is, so the next start's reset takes every key: {}",
+                    error_text(f)
+                );
+                self.note(Level::Warn, &text);
+            }
+        }
+        written.map(drop)
+    }
+
     /// A rename that fails deletes the file instead, as its reset ran and nothing can read it anyway: left there, each
     /// start would reset again, by then maybe over the user's own values. A delete that fails too is logged: the next
     /// start resets again.
@@ -742,6 +798,33 @@ fn mark_corrupt_seen(dir: &DataDir) -> Result<bool, WinError> {
     }
 }
 
+/// Starts what a reset left, after the damaged bytes of `journal.json.corrupt`: in the same file, so one atomic write
+/// changes both, and a file set aside later replaces both.
+const LEFT_MARK: &[u8] = b"\nWakeshot's reset left: ";
+
+/// The damaged bytes, and what a reset left of them. What does not parse is part of the damaged bytes.
+fn split_left(bytes: &[u8]) -> (&[u8], Option<ResetLeft>) {
+    let found = bytes
+        .windows(LEFT_MARK.len())
+        .rposition(|w| w == LEFT_MARK)
+        .and_then(|at| {
+            let left = serde_json::from_slice(&bytes[at + LEFT_MARK.len()..]).ok()?;
+            Some((&bytes[..at], left))
+        });
+    match found {
+        Some((damaged, left)) => (damaged, Some(left)),
+        None => (bytes, None),
+    }
+}
+
+fn with_left(bytes: &[u8], left: &ResetLeft) -> Result<Vec<u8>, Failure> {
+    let left = serde_json::to_vec(left).map_err(|_| Failure {
+        call: "serde_json::to_vec",
+        code: ERROR_INVALID_DATA.0,
+    })?;
+    Ok([split_left(bytes).0, LEFT_MARK, &left].concat())
+}
+
 /// The first JSON value, after a UTF-8 byte order mark if there is one, the way `files::read` reads the other files:
 /// a hand edit that adds either is no reason to set the journal aside, which leaves the user's values overridden.
 fn parse(bytes: &[u8]) -> Result<JournalFile, String> {
@@ -886,6 +969,16 @@ fn log_reset(log: &dyn Log, done: &Reset) {
                 format!(
                     "lost journal: {name} on {plan} is {value}, which is also the Windows default: kept"
                 ),
+            ),
+            KeyReset::OtherBuilds => (
+                Level::Info,
+                format!(
+                    "lost journal: {name} on {plan} is in the other build's journal, which leads it back: kept"
+                ),
+            ),
+            KeyReset::NotThere => (
+                Level::Info,
+                format!("lost journal: {name} on {plan} is not on this PC: nothing to reset"),
             ),
             KeyReset::Failed(f) => (
                 Level::Warn,
@@ -1440,6 +1533,109 @@ mod tests {
         assert!(!corrupt_left(&data));
         // A name Windows refuses to look up tells nothing, so it counts as there.
         assert!(corrupt_left(&DataDir::at(dir.0.join("no?name"))));
+    }
+
+    #[test]
+    fn what_a_reset_left_is_kept_in_the_corrupt_file() {
+        let dir = TempDir::new("reset-left");
+        let log = Arc::new(MemoryLog::default());
+        let data = dir.data();
+        let mut net = dry(&dir, &log);
+        let corrupt = data.file(DataFile::JournalCorrupt);
+        let left = |keys: &[SettingKey]| ResetLeft {
+            plan: BALANCED,
+            keys: keys.to_vec(),
+        };
+        // No file: nothing to keep, and none is made.
+        assert_eq!(net.reset_facts().left, None);
+        assert_eq!(net.mark_left(&left(&[SettingKey::LidAc])), Ok(()));
+        assert!(names_in(&dir.0).is_empty());
+
+        // The damaged bytes stay, and only the last list counts.
+        let damaged: &[u8] = b"{ \"version\": 1,\n \xff\0 not json\n";
+        fs::write(&corrupt, damaged).unwrap();
+        assert_eq!(net.reset_facts().left, None, "every key");
+        for keys in [
+            &[SettingKey::LidAc, SettingKey::SleepDc][..],
+            &[SettingKey::SleepDc],
+            &[],
+        ] {
+            assert_eq!(net.mark_left(&left(keys)), Ok(()));
+            assert_eq!(net.reset_facts().left, Some(left(keys)));
+            let bytes = fs::read(&corrupt).unwrap();
+            assert!(bytes.starts_with(damaged), "{bytes:?}");
+            assert_eq!(split_left(&bytes).0, damaged);
+        }
+        assert_eq!(names_in(&dir.0), ["journal.json.corrupt"]);
+        assert!(corrupt_left(&data));
+
+        // A list that does not parse: every key.
+        fs::write(&corrupt, [damaged, LEFT_MARK, b"{\"plan\":7}"].concat()).unwrap();
+        assert_eq!(net.reset_facts().left, None);
+        assert_eq!(net.mark_left(&left(&[SettingKey::LidDc])), Ok(()));
+        assert_eq!(net.reset_facts().left, Some(left(&[SettingKey::LidDc])));
+
+        // Held open without delete sharing, it cannot be replaced: it stays as it is, and the caller hears it.
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&corrupt)
+            .unwrap();
+        assert!(net.mark_left(&left(&[])).is_err());
+        assert_eq!(net.reset_facts().left, Some(left(&[SettingKey::LidDc])));
+        drop(holder);
+        assert_eq!(names_in(&dir.0), ["journal.json.corrupt"], "no temp file");
+
+        // A newer damaged file replaces it all.
+        fs::write(data.file(DataFile::Journal), b"{ newer damage").unwrap();
+        net.set_aside_journal().unwrap();
+        assert_eq!(net.reset_facts().left, None);
+        net.mark_left(&left(&[])).unwrap();
+        assert_eq!(net.mark_seen(), Ok(()));
+        assert_eq!(net.reset_facts().left, None);
+        assert_eq!(names_in(&dir.0), ["journal.json.corrupt.seen"]);
+    }
+
+    /// The other build's journal as the reset sees it: read only, and "not there" only when it is not there.
+    #[test]
+    fn the_other_builds_journal_is_only_read() {
+        let dir = TempDir::new("other-journal");
+        let log = Arc::new(MemoryLog::default());
+        let other = dir.0.join("other");
+        let facts = |folder: Option<Result<PathBuf, WinError>>| {
+            let data = DataDir::at(dir.0.join("mine"));
+            let data = match folder {
+                None => data,
+                Some(folder) => data.beside(folder),
+            };
+            FileNet::dry_run(data, log.clone()).reset_facts().other
+        };
+        assert_eq!(facts(None), JournalRead::Missing);
+        assert_eq!(
+            facts(Some(Ok(other.clone()))),
+            JournalRead::Missing,
+            "no folder"
+        );
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(facts(Some(Ok(other.clone()))), JournalRead::Missing);
+        let file = journal(vec![known(SettingKey::SleepDc, false)]);
+        let bytes = serde_json::to_vec(&file).unwrap();
+        fs::write(other.join("journal.json"), &bytes).unwrap();
+        assert_eq!(facts(Some(Ok(other.clone()))), JournalRead::Read(file));
+        assert_eq!(fs::read(other.join("journal.json")).unwrap(), bytes);
+        fs::write(other.join("journal.json"), b"{ not json").unwrap();
+        assert_eq!(facts(Some(Ok(other.clone()))), JournalRead::Corrupt);
+        fs::remove_file(other.join("journal.json")).unwrap();
+        fs::create_dir(other.join("journal.json")).unwrap();
+        assert!(matches!(facts(Some(Ok(other))), JournalRead::Failed(_)));
+        let unnamed = WinError {
+            call: "SHGetKnownFolderPath",
+            code: 2,
+        };
+        assert_eq!(
+            facts(Some(Err(unnamed))),
+            JournalRead::Failed(unnamed.into())
+        );
     }
 
     /// The Store layout: the `.seen` file goes to the data folder, and the journal folder goes when that leaves it
@@ -2153,8 +2349,9 @@ mod tests {
             ..VALUES
         });
         fake.state().journal = FakeJournal::Corrupt;
-        // Load, active plan, six reads, one default read, one write, `set_active`, then the set-aside.
-        let set_aside_at = 11;
+        // Load, the facts, active plan, six reads, one default read, one write, active plan, `set_active`, then the
+        // set-aside.
+        let set_aside_at = 13;
         fake.script(set_aside_at, Action::Fail(32));
         let log = MemoryLog::default();
         let done = reset_within(

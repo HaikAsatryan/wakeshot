@@ -239,6 +239,7 @@ impl HookEnv for FakeEnv {
             ],
             set_aside: Some(Ok(())),
             seen: Some(Ok(())),
+            left: None,
             result: Ok(()),
             journal: Vec::new(),
         }
@@ -1467,6 +1468,168 @@ fn real_uninstall_resets_a_journal_set_aside_before_it() {
     }
     drop(s);
     assert_eq!(rig.left(), ["logs"]);
+}
+
+/// The Store build's journal folder beside `rig`'s GitHub one, with its `journal.json` when `file` is given.
+fn beside_the_store(rig: &mut Rig, file: Option<&[u8]>) -> PathBuf {
+    let folder = rig.dir.root().parent().unwrap().join(".wakeshot");
+    if let Some(bytes) = file {
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("journal.json"), bytes).unwrap();
+    }
+    rig.dir = rig.dir.clone().beside(Ok(folder.clone()));
+    folder
+}
+
+fn journal_bytes(file: &JournalFile) -> Vec<u8> {
+    serde_json::to_vec(file).unwrap()
+}
+
+/// The GitHub uninstall while the Store tray holds: a `journal.json.corrupt` of the GitHub build is there, or its damaged
+/// `journal.json`, and the Store build's good journal names both keys. They are that tray's, with the user's values to
+/// go back to, so the uninstall leaves them, and the Store tray sees no user change and restores as ever.
+#[test]
+fn real_uninstall_leaves_what_the_store_tray_holds() {
+    for file in [DataFile::JournalCorrupt, DataFile::Journal] {
+        let mut rig = Rig::new("hooks::tests::real_uninstall_leaves_what_the_store_tray_holds");
+        fs::write(rig.dir.file(file), b"{ not json").unwrap();
+        let held = journal_bytes(&journal(this_process(), vec![]));
+        let folder = beside_the_store(&mut rig, Some(&held));
+        let fake = applied();
+        let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+        on_uninstall(&mut env, "1.0.0");
+
+        {
+            let s = fake.state();
+            for e in entries() {
+                assert_eq!(s.stored(P1, e.key), Some(0), "{file:?} {:?}", e.key);
+                assert_eq!(s.in_force(P1, e.key), Some(0), "{file:?} {:?}", e.key);
+            }
+        }
+        assert_eq!(fs::read(folder.join("journal.json")).unwrap(), held);
+        assert!(
+            rig.log
+                .has("is in the other build's journal, which leads it back: kept")
+        );
+        assert_eq!(
+            rig.left(),
+            ["logs"],
+            "{file:?}: nothing of this build's is lost"
+        );
+
+        // The Store tray's own check and restore.
+        let store = DataDir::split(folder.join("LocalState"), folder.clone());
+        let names = Names::test("hooks-store-tray");
+        let mut net = FileNet::restore_only(store, AutoStart::off(), rig.log.clone());
+        let checked =
+            crate::power::journal::check_locked(&mut fake.clone(), &mut net, &names, &*rig.log);
+        assert_eq!(checked.user_changed, [], "{file:?}");
+        let done = restore_locked(&mut fake.clone(), &mut net, None, None, &names, &*rig.log);
+        assert_eq!(done.result, Ok(()), "{file:?}");
+        assert_originals(&fake);
+    }
+}
+
+/// The main case of an uninstall with a damaged journal: the user said Yes to the running Store tray's "two copies"
+/// notice. That tray holds nothing, so it has no journal, and nothing ever reads this build's file again: the reset
+/// runs.
+#[test]
+fn real_uninstall_resets_beside_a_store_tray_that_holds_nothing() {
+    for folder_there in [false, true] {
+        let mut rig =
+            Rig::new("hooks::tests::real_uninstall_resets_beside_a_store_tray_that_holds_nothing");
+        fs::write(rig.dir.file(DataFile::JournalCorrupt), b"{ not json").unwrap();
+        let folder = beside_the_store(&mut rig, None);
+        if folder_there {
+            fs::create_dir_all(&folder).unwrap();
+        }
+        let fake = applied();
+        let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+        on_uninstall(&mut env, "1.0.0");
+        let s = fake.state();
+        for (key, default) in [(LidDc, FAKE_DEFAULT_LID), (SleepDc, FAKE_DEFAULT_SLEEP_DC)] {
+            assert_eq!(s.in_force(P1, key), Some(default), "{key:?}");
+        }
+        drop(s);
+        assert_eq!(rig.left(), ["logs"]);
+        assert_eq!(folder.exists(), folder_there, "only ever read");
+    }
+}
+
+/// The Store journal names battery sleep; the lid is the damaged journal's, so it is reset.
+#[test]
+fn real_uninstall_resets_only_what_the_store_journal_does_not_name() {
+    let mut rig =
+        Rig::new("hooks::tests::real_uninstall_resets_only_what_the_store_journal_does_not_name");
+    fs::write(rig.dir.file(DataFile::JournalCorrupt), b"{ not json").unwrap();
+    let mut file = journal(this_process(), vec![]);
+    file.entries.retain(|e| e.key == JournalKey::Known(SleepDc));
+    let held = journal_bytes(&file);
+    let folder = beside_the_store(&mut rig, Some(&held));
+    let fake = applied();
+    let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+    on_uninstall(&mut env, "1.0.0");
+    let s = fake.state();
+    assert_eq!(s.in_force(P1, LidDc), Some(FAKE_DEFAULT_LID));
+    assert_eq!(s.in_force(P1, SleepDc), Some(0), "the Store tray's");
+    drop(s);
+    assert_eq!(fs::read(folder.join("journal.json")).unwrap(), held);
+    assert_eq!(rig.left(), ["logs"]);
+}
+
+/// A Store journal that cannot say what it names: no reset, and the file that leads back stays with the logs, as after
+/// a reset that failed.
+#[test]
+fn real_uninstall_resets_nothing_beside_a_store_journal_it_cannot_read() {
+    let newer = JournalFile {
+        version: JournalFile::VERSION + 1,
+        ..journal(this_process(), vec![])
+    };
+    let newer = journal_bytes(&newer);
+    for (name, bytes, says) in [
+        ("damaged", &b"{ not json"[..], "does not parse"),
+        ("newer", &newer[..], "newer version"),
+    ] {
+        for file in [DataFile::JournalCorrupt, DataFile::Journal] {
+            let case = format!("{name} {file:?}");
+            let mut rig =
+                Rig::new("hooks::tests::real_uninstall_resets_nothing_beside_a_store_journal");
+            fs::write(rig.dir.file(file), b"{ lost").unwrap();
+            let folder = beside_the_store(&mut rig, Some(bytes));
+            let fake = applied();
+            let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+            on_uninstall(&mut env, "1.0.0");
+            assert_eq!(plan_writes(&fake), 0, "{case}");
+            assert_eq!(
+                fs::read(folder.join("journal.json")).unwrap(),
+                bytes,
+                "{case}"
+            );
+            assert_eq!(rig.left(), ["journal.json.corrupt", "logs"], "{case}");
+            assert_eq!(
+                fs::read(rig.dir.file(DataFile::JournalCorrupt)).unwrap(),
+                b"{ lost",
+                "{case}"
+            );
+            assert!(
+                rig.log.has(&format!(
+                    "lost journal reset failed: journal.json of the other build ({says})"
+                )),
+                "{case}"
+            );
+        }
+    }
+
+    // One that does not read: a folder in its place.
+    let mut rig = Rig::new("hooks::tests::real_uninstall_resets_nothing_beside_a_store_folder");
+    fs::write(rig.dir.file(DataFile::JournalCorrupt), b"{ lost").unwrap();
+    let folder = beside_the_store(&mut rig, None);
+    fs::create_dir_all(folder.join("journal.json")).unwrap();
+    let fake = applied();
+    let mut env = rig.env(fake.clone(), Box::new(SystemLiveness));
+    on_uninstall(&mut env, "1.0.0");
+    assert_eq!(plan_writes(&fake), 0);
+    assert_eq!(rig.left(), ["journal.json.corrupt", "logs"]);
 }
 
 /// A reset that failed leaves the file that leads back, beside what a failed restore leaves.

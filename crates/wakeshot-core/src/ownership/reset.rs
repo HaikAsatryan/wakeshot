@@ -5,6 +5,10 @@
 //! timeouts were in force would leave them for good. The accepted cost: a user's own value equal to one of these goes
 //! to the default, with the notice.
 //!
+//! A key the other build's journal names with a value of the user's own is not lost: that build's tray may hold it
+//! right now, and its entry leads back. The reset leaves it alone. A journal of the other build that cannot say which
+//! keys it names stops the whole reset until it can.
+//!
 //! `wakeshot-windows` calls it through `power::journal::reset_locked`, under the journal mutex, from the tray's
 //! executor and the uninstall hook; `sim::World` calls it as that executor does.
 //!
@@ -13,19 +17,39 @@
 //! mutex, sees the truth. The writes come before the set-aside, and the seen mark comes last, only after a reset whose
 //! every call worked: a stop or a failure before it leaves the bad file or `journal.json.corrupt` for the next start,
 //! whose reset finds the defaults already in place; any other order would leave Wakeshot's values with nothing that
-//! ever looks at them again. The mark is part of the routine, so the mutex keeps another process from setting aside a
-//! newer damaged file between the reset and the mark.
+//! ever looks at them again. After a failed call the file stays with what is left to do, so the next start's reset
+//! takes only that: a reset that can never work must not put the keys that did work to the default again at each start,
+//! over the user's own later choice. The mark is part of the routine, so the mutex keeps another process from setting
+//! aside a newer damaged file between the reset and the mark.
 
 use crate::command::Failure;
+use crate::files::{JournalFile, ResetLeft};
 use crate::ownership::io::{JournalRead, PlanIo, SafetyNet};
 use crate::ownership::journal::JournalParts;
-use crate::settings::{Guid, JournalEntry, SHORT_TIMEOUT_S, SettingKey};
+use crate::settings::{Guid, JournalEntry, OwnedKey, SHORT_TIMEOUT_S, SettingKey};
 
 /// The keys Wakeshot writes, in the order the reset takes them.
 const KEYS: [SettingKey; 6] = SettingKey::ALL;
 
 /// Do nothing for the lid and Never for sleep are both 0: a hold's value (architecture section 5).
 const TARGET: u32 = 0;
+
+/// What a read of a setting this PC does not have answers, and of a plan that is gone: `ERROR_FILE_NOT_FOUND`
+/// (research, "Reads of a setting or a plan that is not there").
+const NOT_THERE: u32 = 2;
+
+/// The other build's journal does not parse: what it names is not known, and that build's tray may hold it. 1392 is
+/// `ERROR_FILE_CORRUPT`.
+pub const OTHER_DAMAGED: Failure = Failure {
+    call: "journal.json of the other build (does not parse)",
+    code: 1392,
+};
+
+/// The other build's journal is a newer version's. 13 is `ERROR_INVALID_DATA`.
+pub const OTHER_NEWER: Failure = Failure {
+    call: "journal.json of the other build (newer version)",
+    code: 13,
+};
 
 /// A value Wakeshot writes to `key`: a hold's 0 for the hold keys, the sleep route's 1 minute for the short ones.
 /// Battery sleep is both.
@@ -55,7 +79,11 @@ pub enum KeyReset {
     Theirs(u32),
     /// A value Wakeshot writes, which is also the plan's default (High performance sleeps Never): nothing to write.
     AlreadyDefault(u32),
-    /// A read or the write failed: left as it is.
+    /// The other build's journal names it, with the user's own value to go back to: left to that build.
+    OtherBuilds,
+    /// Windows does not have this setting, or the plan is gone: nothing to reset.
+    NotThere,
+    /// A read or the write failed: left as it is, for the next reset.
     Failed(Failure),
 }
 
@@ -63,15 +91,19 @@ pub enum KeyReset {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reset {
     pub found: Found,
-    /// The plan in use, once its id read.
+    /// The plan the reset ran on: the one in use, once its id read, or the one an earlier reset left keys of.
     pub plan: Option<Guid>,
-    /// Each key of the plan in use, in [`SettingKey::ALL`] order; empty when the reset did not reach the keys.
+    /// Each key the reset took, in [`SettingKey::ALL`] order; empty when it did not reach the keys, or only
+    /// `set_active` was left.
     pub keys: Vec<(SettingKey, KeyReset)>,
     /// The bad file moved to `journal.json.corrupt`; `None` when there was no bad file to move.
     pub set_aside: Option<Result<(), Failure>>,
     /// `journal.json.corrupt` marked seen; `None` when the reset did not run or a call of it failed, so the file stays
     /// for the next start.
     pub seen: Option<Result<(), Failure>>,
+    /// `journal.json.corrupt` kept with what this reset left; `None` when nothing is left, or when it reached no key
+    /// and the file stays as it is.
+    pub left: Option<Result<(), Failure>>,
     /// The first failed call of the reset itself. A failed set-aside is not one: the values are what matter, and the
     /// next save replaces the file.
     pub result: Result<(), Failure>,
@@ -87,6 +119,7 @@ impl Reset {
             keys: Vec::new(),
             set_aside: None,
             seen: None,
+            left: None,
             result: Ok(()),
             journal,
         }
@@ -97,6 +130,14 @@ impl Reset {
         self.keys
             .iter()
             .filter(|(_, k)| matches!(k, KeyReset::Reset { .. }))
+            .map(|&(key, _)| key)
+            .collect()
+    }
+
+    fn failed_keys(&self) -> Vec<SettingKey> {
+        self.keys
+            .iter()
+            .filter(|(_, k)| matches!(k, KeyReset::Failed(_)))
             .map(|&(key, _)| key)
             .collect()
     }
@@ -127,10 +168,19 @@ pub fn reset_lost(plans: &mut impl PlanIo, net: &mut impl SafetyNet, damaged: bo
     }
     let mut done = Reset::found(Found::Lost, Vec::new());
 
-    match plans.active_plan() {
-        Ok(plan) => {
+    let facts = net.reset_facts();
+    // A bad file still in place is newer than the one an earlier reset left something of: all its keys are lost.
+    let what = named_by_the_other_build(facts.other).and_then(|named| {
+        let (plan, keys) = match facts.left.filter(|_| !bad) {
+            Some(left) => (left.plan, left.keys),
+            None => (plans.active_plan()?, KEYS.to_vec()),
+        };
+        Ok((plan, keys, named))
+    });
+    match what {
+        Ok((plan, keys, named)) => {
             done.plan = Some(plan);
-            reset_plan(plans, plan, &mut done);
+            reset_plan(plans, plan, &keys, &named, &mut done);
         }
         Err(failure) => done.fail(failure),
     }
@@ -138,18 +188,59 @@ pub fn reset_lost(plans: &mut impl PlanIo, net: &mut impl SafetyNet, damaged: bo
     if bad {
         done.set_aside = Some(net.set_aside_journal());
     }
-    if done.result.is_ok() {
-        done.seen = Some(net.mark_seen());
+    match (done.result, done.plan) {
+        (Ok(()), _) => done.seen = Some(net.mark_seen()),
+        (Err(_), Some(plan)) => {
+            let keys = done.failed_keys();
+            done.left = Some(net.mark_left(&ResetLeft { plan, keys }));
+        }
+        // It reached no key, so all that was lost still is, or what an earlier reset left.
+        (Err(_), None) => {}
     }
     done
 }
 
-/// Each key of `plan`, then `set_active`, since a stored value is in force only after it. Also when this run wrote
-/// nothing: a run stopped between its writes and its `set_active` leaves the defaults stored but not in force, and the
-/// run after it finds nothing at Wakeshot's value to write.
-fn reset_plan(plans: &mut impl PlanIo, plan: Guid, done: &mut Reset) {
-    for key in KEYS {
+/// The keys an entry of the other build's journal leads back, so they are not lost. An entry whose original is itself a
+/// value Wakeshot writes leads nowhere: that build took the lost value over as the user's, so the key is reset. `Err`:
+/// the journal is there but does not say what it names.
+fn named_by_the_other_build(other: JournalRead) -> Result<Vec<OwnedKey>, Failure> {
+    match other {
+        JournalRead::Missing => Ok(Vec::new()),
+        JournalRead::Corrupt => Err(OTHER_DAMAGED),
+        JournalRead::Failed(failure) => Err(failure),
+        JournalRead::Read(file) if file.version > JournalFile::VERSION => Err(OTHER_NEWER),
+        JournalRead::Read(file) => Ok(JournalParts::split(file)
+            .known
+            .entries
+            .into_iter()
+            .filter(|e| !is_wakeshots_value(e.key, e.original))
+            .map(|e| OwnedKey {
+                plan: e.plan,
+                key: e.key,
+            })
+            .collect()),
+    }
+}
+
+/// Each of `keys` of `plan` but the `named` ones, then `set_active`, since a stored value is in force only after it.
+/// Also when this run wrote nothing: a run stopped between its writes and its `set_active` leaves the defaults stored
+/// but not in force, and the run after it finds nothing at Wakeshot's value to write. The active plan is read again
+/// right before, as in restore step 5, so a switch since is never undone; an inactive plan's stored values come into
+/// force with it.
+fn reset_plan(
+    plans: &mut impl PlanIo,
+    plan: Guid,
+    keys: &[SettingKey],
+    named: &[OwnedKey],
+    done: &mut Reset,
+) {
+    for &key in keys {
+        if named.contains(&OwnedKey { plan, key }) {
+            done.keys.push((key, KeyReset::OtherBuilds));
+            continue;
+        }
         let outcome = match plans.read(plan, key) {
+            Err(failure) if failure.code == NOT_THERE => KeyReset::NotThere,
             Err(failure) => KeyReset::Failed(failure),
             Ok(live) if !is_wakeshots_value(key, live) => KeyReset::Theirs(live),
             Ok(live) => match plans.read_default(plan, key) {
@@ -166,7 +257,11 @@ fn reset_plan(plans: &mut impl PlanIo, plan: Guid, done: &mut Reset) {
         }
         done.keys.push((key, outcome));
     }
-    if let Err(failure) = plans.set_active(plan) {
+    let active = plans.active_plan().and_then(|active| match active == plan {
+        true => plans.set_active(plan),
+        false => Ok(()),
+    });
+    if let Err(failure) = active {
         done.fail(failure);
     }
 }
@@ -179,7 +274,7 @@ mod tests {
     use crate::files::{JournalFile, JournalFileEntry, JournalKey};
     use crate::ownership::fake::{
         Action, Call, FAKE_DEFAULT_LID, FAKE_DEFAULT_OTHER, FAKE_DEFAULT_SLEEP_DC, FAKE_SCREEN_OFF,
-        FakeJournal, FakePlans, SetBy,
+        FakeJournal, FakePlans, FakeState, SetBy,
     };
     use crate::ownership::restore::restore;
     use crate::process::FileTime;
@@ -189,6 +284,8 @@ mod tests {
 
     /// Balanced, the active plan.
     const P1: Guid = Guid(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+    /// High performance, inactive at the start.
+    const P2: Guid = Guid(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
     const DEAD: JournalOwner = JournalOwner {
         pid: 9120,
         proc_start: FileTime(5),
@@ -267,6 +364,20 @@ mod tests {
             .all(|&key| state.stored(P1, key) != Some(0) && state.in_force(P1, key) != Some(0))
     }
 
+    fn left(plan: Guid, keys: &[SettingKey]) -> ResetLeft {
+        ResetLeft {
+            plan,
+            keys: keys.to_vec(),
+        }
+    }
+
+    /// A damaged journal set aside, with both of the crashed tray's values in force.
+    fn set_aside_rig() -> FakePlans {
+        let fake = rig(FakeJournal::Missing);
+        fake.state().corrupt = true;
+        fake
+    }
+
     fn in_force(fake: &FakePlans, key: SettingKey) -> (u32, SetBy) {
         let state = fake.state();
         (
@@ -325,6 +436,7 @@ mod tests {
             state.calls,
             [
                 Call::LoadJournal,
+                Call::ResetFacts,
                 Call::ActivePlan,
                 Call::Read(P1, LidAc),
                 Call::ReadDefault(P1, LidAc),
@@ -336,6 +448,7 @@ mod tests {
                 Call::Read(P1, SleepAc),
                 Call::Read(P1, VideoIdleAc),
                 Call::Read(P1, VideoIdleDc),
+                Call::ActivePlan,
                 Call::SetActive(P1),
                 Call::SetAsideJournal,
                 Call::MarkSeen,
@@ -505,29 +618,30 @@ mod tests {
     fn a_failed_call_leaves_its_key_and_the_rest_go_on() {
         let failure = |code| Failure {
             call: match code {
-                1 => "FakePlans::active_plan",
-                2 => "FakePlans::read",
-                3 => "FakePlans::read_default",
-                4 => "FakePlans::write",
+                11 => "FakePlans::active_plan",
+                12 => "FakePlans::read",
+                13 => "FakePlans::read_default",
+                14 => "FakePlans::write",
                 _ => "FakePlans::set_active",
             },
             code,
         };
         // The active plan does not read: nothing reset, the file still goes aside.
         let fake = rig(FakeJournal::Unreadable(READ_FAILED));
-        fake.script(1, Action::Fail(1));
+        fake.script(2, Action::Fail(11));
         let done = run(&fake, false);
         assert_eq!(
             (done.plan, done.keys.len(), done.result),
-            (None, 0, Err(failure(1)))
+            (None, 0, Err(failure(11)))
         );
         assert_eq!((done.set_aside, done.seen), (Some(Ok(())), None));
+        assert_eq!((done.left, fake.state().left.clone()), (None, None));
         assert!(fake.state().corrupt, "left for the next start's reset");
         assert!(tray_start(&fake).is_some_and(|next| next.result.is_ok()));
         assert!(all_back(&fake));
 
         // The lid key's read, then its default read, then its write fail: battery sleep is still reset.
-        for (at, code) in [(2, 2), (3, 3), (4, 4)] {
+        for (at, code) in [(3, 12), (4, 13), (5, 14)] {
             let fake = rig(FakeJournal::Unreadable(READ_FAILED));
             fake.script(at, Action::Fail(code));
             let done = run(&fake, false);
@@ -535,7 +649,8 @@ mod tests {
             assert_eq!(done.reset_keys(), [SleepDc], "{code}");
             assert_eq!(done.result, Err(failure(code)));
             assert_eq!(in_force(&fake, LidAc), (0, SetBy::Override), "{code}");
-            assert_eq!(done.seen, None, "{code}");
+            assert_eq!((done.seen, done.left), (None, Some(Ok(()))), "{code}");
+            assert_eq!(fake.state().left, Some(left(P1, &[LidAc])), "{code}");
             assert!(tray_start(&fake).is_some(), "{code}");
             assert!(all_back(&fake), "{code}");
             assert_eq!(tray_start(&fake), None, "{code}");
@@ -543,10 +658,11 @@ mod tests {
 
         // `set_active` fails: written, but not in force.
         let fake = rig(FakeJournal::Unreadable(READ_FAILED));
-        fake.script(12, Action::Fail(5));
+        fake.script(14, Action::Fail(5));
         let done = run(&fake, false);
         assert_eq!(done.reset_keys(), [LidAc, SleepDc]);
         assert_eq!((done.seen, done.result), (None, Err(failure(5))));
+        assert_eq!(fake.state().left, Some(left(P1, &[])));
         assert_eq!(in_force(&fake, LidAc), (0, SetBy::Override));
         // The next start writes nothing, and its `set_active` brings the defaults into force.
         let next = tray_start(&fake).expect("the file is left for it");
@@ -557,7 +673,7 @@ mod tests {
     #[test]
     fn a_failed_set_aside_is_logged_and_the_reset_still_counts() {
         let fake = rig(FakeJournal::Unreadable(READ_FAILED));
-        fake.script(13, Action::Fail(5));
+        fake.script(15, Action::Fail(5));
         let done = run(&fake, false);
         let failed = Failure {
             call: "FakePlans::set_aside_journal",
@@ -571,8 +687,8 @@ mod tests {
 
     #[test]
     fn a_stop_at_any_call_leaves_nothing_a_second_run_cannot_finish() {
-        // Fifteen calls in a full run (see the first test).
-        for at in 0..15 {
+        // Seventeen calls in a full run (see the first test).
+        for at in 0..17 {
             let fake = rig(FakeJournal::Unreadable(READ_FAILED));
             fake.script(at, Action::Stop);
             let stopped = catch_unwind(AssertUnwindSafe(|| run(&fake, false)));
@@ -644,8 +760,8 @@ mod tests {
     fn a_second_reset_takes_only_wakeshots_values() {
         let fake = rig(FakeJournal::Missing);
         fake.state().corrupt = true;
-        // The last of the fourteen calls of a reset with nothing to set aside: the mark.
-        fake.script(13, Action::Fail(32));
+        // The last of the sixteen calls of a reset with nothing to set aside: the mark.
+        fake.script(15, Action::Fail(32));
         let done = run(&fake, true);
         let failed = Failure {
             call: "FakePlans::mark_seen",
@@ -661,5 +777,269 @@ mod tests {
         assert_eq!(in_force(&fake, LidAc), (FAKE_DEFAULT_LID, SetBy::Default));
         assert_eq!(in_force(&fake, SleepDc), (900, SetBy::User));
         assert_eq!(tray_start(&fake), None);
+    }
+
+    /// A reset that fails on one key again and again: each start takes that key only, so what the user chose since for
+    /// the others stays, and the key itself is reset once its call works.
+    #[test]
+    fn a_reset_that_failed_takes_only_its_failed_keys_again() {
+        let fake = set_aside_rig();
+        // The lid key's write.
+        fake.script(5, Action::Fail(5));
+        assert_eq!(run(&fake, true).reset_keys(), [SleepDc]);
+        assert_eq!(fake.state().left, Some(left(P1, &[LidAc])));
+
+        // The user's own later choices, exactly Wakeshot's values.
+        fake.state().user_write(P1, LidDc, 0);
+        fake.state().user_write(P1, SleepDc, 0);
+        for _ in 0..2 {
+            // Load, the facts, the key's read and default, then its write: still denied.
+            let at = fake.state().calls.len() + 1 + 4;
+            fake.script(at, Action::Fail(5));
+            let again = tray_start(&fake).expect("the file is kept");
+            assert_eq!(again.reset_keys(), Vec::<SettingKey>::new(), "{again:?}");
+            assert!(matches!(
+                &again.keys[..],
+                [(LidAc, KeyReset::Failed(Failure { code: 5, .. }))]
+            ));
+            assert_eq!(fake.state().left, Some(left(P1, &[LidAc])));
+            assert_eq!(in_force(&fake, SleepDc), (0, SetBy::User));
+        }
+        let last = tray_start(&fake).expect("the file is kept");
+        assert_eq!(last.reset_keys(), [LidAc]);
+        assert_eq!(in_force(&fake, LidAc), (FAKE_DEFAULT_LID, SetBy::Default));
+        assert_eq!(in_force(&fake, LidDc), (0, SetBy::User));
+        assert_eq!(in_force(&fake, SleepDc), (0, SetBy::User));
+        assert_eq!(tray_start(&fake), None);
+    }
+
+    /// A failed `set_active` leaves only itself: a value the user chose since is not reset.
+    #[test]
+    fn a_failed_set_active_is_all_the_next_reset_does() {
+        // The calls before `set_active`: the plan read that decides it, and itself.
+        for at in [13, 14] {
+            let fake = set_aside_rig();
+            fake.script(at, Action::Fail(31));
+            let done = run(&fake, true);
+            assert_eq!(done.reset_keys(), [LidAc, SleepDc], "{at}");
+            assert_eq!(fake.state().left, Some(left(P1, &[])), "{at}");
+            assert_eq!(in_force(&fake, LidAc), (0, SetBy::Override), "{at}");
+            // The user's own write brings the whole plan into force, as Settings does.
+            fake.state().user_write(P1, LidDc, 0);
+            let next = tray_start(&fake).expect("the file is kept");
+            assert_eq!((next.keys.len(), next.result), (0, Ok(())), "{at}");
+            assert!(all_back(&fake), "{at}");
+            assert_eq!(in_force(&fake, LidDc), (0, SetBy::User), "{at}");
+            assert_eq!(tray_start(&fake), None, "{at}");
+        }
+    }
+
+    /// What was left belongs to its plan: written there, never made active; a plan deleted since leaves nothing.
+    #[test]
+    fn what_a_reset_left_stays_on_its_plan() {
+        let fake = set_aside_rig();
+        fake.add_plan(PlanValues {
+            active: P2,
+            ..crashed()
+        });
+        fake.script(5, Action::Fail(5));
+        run(&fake, true);
+        fake.state().switch_plan(P2);
+        fake.state().user_write(P2, LidAc, 0);
+        let calls = fake.state().calls.len();
+        let next = tray_start(&fake).expect("the file is kept");
+        assert_eq!((next.plan, next.reset_keys()), (Some(P1), vec![LidAc]));
+        let state = fake.state();
+        assert_eq!(state.stored(P1, LidAc), Some(FAKE_DEFAULT_LID));
+        assert_eq!(state.in_force(P2, LidAc), Some(0), "the user's on P2");
+        assert_eq!(state.active, P2);
+        assert!(
+            !state.calls[calls..]
+                .iter()
+                .any(|c| matches!(c, Call::SetActive(_)))
+        );
+        drop(state);
+        assert_eq!(tray_start(&fake), None);
+
+        let fake = set_aside_rig();
+        fake.add_plan(PlanValues {
+            active: P2,
+            ..crashed()
+        });
+        fake.script(5, Action::Fail(5));
+        run(&fake, true);
+        fake.state().switch_plan(P2);
+        fake.state().delete_plan(P1);
+        let next = tray_start(&fake).expect("the file is kept");
+        assert_eq!(next.keys, [(LidAc, KeyReset::NotThere)]);
+        assert_eq!(next.result, Ok(()));
+        assert_eq!(tray_start(&fake), None);
+    }
+
+    /// A newer damaged journal loses every key again, whatever the older one's reset left.
+    #[test]
+    fn a_newer_damaged_journal_takes_every_key() {
+        for in_place in [false, true] {
+            let fake = set_aside_rig();
+            fake.script(5, Action::Fail(5));
+            run(&fake, true);
+            {
+                let mut state = fake.state();
+                state.set_stored(P1, LidDc, 0, SetBy::Override);
+                state.set_in_force(P1, LidDc, 0, SetBy::Override);
+                state.journal = FakeJournal::Corrupt;
+            }
+            // Met by the reset itself, as after two minutes of failed moves, or set aside by the start.
+            let done = match in_place {
+                true => run(&fake, false),
+                false => tray_start(&fake).expect("set aside"),
+            };
+            assert_eq!(done.reset_keys(), [LidAc, LidDc], "{in_place}");
+            assert_eq!(tray_start(&fake), None, "{in_place}");
+        }
+    }
+
+    /// A setting this PC does not have was never overridden: nothing to reset, and no failure that would keep the file.
+    #[test]
+    fn a_setting_that_is_not_there_is_no_failure() {
+        let fake = set_aside_rig();
+        fake.script(3, Action::Fail(NOT_THERE));
+        let done = run(&fake, true);
+        assert_eq!(done.keys[0], (LidAc, KeyReset::NotThere));
+        assert_eq!(done.reset_keys(), [SleepDc]);
+        assert_eq!((done.result, done.seen), (Ok(()), Some(Ok(()))));
+        assert_eq!(tray_start(&fake), None);
+    }
+
+    /// The user switches plans while the reset runs: the switch stays, and the old plan's stored defaults come into
+    /// force with it.
+    #[test]
+    fn a_plan_switch_during_the_reset_is_not_undone() {
+        let fake = set_aside_rig();
+        fake.add_plan(PlanValues {
+            active: P2,
+            lid_ac: 1,
+            sleep_dc: 600,
+            ..crashed()
+        });
+        // Right before the second read of the active plan.
+        fake.script(
+            13,
+            Action::Run(Box::new(|state: &mut FakeState| state.switch_plan(P2))),
+        );
+        let done = run(&fake, true);
+        assert_eq!(done.reset_keys(), [LidAc, SleepDc]);
+        assert_eq!((done.result, done.seen), (Ok(()), Some(Ok(()))));
+        let state = fake.state();
+        assert_eq!(state.active, P2);
+        assert!(!state.calls.iter().any(|c| matches!(c, Call::SetActive(_))));
+        assert_eq!(state.stored(P1, LidAc), Some(FAKE_DEFAULT_LID));
+    }
+
+    fn other_entry(plan: Guid, key: SettingKey, original: u32) -> JournalFileEntry {
+        JournalFileEntry {
+            plan,
+            original,
+            ..known(key)
+        }
+    }
+
+    /// A key the other build's journal leads back is not lost; every other key is. Its entry counts on its own plan
+    /// only, and only with a value of the user's own to go back to.
+    #[test]
+    fn a_key_in_the_other_builds_journal_is_left_to_it() {
+        let cases: [(&str, Vec<JournalFileEntry>, &[SettingKey]); 6] = [
+            (
+                "both keys",
+                vec![other_entry(P1, LidAc, 1), other_entry(P1, SleepDc, 14_400)],
+                &[],
+            ),
+            ("one key", vec![other_entry(P1, SleepDc, 14_400)], &[LidAc]),
+            (
+                "another plan",
+                vec![other_entry(P2, LidAc, 1), other_entry(P2, SleepDc, 14_400)],
+                &[LidAc, SleepDc],
+            ),
+            (
+                "taken over from the lost journal's 1 minute",
+                vec![other_entry(P1, SleepDc, SHORT_TIMEOUT_S)],
+                &[LidAc, SleepDc],
+            ),
+            ("no entry", vec![], &[LidAc, SleepDc]),
+            (
+                "only a newer version's key",
+                vec![JournalFileEntry {
+                    key: JournalKey::Other("lidAcNew".to_owned()),
+                    ..known(LidAc)
+                }],
+                &[LidAc, SleepDc],
+            ),
+        ];
+        for (name, entries, reset) in cases {
+            let fake = set_aside_rig();
+            let journal = FakeJournal::File(file(entries));
+            fake.state().other = journal.clone();
+            let done = run(&fake, true);
+            assert_eq!(done.reset_keys(), reset, "{name}");
+            for key in [LidAc, SleepDc] {
+                let (value, by) = in_force(&fake, key);
+                match reset.contains(&key) {
+                    true => assert_eq!(by, SetBy::Default, "{name} {key:?}"),
+                    false => assert_eq!((value, by), (0, SetBy::Override), "{name} {key:?}"),
+                }
+            }
+            assert_eq!((done.result, done.seen), (Ok(()), Some(Ok(()))), "{name}");
+            assert_eq!(fake.state().other, journal, "{name}: read only");
+            assert_eq!(tray_start(&fake), None, "{name}");
+        }
+    }
+
+    /// A journal of the other build that cannot say what it names stops the reset; the file stays as it was, with what
+    /// an earlier reset left, until it can.
+    #[test]
+    fn an_other_journal_that_does_not_tell_stops_the_reset() {
+        let newer = JournalFile {
+            version: JournalFile::VERSION + 1,
+            ..file(vec![])
+        };
+        for (other, failure) in [
+            (FakeJournal::Corrupt, OTHER_DAMAGED),
+            (FakeJournal::File(newer), OTHER_NEWER),
+            (
+                FakeJournal::Unreadable(READ_FAILED),
+                Failure {
+                    call: "FakePlans::reset_facts",
+                    code: READ_FAILED,
+                },
+            ),
+        ] {
+            for earlier in [None, Some(left(P1, &[LidAc]))] {
+                let case = format!("{other:?}, {earlier:?}");
+                let fake = set_aside_rig();
+                fake.state().other = other.clone();
+                fake.state().left = earlier.clone();
+                let done = run(&fake, true);
+                assert_eq!(
+                    (done.found, done.plan, done.keys.len(), done.result),
+                    (Found::Lost, None, 0, Err(failure)),
+                    "{case}"
+                );
+                assert_eq!((done.seen, done.left), (None, None), "{case}");
+                let state = fake.state();
+                assert!(state.corrupt, "{case}");
+                assert_eq!(state.left, earlier, "{case}");
+                assert_eq!(state.calls, [Call::LoadJournal, Call::ResetFacts], "{case}");
+                drop(state);
+
+                fake.state().other = FakeJournal::Missing;
+                let next = tray_start(&fake).expect("the file is kept");
+                let reset: &[SettingKey] = match earlier {
+                    None => &[LidAc, SleepDc],
+                    Some(_) => &[LidAc],
+                };
+                assert_eq!(next.reset_keys(), reset, "{case}");
+                assert_eq!(tray_start(&fake), None, "{case}");
+            }
+        }
     }
 }

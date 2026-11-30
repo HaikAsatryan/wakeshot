@@ -723,6 +723,8 @@ mutexes; test runner elevated, High).
   files was there; the next start put them back, and the start after it found only `.corrupt.seen`.
 - **`Path::try_exists` gives an error, not "no", for a name Windows refuses** (2026-11-30): one with `?`, in
   `corrupt_left_until_seen`.
+- **The same walk with what a reset left and the other build's journal read** (2026-11-30): the reset makes more calls,
+  1088 points, same result.
 - **Not tested here: the executor on real plans.** Every test here ran on `FakePlans`; the harness and the
   real-laptop tests drive it over a plan copy.
 
@@ -957,6 +959,25 @@ from Explorer) held SYSTEM and EXECUTION requests until 120 s after the lid clos
   display off. "It did not sleep" can only be a deadline with no `Event::Suspending`; from this run the sleep waits for
   the display timeout, so a deadline of release plus the 60 s timeout is too short when the display is still on
   (inference from one run).
+
+### Reads of a setting or a plan that is not there
+
+2026-11-30, on the test laptop (Windows 11 Pro 10.0.26300, Balanced active, lid AC and DC 0 from a hold), for the reset
+of a lost journal: what `PowerReadACValueIndex`, `PowerReadDCValueIndex`, `PowerReadACDefaultIndex` and
+`PowerReadDCDefaultIndex` answer. A PowerShell script that calls only these, `PowerGetActiveScheme` and
+`PowerEnumerate`: nothing was written.
+
+- **A setting or subgroup this PC does not have**: 2 (`ERROR_FILE_NOT_FOUND`) from all four, with a made-up setting id
+  and a made-up subgroup id. **Verified.**
+- **A plan that does not exist**: 2 from both value reads. A plan *kind* that does not exist: 0 from both default reads,
+  with the lid's default 1. **Verified.**
+- **A setting of hardware a PC lacks is most likely there.** Of the 175 settings registered under
+  `HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerSettings`, hidden ones included, 174 read with 0 (value on AC, and
+  default for Balanced) and one with 2 from both. So the lid keys most likely read on a desktop too: not verified, no
+  desktop was tested.
+- **A plan Windows ships but does not list** (High performance, Power saver): the lid on AC reads with 0, value 1.
+  Ultimate Performance, not installed: 50 (`ERROR_NOT_SUPPORTED`). **Verified.** Only Balanced is listed on this
+  laptop, so no custom or vendor plan was read.
 
 ### Windows defaults of the three keys
 

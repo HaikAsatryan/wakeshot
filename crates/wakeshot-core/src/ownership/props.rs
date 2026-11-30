@@ -18,13 +18,13 @@ use proptest::sample::{select, subsequence};
 use proptest::test_runner::{Config as ProptestConfig, TestCaseError};
 
 use crate::command::{ApplyError, Failure};
-use crate::files::{JournalFile, JournalFileEntry, JournalKey};
+use crate::files::{JournalFile, JournalFileEntry, JournalKey, ResetLeft};
 use crate::ownership::apply::{Applied, apply};
 use crate::ownership::check::{Checked, check};
 use crate::ownership::fake::{
     Action, Call, FakeGuard, FakeJournal, FakePlan, FakePlans, FakeState, SetBy,
 };
-use crate::ownership::io::{JournalRead, PlanIo, SafetyNet};
+use crate::ownership::io::{JournalRead, PlanIo, ResetFacts, SafetyNet};
 use crate::ownership::journal::JournalParts;
 use crate::ownership::restore::{Found, Restored, restore};
 use crate::process::FileTime;
@@ -579,7 +579,9 @@ fn call_text(call: &Call) -> String {
         Call::SetRunOnce => "set RunOnce".into(),
         Call::ClearRunOnce => "clear RunOnce".into(),
         Call::EnsureGuard => "ensure guard".into(),
+        Call::ResetFacts => "reset facts".into(),
         Call::MarkSeen => "mark seen".into(),
+        Call::MarkLeft(left) => format!("mark left {:?}", left.keys),
         Call::StopGuard => "stop guard".into(),
     }
 }
@@ -774,8 +776,18 @@ impl SafetyNet for Probe {
         self.after(result)
     }
 
+    fn reset_facts(&mut self) -> ResetFacts {
+        let result = self.fake.reset_facts();
+        self.after(result)
+    }
+
     fn mark_seen(&mut self) -> Result<(), Failure> {
         let result = self.fake.mark_seen();
+        self.after(result)
+    }
+
+    fn mark_left(&mut self, left: &ResetLeft) -> Result<(), Failure> {
+        let result = self.fake.mark_left(left);
         self.after(result)
     }
 

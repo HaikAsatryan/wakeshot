@@ -196,6 +196,15 @@ impl JournalFile {
     pub const VERSION: u32 = 1;
 }
 
+/// What a lost journal's reset that failed leaves for the next one, kept in `journal.json.corrupt` after the damaged
+/// bytes: `plan`'s keys whose own call failed. No keys: only `PowerSetActiveScheme` is left. One that does not parse
+/// counts as none, so the next reset takes every key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetLeft {
+    pub plan: Guid,
+    pub keys: Vec<SettingKey>,
+}
+
 impl Versioned for Config {
     const VERSION: u32 = Config::VERSION;
 }

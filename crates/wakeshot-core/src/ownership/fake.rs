@@ -7,15 +7,15 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::command::Failure;
-use crate::files::{JournalFile, JournalKey};
-use crate::ownership::io::{JournalRead, PlanIo, SafetyNet};
+use crate::files::{JournalFile, JournalKey, ResetLeft};
+use crate::ownership::io::{JournalRead, PlanIo, ResetFacts, SafetyNet};
 use crate::ownership::journal::JournalParts;
 use crate::settings::{Guid, JournalEntry, OwnedKey, PlanValues, SettingKey};
 
 const KEYS: [SettingKey; 6] = SettingKey::ALL;
 
-/// The code the fake returns for a plan it does not hold. The fake's own choice: what Windows returns for a deleted
-/// plan is not verified.
+/// The code the fake returns for a plan it does not hold, as Windows does for a plan or a setting it does not know
+/// (`ERROR_FILE_NOT_FOUND`; research, "Reads of a setting or a plan that is not there").
 pub const FAKE_MISSING: u32 = 2;
 
 /// The code `can_write` returns for a key in `FakeState::blocked` (access denied, as policy gives it).
@@ -52,7 +52,9 @@ pub enum Call {
     SaveJournal(JournalFile),
     DeleteJournal,
     SetAsideJournal,
+    ResetFacts,
     MarkSeen,
+    MarkLeft(ResetLeft),
     SetRunOnce,
     ClearRunOnce,
     EnsureGuard,
@@ -87,6 +89,17 @@ pub enum FakeJournal {
     /// Every load fails with this code.
     Unreadable(u32),
     File(JournalFile),
+}
+
+impl FakeJournal {
+    fn read(&self, call: &'static str) -> JournalRead {
+        match self {
+            Self::Missing => JournalRead::Missing,
+            Self::Corrupt => JournalRead::Corrupt,
+            Self::Unreadable(code) => JournalRead::Failed(Failure { call, code: *code }),
+            Self::File(file) => JournalRead::Read(file.clone()),
+        }
+    }
 }
 
 /// The guard process as the fake holds it.
@@ -212,6 +225,10 @@ pub struct FakeState {
     pub set_aside: u32,
     /// `journal.json.corrupt` is there: a damaged journal set aside whose reset has not run.
     pub corrupt: bool,
+    /// What the last reset left of it (`mark_left`).
+    pub left: Option<ResetLeft>,
+    /// The other build's journal.
+    pub other: FakeJournal,
     pub run_once: bool,
     pub guard: FakeGuard,
     pub guards_started: u32,
@@ -379,6 +396,8 @@ impl FakePlans {
             journal: FakeJournal::Missing,
             set_aside: 0,
             corrupt: false,
+            left: None,
+            other: FakeJournal::Missing,
             run_once: false,
             guard: FakeGuard::None,
             guards_started: 0,
@@ -527,15 +546,7 @@ impl SafetyNet for FakePlans {
     fn load_journal(&mut self) -> JournalRead {
         match self.begin(Call::LoadJournal, "FakePlans::load_journal") {
             Err(failure) => JournalRead::Failed(failure),
-            Ok(state) => match &state.journal {
-                FakeJournal::Missing => JournalRead::Missing,
-                FakeJournal::Corrupt => JournalRead::Corrupt,
-                FakeJournal::Unreadable(code) => JournalRead::Failed(Failure {
-                    call: "FakePlans::load_journal",
-                    code: *code,
-                }),
-                FakeJournal::File(file) => JournalRead::Read(file.clone()),
-            },
+            Ok(state) => state.journal.read("FakePlans::load_journal"),
         }
     }
 
@@ -556,11 +567,37 @@ impl SafetyNet for FakePlans {
         state.journal = FakeJournal::Missing;
         state.set_aside += 1;
         state.corrupt = true;
+        // The newer damaged file replaces the older one.
+        state.left = None;
         Ok(())
     }
 
+    fn reset_facts(&mut self) -> ResetFacts {
+        const NAME: &str = "FakePlans::reset_facts";
+        match self.begin(Call::ResetFacts, NAME) {
+            Err(failure) => ResetFacts {
+                left: None,
+                other: JournalRead::Failed(failure),
+            },
+            Ok(state) => ResetFacts {
+                left: state.left.clone().filter(|_| state.corrupt),
+                other: state.other.read(NAME),
+            },
+        }
+    }
+
     fn mark_seen(&mut self) -> Result<(), Failure> {
-        self.begin(Call::MarkSeen, "FakePlans::mark_seen")?.corrupt = false;
+        let mut state = self.begin(Call::MarkSeen, "FakePlans::mark_seen")?;
+        state.corrupt = false;
+        state.left = None;
+        Ok(())
+    }
+
+    fn mark_left(&mut self, left: &ResetLeft) -> Result<(), Failure> {
+        let mut state = self.begin(Call::MarkLeft(left.clone()), "FakePlans::mark_left")?;
+        if state.corrupt {
+            state.left = Some(left.clone());
+        }
         Ok(())
     }
 

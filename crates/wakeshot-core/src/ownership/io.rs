@@ -2,7 +2,7 @@
 //! the order and a fake can fail or stop any single call. `wakeshot-windows` implements both, real and dry run.
 
 use crate::command::Failure;
-use crate::files::JournalFile;
+use crate::files::{JournalFile, ResetLeft};
 use crate::settings::{Guid, PlanValues, SettingKey};
 
 /// What `journal.json` held when a routine loaded it (restore step 1).
@@ -15,6 +15,16 @@ pub enum JournalRead {
     Corrupt,
     Failed(Failure),
     Read(JournalFile),
+}
+
+/// What the reset of a lost journal has to know besides its own `journal.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResetFacts {
+    /// What an earlier reset of the set-aside file left; `None`: every key of the plan in use.
+    pub left: Option<ResetLeft>,
+    /// The other build's `journal.json` (GitHub or Microsoft Store), only ever read; `Missing` when there is no other
+    /// build to look at (a dry run, a test).
+    pub other: JournalRead,
 }
 
 /// Power plan calls, one per Windows call.
@@ -64,8 +74,11 @@ pub trait SafetyNet {
     fn delete_journal(&mut self) -> Result<(), Failure>;
     /// Moves a corrupt file to `journal.json.corrupt`, the mark of a damaged journal whose reset has not run.
     fn set_aside_journal(&mut self) -> Result<(), Failure>;
-    /// Takes `journal.json.corrupt` away once its reset ran, so no later start resets again. No such file is `Ok`.
+    fn reset_facts(&mut self) -> ResetFacts;
+    /// Takes `journal.json.corrupt` away once its reset worked, so no later start resets again. No such file is `Ok`.
     fn mark_seen(&mut self) -> Result<(), Failure>;
+    /// Keeps `journal.json.corrupt` for the next start, whose reset then takes only `left`. No such file is `Ok`.
+    fn mark_left(&mut self, left: &ResetLeft) -> Result<(), Failure>;
     /// `true`: this call added the value.
     fn set_run_once(&mut self) -> Result<bool, Failure>;
     fn clear_run_once(&mut self) -> Result<(), Failure>;

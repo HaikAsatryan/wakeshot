@@ -911,6 +911,7 @@ impl<P: PlanIo> HookEnv for RealHookEnv<P> {
                 keys: Vec::new(),
                 set_aside: None,
                 seen: None,
+                left: None,
                 result: Err((*e).into()),
                 journal: Vec::new(),
             },

@@ -27,8 +27,8 @@ use std::time::Instant;
 
 use wakeshot_core::command::{ApplyError, Command, Failure, Outcome, RestoreWhy};
 use wakeshot_core::event::Event;
-use wakeshot_core::files::JournalFile;
-use wakeshot_core::ownership::io::{JournalRead, PlanIo, SafetyNet};
+use wakeshot_core::files::{JournalFile, ResetLeft};
+use wakeshot_core::ownership::io::{JournalRead, PlanIo, ResetFacts, SafetyNet};
 use wakeshot_core::process::{Alive, FileTime, Lookup, ProcessRef};
 use wakeshot_core::settings::{Guid, JournalEntry, JournalOwner, PlanValues, SettingKey};
 use wakeshot_core::time::Now;
@@ -1760,6 +1760,17 @@ impl<T: SafetyNet> SafetyNet for Timed<T> {
         let started = Instant::now();
         let result = self.inner.set_aside_journal();
         self.note("journal set aside", started, &result);
+        result
+    }
+
+    fn reset_facts(&mut self) -> ResetFacts {
+        self.inner.reset_facts()
+    }
+
+    fn mark_left(&mut self, left: &ResetLeft) -> Result<(), Failure> {
+        let started = Instant::now();
+        let result = self.inner.mark_left(left);
+        self.note("journal reset left", started, &result);
         result
     }
 

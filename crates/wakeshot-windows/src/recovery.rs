@@ -2788,7 +2788,7 @@ mod tests {
             std::process::exit(ROLE_BAD_ARGS as i32);
         };
         // The tray passes its own folders, which this process, with the same environment, reads the same.
-        if guard.dir.is_none() || guard.dir != DataDir::real().ok() {
+        if guard.dir.is_none() || guard.dir != DataDir::real().ok().as_ref().map(of_line) {
             std::process::exit(ROLE_NO_FOLDERS as i32);
         }
         if args.last() != Some(&OsString::from("build=github")) {
@@ -2893,6 +2893,11 @@ mod tests {
             .count()
     }
 
+    /// `dir` as a guard's line carries it: a guard resets nothing, so it needs no other build's journal.
+    fn of_line(dir: &DataDir) -> DataDir {
+        DataDir::split(dir.root().to_path_buf(), dir.journal_dir().to_path_buf())
+    }
+
     /// A tray passes its own build and that build's folders to its guard.
     #[test]
     fn tray_guard_names_its_build() {
@@ -2917,6 +2922,10 @@ mod tests {
             line.last().unwrap().to_str(),
             Some("build=store:Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0")
         );
+        let args = GuardArgs {
+            dir: args.dir.as_ref().map(of_line),
+            ..args
+        };
         assert_eq!(GuardArgs::parse(&line[1..]), Ok(args));
     }
 

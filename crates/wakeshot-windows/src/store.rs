@@ -64,10 +64,15 @@ pub enum DataFile {
 /// reinstall can still restore. `journal.json.corrupt.seen`, the last copy of a corrupt journal's bytes after its
 /// reset ran, stays in the data folder, and goes with a removal or a reset. `--dry-run` uses a `dry-run` folder
 /// under each; tests use any folders.
+///
+/// The real folders also know the other build's `journal.json`, which the reset of a lost journal reads, and nothing
+/// writes, so it leaves alone what that build still leads back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataDir {
     root: PathBuf,
     journal: PathBuf,
+    /// The other build's journal folder: `None` when there is none to look at, `Err` when Windows does not name it.
+    other: Option<Result<PathBuf, WinError>>,
 }
 
 /// Read only in debug builds, so a release exe always uses the real folders.
@@ -75,6 +80,8 @@ const DATA_DIR_ENV: &str = "WAKESHOT_DATA_DIR";
 
 /// The Store build's journal folder, under the profile folder.
 const JOURNAL_FOLDER: &str = ".wakeshot";
+
+const JOURNAL_FILE: &str = "journal.json";
 
 impl DataDir {
     /// The real folders of the build that runs ([`Flavor::detect`]); in debug builds `WAKESHOT_DATA_DIR` wins and
@@ -103,12 +110,36 @@ impl DataDir {
         Self {
             journal: root.clone(),
             root,
+            other: None,
         }
     }
 
     /// The data in `root` and the journal files in `journal`: the Store layout, and its tests.
     pub fn split(root: PathBuf, journal: PathBuf) -> Self {
-        Self { root, journal }
+        Self {
+            root,
+            journal,
+            other: None,
+        }
+    }
+
+    /// The same folders beside another build whose `journal.json` is in `other`.
+    pub fn beside(self, other: Result<PathBuf, WinError>) -> Self {
+        Self {
+            other: Some(other),
+            ..self
+        }
+    }
+
+    /// The other build's `journal.json`, only ever read; `None` outside the real folders.
+    pub fn other_journal(&self) -> Option<Result<PathBuf, WinError>> {
+        let folder = self.other.as_ref()?;
+        Some(
+            folder
+                .as_ref()
+                .map(|f| f.join(JOURNAL_FILE))
+                .map_err(|e| *e),
+        )
     }
 
     pub fn root(&self) -> &Path {
@@ -124,7 +155,7 @@ impl DataDir {
         match file {
             DataFile::Config => self.root.join("config.json"),
             DataFile::State => self.root.join("state.json"),
-            DataFile::Journal => self.journal.join("journal.json"),
+            DataFile::Journal => self.journal.join(JOURNAL_FILE),
             DataFile::JournalCorrupt => self.journal.join("journal.json.corrupt"),
             DataFile::JournalCorruptSeen => self.root.join("journal.json.corrupt.seen"),
             DataFile::RestoreRequest => self.root.join("restore-request.json"),
@@ -156,8 +187,10 @@ impl DataDir {
             return Ok(Self::at(PathBuf::from(root)));
         }
         match package::local_state(flavor)? {
-            None => Ok(Self::at(local_app_data()?.join("Wakeshot"))),
-            Some(local_state) => Ok(Self::split(local_state, profile()?.join(JOURNAL_FOLDER))),
+            None => Ok(Self::at(github_folder()?).beside(store_journal_folder())),
+            Some(local_state) => {
+                Ok(Self::split(local_state, store_journal_folder()?).beside(github_folder()))
+            }
         }
     }
 
@@ -165,8 +198,19 @@ impl DataDir {
         Self {
             root: self.root.join("dry-run"),
             journal: self.journal.join("dry-run"),
+            // A dry run resets no real value, so no real journal has a say in it.
+            other: None,
         }
     }
+}
+
+/// The GitHub build's folder, its journal's too.
+fn github_folder() -> Result<PathBuf, WinError> {
+    Ok(local_app_data()?.join("Wakeshot"))
+}
+
+fn store_journal_folder() -> Result<PathBuf, WinError> {
+    Ok(profile()?.join(JOURNAL_FOLDER))
 }
 
 /// `%LocalAppData%` from its known folder id (`FOLDERID_LocalAppData`), never from the environment, which the
@@ -1542,6 +1586,11 @@ mod tests {
         let root = dir.root().to_path_buf();
         assert_eq!(root, local_app_data().unwrap().join("Wakeshot"));
         assert_eq!(dir.journal_dir(), root, "the GitHub build keeps one folder");
+        assert_eq!(
+            dir.other_journal(),
+            Some(Ok(profile().unwrap().join(r".wakeshot\journal.json"))),
+            "the Store build's"
+        );
         assert!(root.is_absolute());
         assert!(root.ends_with("Wakeshot"));
         assert!(
@@ -1550,6 +1599,7 @@ mod tests {
                 .any(|c| c.as_os_str() == "HaikAsatryan.Wakeshot")
         );
         let dry = dir.clone().dry_run_of();
+        assert_eq!(dry.other_journal(), None);
         assert!(dry.root().ends_with(r"Wakeshot\dry-run"));
         assert_eq!(dry.journal_dir(), dry.root());
         // `dry_run` follows `real`, override or not, and `real` is the one of this process's build.
@@ -1573,6 +1623,7 @@ mod tests {
                 "{flavor:?}"
             );
             assert_eq!(over.journal_dir(), Path::new(r"C:\elsewhere"));
+            assert_eq!(over.other_journal(), None);
             assert_eq!(
                 DataDir::real_for(&flavor, Some(OsString::new())).unwrap(),
                 DataDir::real_for(&flavor, None).unwrap()
@@ -1608,7 +1659,16 @@ mod tests {
             .unwrap()
             .join(r"Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState");
         let journal = profile().unwrap().join(".wakeshot");
-        assert_eq!(dir, DataDir::split(local_state.clone(), journal.clone()));
+        let github = local_app_data().unwrap().join("Wakeshot");
+        assert_eq!(
+            dir,
+            DataDir::split(local_state.clone(), journal.clone()).beside(Ok(github.clone()))
+        );
+        assert_eq!(
+            dir.other_journal(),
+            Some(Ok(github.join("journal.json"))),
+            "the GitHub build's"
+        );
         assert_eq!(dir.root(), local_state);
         assert_eq!(dir.journal_dir(), journal);
         assert!(journal.is_absolute());

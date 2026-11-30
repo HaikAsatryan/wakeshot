@@ -1735,6 +1735,110 @@ mod tests {
         assert!(!rig.executor_at(&data).startup().corrupt);
     }
 
+    /// Each build's reset leaves alone what the other build's journal names: a tray's, here at its start and at its Quit,
+    /// beside the other build's leftover that still waits for its own restore.
+    #[test]
+    fn a_reset_leaves_what_the_other_builds_journal_names() {
+        for store in [false, true] {
+            for quits in [false, true] {
+                let case = format!("store {store}, quits {quits}");
+                let rig = Rig::new("reset-beside");
+                let other = rig.dir.0.join("other");
+                let mine = match store {
+                    true => store_layout(&rig),
+                    false => DataDir::at(rig.dir.0.join("mine")),
+                }
+                .beside(Ok(other.clone()));
+                fs::create_dir_all(mine.root()).unwrap();
+                fs::create_dir_all(&other).unwrap();
+                held_by_a_dead_tray(&rig.fake);
+                fs::write(mine.file(DataFile::JournalCorrupt), b"{ damaged").unwrap();
+                let entries = vec![file_entry(known(BALANCED, SettingKey::SleepDc, false))];
+                let bytes = serde_json::to_vec(&journal_file(DEAD, entries)).unwrap();
+                fs::write(other.join("journal.json"), &bytes).unwrap();
+
+                let mut executor = rig.executor_at(&mine);
+                let reset = reset_answer(&[SettingKey::LidAc, SettingKey::LidDc]);
+                if quits {
+                    let why = RestoreWhy::Quit;
+                    assert_eq!(
+                        executor.run(&restore(why)),
+                        [restored(None, why, Ok(()), Vec::new()), reset],
+                        "{case}"
+                    );
+                } else {
+                    assert!(executor.startup().corrupt, "{case}");
+                    assert_eq!(executor.run(&LOST), [reset], "{case}");
+                }
+                assert!(!corrupt_left(&mine), "{case}");
+                assert_eq!(
+                    fs::read(other.join("journal.json")).unwrap(),
+                    bytes,
+                    "{case}"
+                );
+                // The other build's restore still finds its value in force, so it gives the user's back.
+                assert_eq!(
+                    rig.fake.state().in_force(BALANCED, SettingKey::SleepDc),
+                    Some(0),
+                    "{case}"
+                );
+                let others = DataDir::at(other);
+                assert_eq!(rig.executor_at(&others).startup().journal, None, "{case}");
+                assert_eq!(
+                    rig.fake.state().in_force(BALANCED, SettingKey::SleepDc),
+                    Some(user_value(SettingKey::SleepDc)),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A reset that can never work on one key, over two starts on real files: the user's own Do nothing and Never, set
+    /// after the first, are not reset by the second.
+    #[test]
+    fn a_reset_that_keeps_failing_leaves_the_users_later_choice() {
+        let rig = Rig::new("reset-keeps-failing");
+        let data = rig.dir.data();
+        held_by_a_dead_tray(&rig.fake);
+        fs::write(data.file(DataFile::JournalCorrupt), b"{ damaged").unwrap();
+        let failed = |events: &[Event], reset: &[SettingKey]| {
+            matches!(
+                events,
+                [Event::Done(Outcome::ResetLost { reset: got, result: Err(_), .. })] if got == reset
+            )
+        };
+        // The plan calls: the active plan, then the lid on AC's read, default and write.
+        rig.script_next(3, Action::Fail(5));
+        let events = rig.executor_at(&data).run(&LOST);
+        assert!(
+            failed(&events, &[SettingKey::LidDc, SettingKey::SleepDc]),
+            "{events:?}"
+        );
+        {
+            let mut s = rig.fake.state();
+            s.user_write(BALANCED, SettingKey::LidDc, 0);
+            s.user_write(BALANCED, SettingKey::SleepDc, 0);
+        }
+        for _ in 0..2 {
+            let mut executor = rig.executor_at(&data);
+            assert!(executor.startup().corrupt);
+            // No read of the active plan first: the key is left on its plan.
+            rig.script_next(2, Action::Fail(5));
+            let events = executor.run(&LOST);
+            assert!(failed(&events, &[]), "{events:?}");
+        }
+        let s = rig.fake.state();
+        for key in [SettingKey::LidDc, SettingKey::SleepDc] {
+            assert_eq!(s.in_force_by(BALANCED, key), Some(SetBy::User), "{key:?}");
+        }
+        drop(s);
+        assert_eq!(
+            rig.executor_at(&data).run(&LOST),
+            [reset_answer(&[SettingKey::LidAc])]
+        );
+        assert!(!rig.executor_at(&data).startup().corrupt);
+    }
+
     /// A damaged journal that cannot go aside, another program holding it open or the journal mutex not taken, is work
     /// this start left, so the core retries it; the retry sets it aside once it can.
     #[test]

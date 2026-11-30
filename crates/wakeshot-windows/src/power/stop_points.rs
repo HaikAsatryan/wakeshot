@@ -15,10 +15,10 @@ use std::sync::{Arc, Once};
 use std::time::Instant;
 
 use wakeshot_core::command::Failure;
-use wakeshot_core::files::{JournalFile, JournalFileEntry, JournalKey};
+use wakeshot_core::files::{JournalFile, JournalFileEntry, JournalKey, ResetLeft};
 use wakeshot_core::ownership::apply::Applied;
 use wakeshot_core::ownership::check::Checked;
-use wakeshot_core::ownership::io::{JournalRead, PlanIo, SafetyNet};
+use wakeshot_core::ownership::io::{JournalRead, PlanIo, ResetFacts, SafetyNet};
 use wakeshot_core::ownership::journal::JournalParts;
 use wakeshot_core::ownership::restore::{Found, Restored};
 use wakeshot_core::process::FileTime;
@@ -197,9 +197,24 @@ impl<N: SafetyNet> SafetyNet for StopAt<'_, N> {
         self.inner.set_aside_journal()
     }
 
+    fn reset_facts(&mut self) -> ResetFacts {
+        match self.script.step("reset_facts".into()) {
+            Ok(()) => self.inner.reset_facts(),
+            Err(failure) => ResetFacts {
+                left: None,
+                other: JournalRead::Failed(failure),
+            },
+        }
+    }
+
     fn mark_seen(&mut self) -> Result<(), Failure> {
         self.script.step("mark_seen".into())?;
         self.inner.mark_seen()
+    }
+
+    fn mark_left(&mut self, left: &ResetLeft) -> Result<(), Failure> {
+        self.script.step(format!("mark_left {:?}", left.keys))?;
+        self.inner.mark_left(left)
     }
 
     fn set_run_once(&mut self) -> Result<bool, Failure> {
