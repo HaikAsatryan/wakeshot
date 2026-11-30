@@ -4764,7 +4764,10 @@ elevated agent shell, on the Store flavor built at commit 44ef1a5 and packed wit
   `python/pymanager` `src/pymanager/appxmanifest.xml` (main, last change 2025-11-13) and `python/cpython`
   `PC/layout/support/appxmanifest.py` (main), declare 8 and 4 apps with `runFullTrust`, the extra ones with
   `AppListEntry="none"` behind an execution alias, the shape of Wakeshot's `Cli`. Read with `gh api`. That the
-  packages in the Store were built from those exact files is **not verified**.
+  packages in the Store were built from those exact files is **not verified**. Added 2026-12-01: the Store did not take
+  that shape from us. Partner Center refused the 1.0.0.0 bundle ("headless app", waiver "HeadlessAppBypass"), so the
+  alias moved to `App` and `Cli` is gone (`docs/research/distribution.md` section 7, "Partner Center refused the hidden
+  second application").
 - Not verified: how the Store's own certification treats a WARNING in a required test such as DPIAwarenessValidation
   (moot since the fix above).
 
@@ -4908,6 +4911,59 @@ battery sleep on the copy was 180 that day, not 18000).
 - Not tested here: FirstRun held on a locked screen (seen in the handover's run); that a Store guard's restore leaves a
   GitHub `RunOnce\WakeshotRestore` value alone (no such value was there in any run); a sign-in start by the startup task;
   the Store's own update path; a Store-signed package; build 26100.
+
+### The alias on the one app, sideloaded (2026-12-01)
+
+On the test laptop (Windows 11 Pro 26H2, build 26300.9974, x64), 02:43 to 03:05 local, with the bundle of SHA-256
+`a75a908301e1dfb3bbcc16182f2a173785a37141934626f57f138367a3aa577f` (the one the Store took as a draft the same day,
+alias `wakeshot.exe` on the one application `App` with `Executable="wakeshot.exe"`; `docs/research/distribution.md`
+section 7), a copy signed with a throwaway certificate and installed at Medium. The GitHub build was installed but
+quit. The laptop was on battery (53% to 46%), so the run was on an active copy of Balanced with battery sleep 7200 s:
+the battery sleep rule ("requests end 5 minutes after the battery sleep timeout") was never reached. Balanced read the
+same before and after.
+
+Typed as a user does: a C# tool started cmd, pwsh 7.7 and Windows PowerShell 5.1 at Medium (each in a hidden console of
+its own, cmd also in a console window), wrote the command as key presses into the console's input, waited for the
+shell's prompt and read the console buffer back. 57 checks, all passed.
+
+- **Output and exit codes, no tray running.** `where wakeshot` and `Get-Command` name
+  `%LOCALAPPDATA%\Microsoft\WindowsApps\wakeshot.exe` first. `status` prints "Wakeshot is not running." (0), an unknown
+  command prints its error (2), `keep-awake 30m` prints "Wakeshot is not running. Start it, then try again." (1),
+  `automatic off` (0); the same through a pipe (`| findstr`), into a file (cmd) and into a variable (both PowerShells).
+  Each shell waited for the command: the prompt came back 0.1 to 0.4 s after Enter. The same in the console window
+  (buffer 120x9001, so conhost; Windows Terminal: not tested). **Seen.**
+- **`wakeshot run` through the alias.** A probe that waits 3 s and exits 300: its line shows in the console, the prompt
+  comes back after 3.2 to 3.5 s, and the exit code is 300 in `%ERRORLEVEL%` and `$LASTEXITCODE`. Also 70000 and -2.
+  The probe has no package identity. Both `wakeshot` processes (outer and helper) have the package and the app id
+  `Haik.Wakeshot_ys8fx5e73rvh0!App` (`GetApplicationUserModelId`), Medium. **Seen.**
+- **No call starts a tray.** `Win32_ProcessStartTrace` on `wakeshot-tray.exe` saw none during all calls and 8 s after
+  them; no process of the package was left. Before the first tray start: `LocalState` holds only `config.json` (from
+  `automatic off`) and the log, no `state.json`, no `.wakeshot` folder. **Seen.**
+- **The startup task.** No `WakeshotStartup` key under
+  `HKCU\Software\Classes\Local Settings\...\SystemAppData\Haik.Wakeshot_ys8fx5e73rvh0` after the install and after all
+  these calls, though Windows made the subkey `HAM` there for the calls. The first tray start (`shell:AppsFolder`
+  through Explorer) made it: `State=2`, `UserEnabledStartupOnce=0`. So an alias call turns the task on no more than it
+  did with the alias on a second app. **Seen.** Start menu (`Get-StartApps`): one Store entry, "Wakeshot", app id
+  `Haik.Wakeshot_ys8fx5e73rvh0!App` (the GitHub build's own entry beside it). **Seen.**
+- **The first start from Start.** The tray: Medium, the package and the app id, no arguments, its log names the Store
+  build; the "Two copies of Wakeshot" notice showed with the header "Wakeshot" and the package's logo (screen capture,
+  screen not locked). No startup toast of Windows' own: the notification database (read only) had no row of the
+  `Windows.SystemToast.StartupApp` handler at any time. **Seen.** FirstRun did not show: `automatic off` had written
+  `config.json`, and a first run is a missing `config.json` (`startup.rs`, read). Not tested here: FirstRun after calls
+  that write no `config.json` (`status`, `run`).
+- **Start while `wakeshot run` is alive.** With a `wakeshot run` in a console (two processes with that app id) and no
+  tray, `explorer.exe shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App` started the tray, and so did
+  `IApplicationActivationManager::ActivateApplication` (S_OK, with the tray's pid); the run went on and exited 300.
+  The guard's own ask too: tray ended by force during a hold, the journal lock held by a helper, a `wakeshot run`
+  alive: after 120 s the guard logged "asked Explorer to open Wakeshot's package", one tray started with Explorer as
+  parent, with the identity and no arguments, and it put the copy back once the lock was free. **Seen.**
+- **`packaging/store-e2e.ps1`, unchanged**, on the same signed copy, right after: exit 0, 229 checks passed, none failed
+  (02:50 to 03:05). Step 10's expectation holds: no startup task state after the install and after the alias, `State` 2
+  after the first start. Steps 9b and 9c (the guard asks Explorer for `App`): passed as on 2026-11-30. The frozen tray
+  ended 35.0 s after the removal call (28 to 36 is the check). The screen locked itself from step 6c on, so the notices
+  of 6c, 9, 9b and 9c did not show. **Seen.**
+- Not verified: ARM64, a Store-signed install, a start by the task at a sign-in, a sign-in after a call and before the
+  first start, Windows Terminal, notices after an unlock.
 
 ### The Store guard's identity, read from inside and from outside (2026-11-30)
 

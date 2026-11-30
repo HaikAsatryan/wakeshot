@@ -1106,8 +1106,9 @@ published September 15, 2026, effective October 22, 2026.
   the app that declares the task can read it: the package's console app got E_INVALIDARG from `GetAsync` and an empty
   list, and launching only that app did not enable the task. The real sign-in start was not tested.
 - Seen the same day: an alias for our own console exe (`desktop:ExecutionAlias` on a second `<Application>` with
-  `AppListEntry="none"`) resolves through `%LOCALAPPDATA%\Microsoft\WindowsApps`, runs with package identity, prints
-  to the console, and passes exit codes above 255 to `cmd` and both PowerShells.
+  `AppListEntry="none"`, a shape Partner Center refused later, below) resolves through
+  `%LOCALAPPDATA%\Microsoft\WindowsApps`, runs with package identity, prints to the console, and passes exit codes
+  above 255 to `cmd` and both PowerShells.
 - An app execution alias works for a console-subsystem full-trust exe. Seen on the test laptop, 2026-11-21: App
   Installer `1.29.380.0` declares `winget.exe` (PE subsystem 3, console) as its own `<Application Id="winget"
   Executable="winget.exe" EntryPoint="Windows.FullTrustApplication">` with `AppListEntry="none"` and:
@@ -1217,6 +1218,51 @@ For an `irm <url>/install.ps1 | iex` script:
   allowed"; behind-the-scenes page), so it cannot update itself in place; the Store build must turn Velopack's updater
   off and leave updates to the Store (inference). Policy 10.2.2 also forbids changing the product by dynamic inclusion
   of code.
+
+### Partner Center refused the hidden second application (2026-12-01)
+
+- **The refusal.** Package validation of the 1.0.0.0 bundle (SHA-256 `c5f45031...`, the one the tag's Release run
+  made; file hash read here) in Partner Center, seen 2026-12-01: "specifies a headless app. You
+  don't have permission to create a headless app. Please update AppListEntry="none" in the AppxManifest file and also
+  ensure you have the waiver "HeadlessAppBypass" associated to this app." The manifest had two applications: `App`,
+  the tray, and `Cli`, `wakeshot.exe`, with `AppListEntry="none"` and the alias. That the second one caused it is
+  **inferred**: the next bundle, with the one application, passed (last bullet). `makeappx` packed that manifest
+  without a warning, and WACK only failed its optional "Application count" on that shape (`docs/research.md`, "WACK on
+  the Store bundle (2026-11-27)"), so neither tells what the Store's upload check refuses.
+- Others ship hidden applications in Store packages (App Installer's `winget`, the Store's own `store.exe`,
+  `OpenAI.Codex`: `Get-AppxPackage` says SignatureKind `Store` and the manifests say `AppListEntry="none"`, read on the
+  test laptop, 2026-12-01). Whether they hold that waiver is **not verified**.
+- **The alias can sit on the visible application.** An extension may name its own `Executable`, "The relative path to
+  the executable to start when the alias is invoked"; the example is `uap3:Extension
+  Category="windows.appExecutionAlias" Executable="exes\launcher.exe" EntryPoint="Windows.FullTrustApplication"` around
+  `desktop:ExecutionAlias`, and "You can only specify a single app execution alias for each application in the package".
+  Read in https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/desktop-to-uwp-extensions (ms.date
+  2026-09-27), 2026-12-01.
+- **`EntryPoint` beside `uap10` attributes.** "If they're not specified on Extension, then they're inherited from the
+  parent Application"; `EntryPoint="windows.fullTrustApplication"` is "equivalent to
+  uap10:RuntimeBehavior="packagedClassicApp", uap10:TrustLevel="mediumIL""; both together are redundant and "it's an
+  error if they contradict". Read in
+  https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-f-application (ms.date
+  2026-06-05), 2026-12-01. `uap3:Extension` takes `Executable`, `EntryPoint`, `uap10:RuntimeBehavior`,
+  `uap10:TrustLevel` and `uap11:Subsystem` ("In most cases this should be left as the default"):
+  https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-uap3-extension (ms.date
+  2026-06-05), same day. `uap3:AppExecutionAlias` lists no attributes there.
+- **Seen in Store packages** on the test laptop, 2026-12-01 (their `AppxManifest.xml`): Windows Terminal 1.25.3131.0
+  has one application, `App` (`WindowsTerminal.exe`), with the alias extension `Executable="wt.exe"
+  EntryPoint="Windows.FullTrustApplication"`; AMD Radeon Software 10.26.10208.0 has the same shape with
+  `launcherrsxruntime.exe`. Both alias exes are GUI exes (PE subsystem 2). Among the current user's packages, no alias
+  starts a console exe from an application whose own exe is a GUI one, so that mix had no example. It works in our own
+  install (`docs/research.md`, "The alias on the one app, sideloaded (2026-12-01)"). `wakeshot.exe` is a console exe
+  (subsystem 3), `wakeshot-tray.exe` a GUI one (2); both read from the CI exes.
+- **Wakeshot's manifest since**: one application, `App`, with the startup task and that alias extension. Packed with
+  `pack-msix.ps1 -Version 1.0.0` from the exes of the tag's Release run (46516031097), 2026-12-01: makepri and
+  makeappx 10.0.26100.9457 gave exit 0 and no warning for x64, ARM64 and the bundle (3,565,703 bytes, SHA-256
+  `a75a908301e1dfb3bbcc16182f2a173785a37141934626f57f138367a3aa577f`). Against the refused bundle, compared file by
+  file for each CPU: only `AppxManifest.xml` and `AppxBlockMap.xml` differ; both exes and `resources.pri` are the same
+  bytes. The two new manifests differ only in `ProcessorArchitecture`. Nothing was installed for that. The Store took
+  the bundle (draft upload, package validation: only the expected approval warning for `runFullTrust`, seen in
+  Partner Center, 2026-12-01). How the alias behaves in an install (console output, exit codes, the startup task's state
+  after a `wakeshot` call): `docs/research.md`, "The alias on the one app, sideloaded (2026-12-01)".
 
 ### Other things that could block a Store build
 

@@ -1,13 +1,20 @@
 # Store certification: justification and notes for testers
 
-What Haik pastes in Partner Center for the first submission (Submission options), and what to do about the trailer. Copy
-what is inside each box, without the box. The labels of the Partner Center fields are as Learn names them; the exact
-label of the restricted capability box was not seen by us.
+What Haik pastes in Partner Center for the first submission, and what to do about the trailer. Copy what is inside each
+box, without the box. Field labels as seen in Partner Center on 2026-12-01.
 
 ## Why the package needs `runFullTrust`
 
 Partner Center asks for it because `runFullTrust` is a restricted capability, and it is the only capability the package
-declares (`packaging/msix/`).
+declares (`packaging/msix/`). The box is under **Submission options** > **Restricted capabilities** ("Why do you need the
+runFullTrust capability, and how will it be used in your product?"), shows once a package is uploaded and takes at most
+500 characters, so the short text goes there (counted 487) and the long one goes under the notes for testers below.
+
+```text
+Wakeshot is a Win32 tray app that keeps the PC awake while work runs. It needs full trust for documented Win32 APIs: PowerSetRequest; PowerWriteACValueIndex and PowerWriteDCValueIndex for the user's own power plan (lid action, sleep and screen timeouts), saved first and always put back; LockWorkStation; SetSuspendState. It reads AI coding tools' status files in the user's profile, read only. No admin rights, no service or driver, no network calls. Full text: notes for certification.
+```
+
+The long text:
 
 ```text
 Wakeshot is a Win32 desktop app that lives in the notification area (tray). It needs full trust because its job is done with documented Win32 APIs that a sandboxed app cannot use:
@@ -22,6 +29,9 @@ It changes power settings only while something keeps the PC awake, never needs a
 ```
 
 ## Notes for certification
+
+Under **Supplemental info** > **Additional Testing Information** > **Notes for certification** (6000 characters). The
+first submission appended the long `runFullTrust` text to it, under "Why the package needs runFullTrust".
 
 ```text
 No account, no sign-in and no network are needed. Nothing else needs to be installed to test it.

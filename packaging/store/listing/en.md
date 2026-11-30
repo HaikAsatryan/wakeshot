@@ -130,8 +130,9 @@ Your PC stays awake while your AI agent works. Then it sleeps as usual, with you
 
 ## Additional system requirements: Minimum hardware
 
-One item per line, each into its own field. The Store also shows the Windows version from the package (`MinVersion`
-10.0.26100.0).
+The listing form of 2026-12-01 has no such field; nothing was entered (the system requirements there are fixed choices
+under Properties, left empty). Kept for a form that has it: one item per line, each into its own field. The Store also
+shows the Windows version from the package (`MinVersion` 10.0.26100.0).
 
 ```text
 Windows 11, version 24H2 (build 26100) or later
@@ -174,7 +175,9 @@ source on GitHub. Published by already shows Haik Asatryan.
 | Privacy policy URL | `https://haikasatryan.github.io/wakeshot/privacy.html` |
 | Website | `https://haikasatryan.github.io/wakeshot/` |
 | Support contact info | `https://github.com/HaikAsatryan/wakeshot/issues` |
-| Category | Utilities + tools (Learn's name; the form may write it Utilities & tools), no subcategory |
+| Category | Utilities + tools, no subcategory |
+| Personal information question | Yes: only this answer shows the privacy policy URL field, and Store Policies 10.5.1 ask Win32 products for one |
+| Automatic backups to OneDrive (product declarations, on by default) | Off: the privacy page says the files stay on the PC |
 | Secondary category | Developer tools (optional: it is where people look for tools that work beside builds and coding agents) |
 
 ## Lengths

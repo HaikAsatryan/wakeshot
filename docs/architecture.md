@@ -809,8 +809,9 @@ folder or the Desktop and shows it in Explorer. `hook <agent> <event>` is what a
 the help: whatever follows `hook`, it never gives the help or exit 2 (Cursor's block code), and it always prints `{}`
 and exits 0.
 
-The Store build's `wakeshot` is the package's second app (`Cli`, hidden from Start) reached through the app execution
-alias `wakeshot.exe`, so it runs with the package identity and uses the Store folders (section 6). `wakeshot run`
+The Store build's `wakeshot` is reached through the app execution alias `wakeshot.exe`, declared on the package's one
+app (`App`, the tray's) with its own `Executable`, so it runs with the package identity and uses the Store folders
+(section 6). `wakeshot run`
 there takes two hops, so the command runs outside the package, with no identity and real writes to HKCU and
 AppData. A plain child of the alias process already ran outside in a test package, except when the alias process
 itself was started with desktop app policy 0x2; two hops got out in every case (research "MSIX: children, named
@@ -828,7 +829,7 @@ debug-only `WAKESHOT_TEST_TWO_HOPS` makes a test exe take the two hops). From `w
 "`wakeshot run` in two hops: the CLI side". Seen through the alias of the real package: both `wakeshot` processes have
 the identity, the command has none, and its HKCU value and its `%LOCALAPPDATA%` folder are real; its output, its exit
 codes and Ctrl+C came through, and it worked from an elevated shell too (research "Store build end to end
-(2026-11-27)").
+(2026-11-27)"; the same with the alias on the one app, "The alias on the one app, sideloaded (2026-12-01)").
 
 In the Store build, when its own tray is not running but this session's tray window belongs to a process that is not a
 Store tray, `status`, `keep-awake` and `run` say that Wakeshot from GitHub is running and to open Wakeshot from Start;
@@ -1451,17 +1452,21 @@ The Store build's package (`packaging/msix/`): one `.msix` per CPU, packed by `p
 `AppxManifest.template.xml` with the Store-feature exes, and a bundle of both. Identity `Haik.Wakeshot`, publisher
 `CN=FB1CFE2F-1735-4355-ACAD-29AD439EAEE3`, family `Haik.Wakeshot_ys8fx5e73rvh0`, version `MAJOR.MINOR.PATCH.0` (the
 Store keeps the fourth number). `Windows.Desktop` with `MinVersion` 10.0.26100.0 (Windows 11 24H2) and
-`MaxVersionTested` 10.0.26300.0. Two apps: `App`, the tray (`packagedClassicApp`, `mediumIL`), with the startup task
-`WakeshotStartup` (`Enabled="true"`); and `Cli`, `wakeshot.exe`, hidden from Start (`AppListEntry="none"`), with the
-app execution alias `wakeshot.exe`. The only capability is `runFullTrust`; the language is `en-us`; the logos come
-from `tray::art` (`docs/brand.md`).
+`MaxVersionTested` 10.0.26300.0. One app: `App`, the tray (`packagedClassicApp`, `mediumIL`), with the startup task
+`WakeshotStartup` (`Enabled="true"`) and the app execution alias `wakeshot.exe`, whose extension names
+`Executable="wakeshot.exe"`, as Windows Terminal declares `wt.exe`. One app, because Partner Center refused the bundle
+with the command as a second, hidden app (`research/distribution.md` section 7, "Partner Center refused the hidden
+second application"). The only capability is `runFullTrust`; the language is `en-us`; the logos come from `tray::art`
+(`docs/brand.md`).
 
-- Start at sign-in: Windows keeps no state for the startup task until the tray app's first start, which turns it on, and
-  it stayed on through an update (seen with the real package; a `wakeshot` call through the alias before that start
-  turned nothing on). No toast came with it (seen in a test package). A start by the task at a sign-in: not tested. Only
-  the app that declares the task can read it: from the `Cli` app the `StartupTask` calls failed with E_INVALIDARG, so
-  code that reads or changes the task runs in the tray, never in the CLI. The user's switch in Settings > Apps > Startup
-  wins.
+- Start at sign-in: Windows keeps no state for the startup task until the tray app's first start, which turns it on,
+  and it stayed on through an update (seen with the real package; a `wakeshot` call through the alias before that
+  start turned nothing on, with the alias on a second app and with it on `App`, research "The alias on the one app,
+  sideloaded (2026-12-01)"). No toast came with it (seen in a test package and with the one-app package). A start by
+  the task at a sign-in: not tested. Only the app that declares the task can read it: from a second app of the package
+  the `StartupTask` calls failed with E_INVALIDARG (seen). The CLI is now in the app that declares it, where those
+  calls are not tested, so code that reads or changes the task stays in the tray. The user's switch in Settings > Apps
+  > Startup wins.
 - Updates: `<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>` in `<Properties>`, which needs build 26100, hence
   the `MinVersion`. While the app ran, a plain and a forced `Add-AppxPackage` both failed with 0x80073D02, and the app
   got no message; only `-DeferRegistrationWhenPackagesAreInUse` applied the update, at the next start (seen in a test
@@ -1772,9 +1777,10 @@ named `real_e2e_*`.
 - `packaging/e2e-update.ps1`: the update path on a real install with a local feed (debug builds only,
   `WAKESHOT_UPDATE_FEED`) and checklist 14, on the active copy `Wakeshot int update`, 125 checks (research
   "Update end to end: a local feed, the wait for holds and Setup over a hold").
-- `packaging/store-e2e.ps1` (2026-11-27 and 2026-11-30): the Store build from a locally signed package, on the active
-  copy `Wakeshot test store-e2e`: holds, `wakeshot run`, a removal, a reset and an update during a hold, the guard's
-  give-up, 228 checks (research "Store build end to end (2026-11-27)").
+- `packaging/store-e2e.ps1` (2026-11-27, 2026-11-30 and 2026-12-01): the Store build from a locally signed package, on
+  the active copy `Wakeshot test store-e2e`: holds, `wakeshot run`, a removal, a reset and an update during a hold,
+  the guard's give-up, 229 checks (research "Store build end to end (2026-11-27)" and "The alias on the one app,
+  sideloaded (2026-12-01)").
 
 A real Wakeshot changes the same settings, so the dev tools look for one first (`store::RealPlaces`, `RealSign`). The
 harness `examples/power_check.rs` refuses every command that changes something while a tray runs, the Store package

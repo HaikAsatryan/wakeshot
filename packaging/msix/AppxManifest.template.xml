@@ -41,15 +41,10 @@
         <uap5:Extension Category="windows.startupTask" Executable="wakeshot-tray.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:StartupTask TaskId="WakeshotStartup" Enabled="true" DisplayName="Wakeshot" />
         </uap5:Extension>
-      </Extensions>
-    </Application>
-    <!-- The wakeshot command: hidden from Start, reached through the alias. Shaped as the alias tested in a test
-         package (docs/research.md, "MSIX: startup task, alias, deferred updates, restart, bundle and tray icon"). -->
-    <Application Id="Cli" Executable="wakeshot.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="Wakeshot command" Description="The wakeshot command for terminals and scripts."
-        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png" AppListEntry="none" />
-      <Extensions>
-        <uap3:Extension Category="windows.appExecutionAlias">
+        <!-- The wakeshot command, reached through the alias. It is on the one visible application because Partner Center
+             refuses a second, hidden one without a waiver (docs/research/distribution.md section 7, "Partner Center
+             refused the hidden second application"). Executable makes the alias start the console exe, not the tray. -->
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="wakeshot.exe" EntryPoint="Windows.FullTrustApplication">
           <uap3:AppExecutionAlias>
             <desktop:ExecutionAlias Alias="wakeshot.exe" />
           </uap3:AppExecutionAlias>

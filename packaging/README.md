@@ -113,7 +113,7 @@ Store signs. The design: `docs/architecture.md` section 6, "The Store build's pa
 
 | File | What it is |
 |---|---|
-| `msix/AppxManifest.template.xml` | The manifest. Identity `Haik.Wakeshot`, Publisher `CN=FB1CFE2F-1735-4355-ACAD-29AD439EAEE3` and publisher name `Haik Asatryan`, exactly as Partner Center shows them. Windows 11 24H2 (`10.0.26100.0`) or later. The tray (`App`) with the startup task `WakeshotStartup`, the command (`Cli`) hidden from Start behind the alias `wakeshot.exe`, Store updates deferred while it runs, and `runFullTrust` as the only capability. The script fills `{{VERSION}}` and `{{ARCH}}`. |
+| `msix/AppxManifest.template.xml` | The manifest. Identity `Haik.Wakeshot`, Publisher `CN=FB1CFE2F-1735-4355-ACAD-29AD439EAEE3` and publisher name `Haik Asatryan`, exactly as Partner Center shows them. Windows 11 24H2 (`10.0.26100.0`) or later. The tray (`App`) with the startup task `WakeshotStartup` and the alias `wakeshot.exe`, which starts the command, Store updates deferred while it runs, and `runFullTrust` as the only capability. The script fills `{{VERSION}}` and `{{ARCH}}`. |
 | `msix/Assets/` | The logos: `Square44x44Logo` at the 14 target sizes, each plain, `altform-unplated` and `altform-lightunplated`, and `Square44x44Logo`, `Square150x150Logo` and `StoreLogo` at scales 100, 125, 150, 200 and 400. |
 | `msix/priconfig.xml` | makepri's settings for `resources.pri`, which maps each logo name in the manifest to those files. |
 | `msix/pack-msix.ps1` | Packs one CPU, or bundles two packages. |
