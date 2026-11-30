@@ -5,8 +5,8 @@
 //! timeouts were in force would leave them for good. The accepted cost: a user's own value equal to one of these goes
 //! to the default, with the notice.
 //!
-//! A key the other build's journal names with a value of the user's own is not lost: that build's tray may hold it
-//! right now, and its entry leads back. The reset leaves it alone. A journal of the other build that cannot say which
+//! A key the other build's journal names is not lost while that build's own restore would bring back a value of the
+//! user's: its tray may hold the key right now. The reset leaves it alone. A journal of the other build that cannot say which
 //! keys it names stops the whole reset until it can.
 //!
 //! `wakeshot-windows` calls it through `power::journal::reset_locked`, under the journal mutex, from the tray's
@@ -26,7 +26,8 @@ use crate::command::Failure;
 use crate::files::{JournalFile, ResetLeft};
 use crate::ownership::io::{JournalRead, PlanIo, SafetyNet};
 use crate::ownership::journal::JournalParts;
-use crate::settings::{Guid, JournalEntry, OwnedKey, SHORT_TIMEOUT_S, SettingKey};
+use crate::ownership::restore::leads_back;
+use crate::settings::{Guid, JournalEntry, SHORT_TIMEOUT_S, SettingKey};
 
 /// The keys Wakeshot writes, in the order the reset takes them.
 const KEYS: [SettingKey; 6] = SettingKey::ALL;
@@ -79,7 +80,7 @@ pub enum KeyReset {
     Theirs(u32),
     /// A value Wakeshot writes, which is also the plan's default (High performance sleeps Never): nothing to write.
     AlreadyDefault(u32),
-    /// The other build's journal names it, with the user's own value to go back to: left to that build.
+    /// The other build's journal names it, and that build's restore brings the user's own value back: left to it.
     OtherBuilds,
     /// Windows does not have this setting, or the plan is gone: nothing to reset.
     NotThere,
@@ -200,10 +201,10 @@ pub fn reset_lost(plans: &mut impl PlanIo, net: &mut impl SafetyNet, damaged: bo
     done
 }
 
-/// The keys an entry of the other build's journal leads back, so they are not lost. An entry whose original is itself a
-/// value Wakeshot writes leads nowhere: that build took the lost value over as the user's, so the key is reset. `Err`:
-/// the journal is there but does not say what it names.
-fn named_by_the_other_build(other: JournalRead) -> Result<Vec<OwnedKey>, Failure> {
+/// The entries of the other build's journal that may lead a key back ([`leads_back`] with its value decides). An entry
+/// whose original is itself a value Wakeshot writes leads nowhere: that build took the lost value over as the user's, so
+/// the key is reset. `Err`: the journal is there but does not say what it names.
+fn named_by_the_other_build(other: JournalRead) -> Result<Vec<JournalEntry>, Failure> {
     match other {
         JournalRead::Missing => Ok(Vec::new()),
         JournalRead::Corrupt => Err(OTHER_DAMAGED),
@@ -214,15 +215,11 @@ fn named_by_the_other_build(other: JournalRead) -> Result<Vec<OwnedKey>, Failure
             .entries
             .into_iter()
             .filter(|e| !is_wakeshots_value(e.key, e.original))
-            .map(|e| OwnedKey {
-                plan: e.plan,
-                key: e.key,
-            })
             .collect()),
     }
 }
 
-/// Each of `keys` of `plan` but the `named` ones, then `set_active`, since a stored value is in force only after it.
+/// Each of `keys` of `plan` but those a `named` entry leads back, then `set_active`, since a stored value is in force only after it.
 /// Also when this run wrote nothing: a run stopped between its writes and its `set_active` leaves the defaults stored
 /// but not in force, and the run after it finds nothing at Wakeshot's value to write. The active plan is read again
 /// right before, as in restore step 5, so a switch since is never undone; an inactive plan's stored values come into
@@ -231,17 +228,19 @@ fn reset_plan(
     plans: &mut impl PlanIo,
     plan: Guid,
     keys: &[SettingKey],
-    named: &[OwnedKey],
+    named: &[JournalEntry],
     done: &mut Reset,
 ) {
     for &key in keys {
-        if named.contains(&OwnedKey { plan, key }) {
-            done.keys.push((key, KeyReset::OtherBuilds));
-            continue;
-        }
+        let others = |live| {
+            named
+                .iter()
+                .any(|e| e.plan == plan && e.key == key && leads_back(e, live))
+        };
         let outcome = match plans.read(plan, key) {
             Err(failure) if failure.code == NOT_THERE => KeyReset::NotThere,
             Err(failure) => KeyReset::Failed(failure),
+            Ok(live) if others(live) => KeyReset::OtherBuilds,
             Ok(live) if !is_wakeshots_value(key, live) => KeyReset::Theirs(live),
             Ok(live) => match plans.read_default(plan, key) {
                 Err(failure) => KeyReset::Failed(failure),
@@ -991,6 +990,130 @@ mod tests {
             assert_eq!((done.result, done.seen), (Ok(()), Some(Ok(()))), "{name}");
             assert_eq!(fake.state().other, journal, "{name}: read only");
             assert_eq!(tray_start(&fake), None, "{name}");
+        }
+    }
+
+    /// An entry counts only when that build's restore would take the value there is; one it would drop leads nowhere, so
+    /// its key is reset. `stored`: battery sleep as it reads; Wakeshot's Never or 1 minute is in force in each case.
+    #[test]
+    fn an_entry_the_other_builds_restore_would_drop_does_not_count() {
+        struct Case {
+            name: &'static str,
+            written: u32,
+            restored: bool,
+            stored: u32,
+            in_force: u32,
+            outcome: KeyReset,
+        }
+        const USERS: u32 = 14_400;
+        let reset = |old| KeyReset::Reset {
+            old,
+            default: FAKE_DEFAULT_SLEEP_DC,
+        };
+        let case = |name, written, restored, stored, in_force, outcome| Case {
+            name,
+            written,
+            restored,
+            stored,
+            in_force,
+            outcome,
+        };
+        let short = SHORT_TIMEOUT_S;
+        let cases = [
+            case(
+                "1 minute written, Never there",
+                short,
+                false,
+                0,
+                0,
+                reset(0),
+            ),
+            case(
+                "Never written, 1 minute there",
+                0,
+                false,
+                short,
+                short,
+                reset(short),
+            ),
+            case(
+                "being changed, the other value there",
+                short,
+                true,
+                0,
+                0,
+                reset(0),
+            ),
+            case("written", 0, false, 0, 0, KeyReset::OtherBuilds),
+            case(
+                "the 1 minute written",
+                short,
+                false,
+                short,
+                short,
+                KeyReset::OtherBuilds,
+            ),
+            case(
+                "being changed, not yet",
+                0,
+                true,
+                0,
+                0,
+                KeyReset::OtherBuilds,
+            ),
+            case(
+                "being changed, stored back",
+                0,
+                true,
+                USERS,
+                0,
+                KeyReset::OtherBuilds,
+            ),
+            case("never written", 0, false, USERS, 0, KeyReset::Theirs(USERS)),
+        ];
+        for c in cases {
+            let fake = set_aside_rig();
+            {
+                let mut state = fake.state();
+                let by = match c.stored == USERS {
+                    true => SetBy::Restore,
+                    false => SetBy::Override,
+                };
+                state.set_stored(P1, SleepDc, c.stored, by);
+                state.set_in_force(P1, SleepDc, c.in_force, SetBy::Override);
+                state.other = FakeJournal::File(file(vec![JournalFileEntry {
+                    written: c.written,
+                    restored: c.restored,
+                    ..other_entry(P1, SleepDc, USERS)
+                }]));
+            }
+            let done = run(&fake, true);
+            assert_eq!(done.keys[2], (SleepDc, c.outcome), "{}", c.name);
+            assert_eq!(
+                (done.result, done.seen),
+                (Ok(()), Some(Ok(()))),
+                "{}",
+                c.name
+            );
+
+            // The other build's own restore, last: the key never ends at Wakeshot's value.
+            {
+                let mut state = fake.state();
+                state.journal = state.other.clone();
+                state.other = FakeJournal::Missing;
+            }
+            let restored = restore(&mut fake.clone(), &mut fake.clone(), None, None);
+            assert_eq!(
+                (restored.result, restored.journal),
+                (Ok(()), vec![]),
+                "{}",
+                c.name
+            );
+            let want = match c.outcome {
+                KeyReset::Reset { default, .. } => default,
+                _ => USERS,
+            };
+            assert_eq!(in_force(&fake, SleepDc).0, want, "{}", c.name);
         }
     }
 

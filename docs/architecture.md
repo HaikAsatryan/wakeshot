@@ -546,12 +546,14 @@ journal set aside later replaces it: every key again.
 The reset also reads the other build's `journal.json` (`DataDir::other_journal`: the GitHub build's folder or
 `%USERPROFILE%\.wakeshot`; under the same journal mutex, which both builds share; never written). A (plan, key) that
 file names is not lost: the other build's tray may hold it right now, and its entry leads back, so the reset leaves it
-alone. An entry whose original is itself a value Wakeshot writes leads nowhere (that build took the lost value over as
-the user's), so its key is reset. A file that does not read or parse, or is a newer version's, stops the whole reset, as
-a failed one: `.corrupt` stays until that file can tell. The rule is in the routine, so it holds for both builds, at a
-tray's start, Quit and session end and in the uninstall hook: there the Store tray may hold while the user removes the
-GitHub build, and a Store tray may reset beside the journal of a GitHub tray that died. A dry run looks at no other
-build. Not covered (accepted): a tray of another Windows user, whose folders this one cannot read.
+alone. An entry counts only when that build's restore would take the value there is (restore step 3: live equals
+`written`, or the entry is marked and live equals `original`); one it would drop leads nowhere. An entry whose original
+is itself a value Wakeshot writes leads nowhere (that build took the lost value over as the user's), so its key is
+reset. A file that does not read or parse, or is a newer version's, stops the whole reset, as a failed one: `.corrupt`
+stays until that file can tell. The rule is in the routine, so it holds for both builds, at a tray's start, Quit and
+session end and in the uninstall hook: there the Store tray may hold while the user removes the GitHub build, and a
+Store tray may reset beside the journal of a GitHub tray that died. A dry run looks at no other build. Not covered
+(accepted): a tray of another Windows user, whose folders this one cannot read.
 
 A `Restore` for Quit or the end of the session that finds a `.corrupt`, its own or an older one, runs the reset itself,
 in the same IO thread job and so within the waits of those paths (up to 10 s at Quit, 4 s at the session's end, section

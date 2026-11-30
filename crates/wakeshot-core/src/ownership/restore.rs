@@ -90,6 +90,22 @@ struct Row {
     next: Next,
 }
 
+/// Step 3 for an entry whose plan is listed and whose value reads `live`.
+fn next_at(entry: &JournalEntry, live: u32) -> Next {
+    if live == entry.written {
+        Next::Write
+    } else if entry.restored && live == entry.original {
+        Next::Apply
+    } else {
+        Next::Drop
+    }
+}
+
+/// With `live` as its value, a restore brings `entry`'s original back; else it drops the entry.
+pub(crate) fn leads_back(entry: &JournalEntry, live: u32) -> bool {
+    next_at(entry, live) != Next::Drop
+}
+
 /// Steps 2 to 6 for a journal with at least one known entry.
 fn restore_entries(
     plans: &mut impl PlanIo,
@@ -144,9 +160,7 @@ fn restore_entries(
                     failure.get_or_insert(f);
                     Next::Keep
                 }
-                Ok(live) if live == e.written => Next::Write,
-                Ok(live) if e.restored && live == e.original => Next::Apply,
-                Ok(_) => Next::Drop,
+                Ok(live) => next_at(&e, live),
             },
         };
     }
