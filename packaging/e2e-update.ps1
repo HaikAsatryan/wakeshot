@@ -879,7 +879,7 @@ if ($problems.Count) {
     if (-not $PrepareOnly) { exit 2 }
 }
 foreach ($p in @($plansNow | Where-Object { $_.Name -like 'Wakeshot *' -and $_.Name -cne $CopyName })) {
-    Say "INFO  another card's plan copy is there and is left alone: $($p.Id) $($p.Name)"
+    Say "INFO  another run's plan copy is there and is left alone: $($p.Id) $($p.Name)"
 }
 
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null

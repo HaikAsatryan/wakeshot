@@ -679,7 +679,7 @@ Every decision in `product.md`, by section, and where the design carries it out.
 
 | Process | Started by | Lives | Job |
 |---|---|---|---|
-| Tray: `wakeshot-tray.exe` | GitHub build: the Run value at sign-in (`--signin`), Start menu, Velopack after an update, restore mode or guard after a failed restore. Store build: the startup task at sign-in, Start menu, a GitHub tray that hands over ("Two builds on one PC" below), Windows after it closed the app for an update (`--restarted`), the guard after a failed restore while the package is installed | the user session | everything |
+| Tray: `wakeshot-tray.exe` | GitHub build: the Run value at sign-in (`--signin`), Start menu, Velopack after an update, restore mode or guard after a failed restore. Store build: the startup task at sign-in, Start menu, a GitHub tray that hands over ("Two builds on one PC" below), Windows itself after a removal, a reset or an update closed the app (`--restarted`, "Tray startup" step 2), the guard after a failed restore while the package is installed | the user session | everything |
 | Guard: `wakeshot-tray.exe --guard <pid> <start> <stop event> [<data folder> <journal folder>] [build=<build>]` | the tray, before its first settings write, outside the tray's process tree (section 5); the tray passes its two folders and its build, so the guard restores the journal the tray wrote, by that build's rules | while settings are overridden; the tray starts a new one if it ends | wait on the tray; restore if it dies |
 | Restore: `wakeshot-tray.exe --restore` | GitHub build only: RunOnce at the next sign-in (the Velopack hooks run the restore routine in their own process, section 6). The Store build sets no RunOnce, so nothing starts this mode there | seconds; up to 2 minutes when the restore fails | restore if a journal exists and its owner is dead |
 | CLI: `wakeshot.exe` | the user; in the Store build through the app execution alias `wakeshot.exe` | one command | run, Keep awake, Automatic, status, restore, open log, diagnostics |
@@ -752,10 +752,15 @@ How they talk: files, and one window message between the two builds' trays. No p
    `--restarted`, which Windows passes when it starts the Store build again), `--guard`, `--restore`, `--dry-run`.
    Each but `--guard` stands alone. Both flavors take `--signin` and `--restarted`; only the GitHub yield reads
    `--signin` ("Two builds on one PC"). The Store build then registers its restart, for tray mode only (`restart.rs`):
-   `RegisterApplicationRestart("--restarted", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT)`, so if
-   anything closes the app for an update, Windows starts it again (only after 60 s of run time; seen with a forced
-   update in a test package, research "MSIX: startup task, alias, deferred updates, restart, bundle and tray icon").
-   Crash and hang restarts stay off, as in the GitHub build; the startup task covers a reboot. A failed registration
+   `RegisterApplicationRestart("--restarted", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT)`, so when
+   Windows closes the app for an update it starts it again (Learn: only after 60 s of run time; seen with a forced
+   update in a test package, research "MSIX: startup task, alias, deferred updates, restart, bundle and tray icon"). A
+   removal and a reset close it the same way: after a removal that closed the tray (a clean Quit, or a frozen tray that
+   Windows ended) the next install, and after a reset the reset itself, made `sihost.exe` start the tray with
+   `--restarted` within a second, once for a tray that had run 39 s (seen with the real package, research "Store build
+   end to end (2026-11-27)"). A removal or a reset leaves no `config.json`, so such a tray is a first run and copies
+   Automatic from the GitHub build (step 7), and a start from the Start menu after it finds it running and exits (step
+   4). Crash and hang restarts stay off, as in the GitHub build; the startup task covers a reboot. A failed registration
    is one warning in the log, before the start line.
 3. The data folders of the build that runs (section 6). `--dry-run` uses its own data folder (`dry-run` under each of
    the build's folders: `%LocalAppData%\Wakeshot\dry-run` in the GitHub build), mutex names ending in `.DryRun` and
@@ -820,13 +825,17 @@ parent in the system process list, it gets the usual unknown-option error and ex
 it run, since a refusal would leave the command unrun). If the helper does not start, the first process logs a
 warning and runs the command itself; a lost helper gives 125. The GitHub build runs `run` in its one process (a
 debug-only `WAKESHOT_TEST_TWO_HOPS` makes a test exe take the two hops). From `wakeshot-cli/src/run.rs`; research
-"`wakeshot run` in two hops: the CLI side".
+"`wakeshot run` in two hops: the CLI side". Seen through the alias of the real package: both `wakeshot` processes have
+the identity, the command has none, and its HKCU value and its `%LOCALAPPDATA%` folder are real; its output, its exit
+codes and Ctrl+C came through, and it worked from an elevated shell too (research "Store build end to end
+(2026-11-27)").
 
 In the Store build, when its own tray is not running but this session's tray window belongs to a process that is not a
 Store tray, `status`, `keep-awake` and `run` say that Wakeshot from GitHub is running and to open Wakeshot from Start;
 `run` still runs the command. That happens between a Store install and the Store tray's first start: the alias already
-makes `wakeshot` the Store CLI, while the GitHub tray reads only its own folder (`handover::github_tray_runs`). A read
-that fails counts as no GitHub tray.
+makes `wakeshot` the Store CLI, while the GitHub tray reads only its own folder (`handover::github_tray_runs`; seen
+live for `status`, which wrote no `config.json`, so the first-run copy still followed). A read that fails counts as no
+GitHub tray.
 
 ### Two builds on one PC
 
@@ -847,17 +856,34 @@ only Automatic is copied, once.
 | The Store CLI, its own tray not running, a GitHub tray running | the line under "CLI" above |
 
 Versions before 1.0.0 do not know the Store build: such a tray takes the mutex as usual (taken: exit 0), and the Store
-tray asks it to quit as above. Its Run value has no `--signin` until the 1.0.0 update rewrites it (section 6).
+tray asks it to quit as above (both seen with 0.1.0). Its Run value has no `--signin` until 1.0.0's Setup or update
+writes it (section 6).
 
 On a move from one build to the other, each tray restores its own values when it quits, and the GitHub uninstaller
 restores the GitHub journal again. Keep awake ends with the tray that held it (its hold names that tray). Start at
 sign-in moves from the Run value to the startup task, which Windows turns on at the Store app's first start. The
 pinned icon starts fresh, since each build has its own icon GUID (section 5); the first-run notice offers to pin it.
 
-Not tested with both builds installed on one PC: how long a real GitHub tray takes from `WM_CLOSE` to letting the
-mutex go; that the Store app opened by a GitHub tray starts the Store tray, and that such a first start turns the
-startup task on; an elevated GitHub tray. Research "Two builds on one PC: the handover in the tray" and "Two builds on
-one PC: the sign-in start and the Store CLI".
+Seen with both builds installed on one PC (2026-11-30, x64, holds on a plan copy; research "Two builds on one PC: the
+handover live"):
+
+- The Store tray, opened while GitHub 0.1.0 and then 1.0.0 ran and held, had the mutex 0.09 to 0.10 s after its ask. The
+  GitHub tray put its values back, deleted its journal and its RunOnce value, its guard ended, and it exited 0. The
+  Store tray copied Automatic, found the GitHub build installed and held itself.
+- A 0.1.0 start while the Store tray ran exited 0 at once. A GitHub 1.0.0 start handed over: the Store tray's log begins
+  0.4 s after the open, and the GitHub tray exited 0 after 0.57 s, with no power write, no journal and no loop window.
+  The same with `--signin`, after the Store tray had run: exit 0 after 39 ms, and nothing was opened.
+- Never two loop windows in over 2,000 samples, about 110 ms apart (two gaps of about 0.4 s). Two tray processes at once
+  only inside a handover, for under 0.25 s.
+- With the screen locked, the Store tray showed neither its first-run notice nor "Two copies of Wakeshot".
+- `UninstallString` named an `Update.exe` that is there.
+
+Not tested: a real sign-in with both builds (both startup entries at once); ARM64; the notices after an unlock, and a
+click on "Two copies of Wakeshot", also as the older of two banners; a first Store start opened by a GitHub tray (a
+first start through the same `shell:AppsFolder` target did turn the startup task on, research "Store build end to end
+(2026-11-27)"); a quit slower than 0.1 s, so neither of the two waits; a Store app that does not open, so not the watch;
+an elevated GitHub tray; an update, not a Setup run, from 0.1.0 to 1.0.0. The handover's rules have unit tests (research
+"Two builds on one PC: the handover in the tray" and "Two builds on one PC: the sign-in start and the Store CLI").
 
 ## 5. Windows layer
 
@@ -971,15 +997,15 @@ Restore routine (`ownership::restore`, always called through `power::journal::re
 guard, restore mode, Velopack hooks and the CLI, always under `Local\Wakeshot.Journal`:
 
 1. Load `journal.json`. Missing: nothing to do. Any other read error: this run fails. No entries (a stop before the
-   clean-up): the clean-up of step 6. Corrupt (read in full, but it does not parse): move it to
-   `journal.json.corrupt`; the routine changes no value. In the tray the journal is then lost (`JournalCorrupt`): the
-   reset puts each key that holds a value Wakeshot writes back to Windows' default, with one notice ("A journal that
-   cannot be read", section 3). The guard, restore mode, the install and updated hooks and `wakeshot restore` only set
-   the file aside, and the tray's next start resets; the uninstall hook runs the reset itself, also for a file set aside
-   before it, since no tray starts after it (section 6); a `Restore` for Quit or the end of the session resets in the
-   same run (section 3). The log holds the old values (every settings write is logged with old and new values). An
-   apply that finds the file corrupt writes nothing and fails with `SafetyNet(JOURNAL_CORRUPT)`; the core then sends
-   one `Restore { plan: None }`, once per corrupt file and not per apply, so this step sets the file aside and
+   clean-up): the clean-up of step 6. Corrupt (read in full, but it does not parse): move it to `journal.json.corrupt`;
+   the routine changes no value. In the tray the journal is then lost (`JournalCorrupt`): the reset puts each key that
+   holds a value Wakeshot writes back to Windows' default, with one notice ("A journal that cannot be read", section 3).
+   Restore mode and `wakeshot restore` only set the file aside, the guard and the install and updated hooks leave it as
+   it is, and the tray's next start resets; the uninstall hook runs the reset itself, also for a file set aside before
+   it, since no tray starts after it (section 6); a `Restore` for Quit or the end of the session resets in the same run
+   (section 3). The log holds the old values (every settings write is logged with old and new values). An apply that
+   finds the file corrupt writes nothing and fails with `SafetyNet(JOURNAL_CORRUPT)`; the core then sends one
+   `Restore { plan: None }`, once per corrupt file and not per apply, so this step sets the file aside and
    `JournalCorrupt` reaches the user.
 2. Read the active plan id and the whole plan list: `PowerEnumerate` until it returns 259 (`ERROR_NO_MORE_ITEMS`, the
    end code on the test laptop). If the id read fails, or the list stops on any other code, this run fails before any
@@ -1039,11 +1065,12 @@ Guard:
   event left set never stops the next guard.
 - Opens the tray with exactly `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` (rights tested, research "Reading
   elevated Claude Code sessions"), checks the start time, waits on the handle and on its stop event. Tray gone with a
-  journal left that names this tray as its owner: run the restore routine (with the retries above), log, exit. A
-  journal that names another tray: exit. A corrupt journal names no one, so the guard leaves it; the RunOnce value is
-  still set, and the next sign-in's restore mode sets it aside (restore step 1). Stop event: exit. Tested with the
-  tray ended by pid during a hold on an active plan copy: the copy was back 63 to 87 ms after the end, the RunOnce
-  value gone, the guard's exit code 0 (research "End to end on real settings: holds, user changes, quit and the guard").
+  journal left that names this tray as its owner: run the restore routine (with the retries above), log, exit. A journal
+  that names another tray: exit. A corrupt journal names no one, so the guard leaves it; the RunOnce value is still set,
+  and the next sign-in's restore mode sets it aside (restore step 1; the Store build has no RunOnce value, so there its
+  next tray start does). Stop event: exit. Tested with the tray ended by pid during a hold on an active plan copy: the
+  copy was back 63 to 87 ms after the end, the RunOnce value gone, the guard's exit code 0 (research "End to end on real
+  settings: holds, user changes, quit and the guard").
 - No hang check (change it when a tray hang shows up in a test or a report).
 - Velopack kills the guard with the tray on update, uninstall and Setup.exe over an install; the hooks restore
   (section 6).
@@ -1057,16 +1084,19 @@ Guard:
   it: it waits and restores as always, clears no RunOnce value and starts no tray.
 - Store build: removal and a Store reset end the package's processes but not a process started with Explorer as its
   parent, so the guard lives on, and its power writes still work (seen with the real package; research "Store build end
-  to end (2026-11-27)"). Its log is in LocalState, which removal deletes, so a guard after removal logs into nothing.
-  Its restore clears no RunOnce value: the Store build sets none, and the real one may be a GitHub leftover's. The
-  give-up after 2 minutes of failed restores differs too. Before it starts a tray it reads
-  `GetPackagesByPackageFamily` for the family on its line twice, 5 s apart (`PACKAGE_RECHECK_MS`; a Store reset read 0
-  for about 0.4 s while the package stayed), and only when both say the package is gone it starts no tray, logs an
-  error, keeps the journal and exits. A read that fails counts as installed. Otherwise it asks Explorer to open the
-  package's app (`shell:AppsFolder\<family>!App`, as Start does), never the exe by its path, whose token would have no
-  package. Explorer gives no answer, so a start that opens nothing looks the same to the guard: it exits 1 and the
-  journal stays for the next tray start, as after a start that fails. Change it, to go on retrying
-  until a tray's window shows, when a log shows a give-up with no tray start after it. Store policy 10.2.7's "exits
+  to end (2026-11-27)"). Its log is in LocalState, which removal deletes: the log opens its file for each line and makes
+  no folder (`log.rs`), so the guard keeps nothing open there and its later lines are dropped. Its restore clears no
+  RunOnce value: the Store build sets none, and the real one may be a GitHub leftover's (shown by unit tests only). The
+  give-up after 2 minutes of failed restores differs too. Before it starts a tray it reads `GetPackagesByPackageFamily`
+  for the family on its line twice, 5 s apart (`PACKAGE_RECHECK_MS`; a Store reset read 0 for about 0.4 s while the
+  package stayed), and only when both say the package is gone it starts no tray, logs an error, keeps the journal and
+  exits. A read that fails counts as installed. Otherwise it asks Explorer to open the package's app
+  (`shell:AppsFolder\<family>!App`, as Start does), never the exe by its path, whose token would have no package.
+  Explorer gives no answer, so a start that opens nothing looks the same to the guard: it exits 1 and the journal stays
+  for the next tray start, as after a start that fails. Change it, to go on retrying until a tray's window shows, when a
+  log shows a give-up with no tray start after it. Both ends seen with the real package (same section): after a removal
+  no tray start, and the journal kept; after a reset, with another tray running, the opened one found it and exited, and
+  with none, a Medium tray with the package identity and no arguments came and restored. Store policy 10.2.7's "exits
   after its restore" holds: a guard already exits after its restore or its stop event.
 
 Logon restore: while anything is owned, `HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce` value `WakeshotRestore`
@@ -1092,8 +1122,12 @@ and writes, reads and removes nothing. A leftover journal is restored by the tra
 6) at its next start (the startup task at sign-in, while the user's switch for it is on), by the guard while it
 lives, or by a reinstall. Removal and a Store reset send every top-level window `WM_QUERYENDSESSION` with
 `ENDSESSION_CLOSEAPP`, then `WM_ENDSESSION` and `WM_CLOSE`, and end what is left after about 30 s (seen in a test
-package), so the tray runs its end-of-session restore (section 4, "Tray threads") and the guard follows. With the real
-Store package: not tested yet.
+package), so the tray runs its end-of-session restore (section 4, "Tray threads") and the guard follows. Seen with the
+real package (research "Store build end to end (2026-11-27)"): at a removal, and at a reset, during a hold the values
+were back 0.11 to 0.12 s after the call, the tray stopped its guard and exited 0, and the journal and its folder were
+gone; a frozen tray was ended by Windows after about 33 s, and the guard restored 0.03 to 0.12 s later; a journal that
+every restore failed on before a removal was restored by the tray of the next install. Not tested: the startup task's
+own start at a sign-in, a Store-signed package, build 26100.
 
 Gap left. In these cases nothing restores for a while, so the lid action stays Do nothing and battery sleep Never, and
 a closed laptop at the sign-in screen does not sleep (accepted; the README says so). Until the next sign-in:
@@ -1122,18 +1156,18 @@ is gone, hooks show no UI, and the uninstall removes the RunOnce value; the jour
 hook restores.
 
 Until the next tray start resets them to Windows' defaults: a journal file that reads but does not parse, met by the
-guard, restore mode, the install or updated hook or `wakeshot restore` (restore step 1). It is moved aside; the log
-holds the old values. The uninstall hook resets at once, since no tray starts after it. The reset covers the sleep
-route's 1-minute timeouts too, so a lost journal while they were in force ends at the defaults. A reset with a failed
-call, or one that did not get the journal mutex in 10 s, is not tried again in that run: its notice says to set the
-values by hand, `.corrupt` stays, and each later start resets what is left, with the notice, until one works. Meanwhile
-a GitHub tray does not hand over to the Store build, as with a restore that keeps failing. A reset that ran twice (a
-stop right before its mark) changes only what holds exactly a value Wakeshot writes by then: a user's own Do nothing,
-Never or 1 minute set in between goes to the default, as at any reset, with the notice. A `.corrupt` whose rename to
-`.seen` fails after its reset is deleted instead; when it cannot be deleted either, each start resets again, which finds
-nothing to set and so shows no notice (but for such a value of the user's own), and a GitHub tray stays until the file
-can go. One left by `wakeshot restore` while a tray ran is reported only at that tray's next start; the late reset is
-kept, since nothing else would ever take back the values that file named.
+guard, restore mode, the install or updated hook or `wakeshot restore` (restore step 1). The log holds the old values.
+The uninstall hook resets at once, since no tray starts after it. The reset covers the sleep route's 1-minute timeouts
+too, so a lost journal while they were in force ends at the defaults. A reset with a failed call, or one that did not
+get the journal mutex in 10 s, is not tried again in that run: its notice says to set the values by hand, `.corrupt`
+stays, and each later start resets what is left, with the notice, until one works. Meanwhile a GitHub tray does not hand
+over to the Store build, as with a restore that keeps failing. A reset that ran twice (a stop right before its mark)
+changes only what holds exactly a value Wakeshot writes by then: a user's own Do nothing, Never or 1 minute set in
+between goes to the default, as at any reset, with the notice. A `.corrupt` whose rename to `.seen` fails after its
+reset is deleted instead; when it cannot be deleted either, each start resets again, which finds nothing to set and so
+shows no notice (but for such a value of the user's own), and a GitHub tray stays until the file can go. One left by
+`wakeshot restore` while a tray ran is reported only at that tray's next start; the late reset is kept, since nothing
+else would ever take back the values that file named.
 
 The Store build's own gap list. With no RunOnce, the cases above that wait "until the next sign-in" wait until the
 tray next starts, which is the next sign-in while the startup task is on; restore mode's cases do not apply. Beyond
@@ -1144,9 +1178,11 @@ that:
 - A removal or a Store reset during a hold whose tray restore and guard restores both fail: the journal stays in
   `%USERPROFILE%\.wakeshot` (section 6) until a Store reinstall, whose tray restores it; the GitHub build never restores
   it, and a reset of its own leaves what it names (section 3). After a reset the next tray start restores it too. A
-  guard that gives up after a removal starts no tray.
+  guard that gives up after a removal starts no tray. Where a tray ran, Windows starts it again at that reinstall, or
+  right after the reset (section 4, "Tray startup" step 2), so neither waits for the user to open Wakeshot (seen).
 - An update: `defer` means an update never closes the app (section 6, "The Store build's package"). If anything does
-  close it, Windows starts it again with `--restarted` once it ran 60 s; that tray restores a leftover at start.
+  close it, Windows starts it again with `--restarted` (Learn: once it ran 60 s); that tray restores a leftover at
+  start.
 - A roaming profile could carry `%USERPROFILE%\.wakeshot` to another PC (not tested; the folder exists only while
   settings are overridden). Change it when a report shows it.
 
@@ -1229,7 +1265,8 @@ that:
   banner is up waits until that banner ends (`NIN_BALLOONTIMEOUT`, `NIN_BALLOONHIDE` or its click), or until it has
   counted as up for 60 s with no such message; a gone message within 500 ms of the show ends nothing (the doubled
   message above). The Store build's balloons are filed under the package's app id, with no key to write (seen in a
-  test package, whose header showed the exe's name; the real package's header and body: not tested yet). A notice
+  test package, whose header showed the exe's name). The real package's header is "Wakeshot" with the package's logo,
+  and the title and body are the notice's own (seen, research "Store build end to end (2026-11-27)"). A notice
   the shell refuses is tried once more after 1 s, at once if the icon was added during the call (a refusal seen right
   after a resume, research "Notice retry"); the notifier logs the retry and its outcome. Refused again (the icon is
   not added yet, as at a sign-in before the taskbar exists, or Explorer restarts), it is kept, in order and once
@@ -1254,26 +1291,26 @@ The Store build keeps its files apart from the GitHub build's (`store::DataDir`)
 | File | GitHub build | Store build | After a Store removal |
 |---|---|---|---|
 | `config.json`, `state.json`, `holds\`, `restore-request.json`, `logs\`, `agents\`, `agent-hooks.json`, `journal.json.corrupt.seen` | `%LocalAppData%\Wakeshot` | the package's LocalState, `%LocalAppData%\Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState` | deleted by Windows |
-| `journal.json`, `journal.json.corrupt` | `%LocalAppData%\Wakeshot` | `%USERPROFILE%\.wakeshot`, a hidden folder | there only if every restore failed; the folder goes when its last file goes |
+| `journal.json`, `journal.json.corrupt` | `%LocalAppData%\Wakeshot` | `%USERPROFILE%\.wakeshot`, a hidden folder | there only if every restore failed, or a damaged one's reset failed or did not run; the folder goes when its last file goes |
 | Run value, RunOnce value, Path entry, notice app id key | under HKCU | none: the startup task, the alias and the package's app id (section 6, "The Store build's package") | |
 
-Why: LocalState is a real folder that every process sees the same way (the tray, the guard, the CLI through the
-alias, a user's script, the editor Open log starts): in a test package an unpackaged Medium process made, renamed and
-deleted files there, and the app's `ReadDirectoryChangesW` saw each change (research "MSIX: children, named objects,
-LocalState and reset"). Windows deletes it at removal, so a normal removal leaves nothing (Store policy 10.2.7). The
-journal is the one file that must outlive the package: a guard that restores after removal, a Store reset (which
-empties LocalState) and a reinstall all need it, and a race with the removal's own deletion must never decide whether
-settings come back. A file a packaged app writes in the profile outside AppData is real and stayed through three
-resets and two removals (seen). The journal folder exists only while settings are overridden: the journal clean-up
-deletes it once it is empty, and each journal save hides it again. `.corrupt.seen`, the last copy of a corrupt
-journal's bytes once its reset ran, stays in LocalState, so the profile folder goes with its last journal file; a
-`.corrupt` whose reset did not run stays in the profile. LocalState's path comes from the documented layout, not from
-WinRT `ApplicationData` (equal in the test package; change it when a Windows build moves LocalState). Every file
-Wakeshot keeps open there (the log above all, which a guard may hold after removal) opens with delete sharing: a file
-held without it kept its LocalState folder after a removal (seen). Neither build writes or restores the other's journal;
-the reset of a lost one only reads it (section 3), under the `Local\Wakeshot.Journal` mutex, which serializes both
-builds. `--dry-run` uses `dry-run` under each folder; a debug build's `WAKESHOT_DATA_DIR` holds everything, the journal
-too.
+Why: LocalState is a real folder that every process sees the same way (the tray, the guard, the CLI through the alias, a
+user's script, the editor Open log starts): in a test package an unpackaged Medium process made, renamed and deleted
+files there, and the app's `ReadDirectoryChangesW` saw each change (research "MSIX: children, named objects, LocalState
+and reset"). Windows deletes it at removal, so a normal removal leaves nothing (Store policy 10.2.7). The journal is the
+one file that must outlive the package: a guard that restores after removal, a Store reset (which empties LocalState)
+and a reinstall all need it, and a race with the removal's own deletion must never decide whether settings come back. A
+file a packaged app writes in the profile outside AppData is real and stayed through three resets and two removals
+(seen). The journal folder exists only while settings are overridden: the journal clean-up deletes it once it is empty,
+and each journal save hides it again. `.corrupt.seen`, the last copy of a corrupt journal's bytes once its reset ran,
+stays in LocalState, so the profile folder goes with its last journal file; a `.corrupt` whose reset did not run stays
+in the profile. LocalState's path comes from the documented layout, not from WinRT `ApplicationData` (equal in the test
+package; change it when a Windows build moves LocalState). The guard, which a removal does not end, keeps no file open
+there (the log opens its file for each line, with delete sharing), and a removal deleted LocalState while the guard ran
+on (seen with the real package); a file held without delete sharing kept its LocalState folder after a removal (seen in
+a test package). Neither build writes or restores the other's journal; the reset of a lost one only reads it (section
+3), under the `Local\Wakeshot.Journal` mutex, which serializes both builds. `--dry-run` uses `dry-run` under each
+folder; a debug build's `WAKESHOT_DATA_DIR` holds everything, the journal too.
 
 Every file is UTF-8 JSON with `"version": 1`. A reader takes its own version and older ones. A file with a newer version
 is ignored and logged, and never written over (the tray's menu then changes Automatic for this run only, and `wakeshot
@@ -1382,9 +1419,11 @@ write that fails leaves the value as it was, with a warning. The user's switch i
 of its own under the same name, which keeps its bytes when the Run value's data changes (seen with a throwaway value;
 that the next sign-in then skips the entry: not tested, research "Two builds on one PC: the sign-in start and the
 Store CLI"). A tray exe before 1.0.0 refuses `--signin` and exits 2, so a downgrade that kept the new value would start
-no tray at sign-in; Setup.exe of an older version runs its own install hook, which writes the bare form again (not
-tested). Both then run the restore routine if a journal exists and its owner is dead. Uninstall
-removes the Run value, the RunOnce value, the Path entry, the notice app id key and then the agents' hook folders
+no tray at sign-in; Setup.exe of an older version runs its own install hook, which writes the bare form again (seen:
+0.1.0's Setup over 1.0.0, silent, with no version check and no question; 1.0.0's Setup over 0.1.0 writes `--signin`;
+research "Two builds on one PC: the handover live"). An update, not a Setup run, from a real 0.1.0: not tested.
+Both then run the restore routine if a journal exists and its owner is dead. Uninstall removes the Run value, the
+RunOnce value, the Path entry, the notice app id key and then the agents' hook folders
 (`HookEnv::remove_agent_hooks`, section 12) first (the files they name are being removed, so RunOnce goes even when the
 restore then fails), and right after the Run value its `Explorer\StartupApproved\Run\Wakeshot` value: Windows writes
 that one for the Settings > Apps > Startup switch, install and updated leave it, so an off switch outlasts `winget
@@ -1417,18 +1456,21 @@ Store keeps the fourth number). `Windows.Desktop` with `MinVersion` 10.0.26100.0
 app execution alias `wakeshot.exe`. The only capability is `runFullTrust`; the language is `en-us`; the logos come
 from `tray::art` (`docs/brand.md`).
 
-- Start at sign-in: Windows keeps no state for the startup task until the tray app's first start, which turns it on
-  with no toast, and it stayed on through updates (seen in a test package). Only the app that declares the task can
-  read it: from the `Cli` app the `StartupTask` calls failed with E_INVALIDARG, so code that reads or changes the task
-  runs in the tray, never in the CLI. The user's switch in Settings > Apps > Startup wins.
+- Start at sign-in: Windows keeps no state for the startup task until the tray app's first start, which turns it on, and
+  it stayed on through an update (seen with the real package; a `wakeshot` call through the alias before that start
+  turned nothing on). No toast came with it (seen in a test package). A start by the task at a sign-in: not tested. Only
+  the app that declares the task can read it: from the `Cli` app the `StartupTask` calls failed with E_INVALIDARG, so
+  code that reads or changes the task runs in the tray, never in the CLI. The user's switch in Settings > Apps > Startup
+  wins.
 - Updates: `<uap17:UpdateWhileInUse>defer</uap17:UpdateWhileInUse>` in `<Properties>`, which needs build 26100, hence
   the `MinVersion`. While the app ran, a plain and a forced `Add-AppxPackage` both failed with 0x80073D02, and the app
   got no message; only `-DeferRegistrationWhenPackagesAreInUse` applied the update, at the next start (seen in a test
-  package, research "MSIX: startup task, alias, deferred updates, restart, bundle and tray icon"). So an update waits
-  until Wakeshot next starts (sign-in, restart, or Quit and open), even when nothing holds, and never ends a hold.
-  Which path the Store itself takes: not tested. The Store sends no message for a deferred update, so the tray has no
-  update code; its log says "the Microsoft Store updates Wakeshot" at each start. Change it when users report old
-  versions: then an in-app restart to update while nothing holds.
+  package, research "MSIX: startup task, alias, deferred updates, restart, bundle and tray icon", and with the real
+  package, whose tray held on through all three and ran the new version at the start after Quit, research "Store build
+  end to end (2026-11-27)"). So an update waits until Wakeshot next starts (sign-in, restart, or Quit and open), even
+  when nothing holds, and never ends a hold. Which path the Store itself takes: not tested. The Store sends no message
+  for a deferred update, so the tray has no update code; its log says "the Microsoft Store updates Wakeshot" at each
+  start. Change it when users report old versions: then an in-app restart to update while nothing holds.
 
 ## 7. Sources
 
@@ -1603,7 +1645,7 @@ fallback. The one exception is `watch::read` (the watch thread's file reads, std
 | Active plan read fails at the start of an apply | nothing written; requests only for the episode, notice |
 | Plan read fails | nothing released; log; retried at the next read |
 | Restore fails | journal kept; the tray retries at a tick, at most once per 10 s, while the restore is still wanted and warns once; restore mode and the guard retry for 2 minutes while the journal's owner is still the dead process, then start the tray; the Velopack hooks retry every 2 s for up to 25 s (updated: 10 s) |
-| Journal corrupt | moved aside; the tray resets each key at a value Wakeshot writes to Windows' default, with one `JournalLost` notice (section 3, "A journal that cannot be read"); the guard, restore mode, the install and updated hooks and the CLI only move it aside, and each start of the tray resets until a reset worked; Quit, the end of the session and the uninstall hook reset themselves, with log lines only (section 3; section 5, "Gap left") |
+| Journal corrupt | moved aside; the tray resets each key at a value Wakeshot writes to Windows' default, with one `JournalLost` notice (section 3, "A journal that cannot be read"); restore mode and the CLI only move it aside, the guard and the install and updated hooks leave it, and each start of the tray resets until a reset worked; Quit, the end of the session and the uninstall hook reset themselves, with log lines only (section 3; section 5, "Gap left") |
 | Liveness Unknown | last state kept, retried on the next tick; no file deleted, no restore started |
 | Settings mutex held by another session | requests only; retried on each tick |
 | Hibernate not allowed, fails, or lid state unknown | notice, once per countdown; the hold's settings were already restored and the sleep route's 1-minute timeouts stay, so Windows sleeps the laptop once nothing holds it; while the lid stays closed, `Lock` with the chime at each input reading 5 minutes idle with the session unlocked and on the PC's screen, at most every 5 minutes, until the lid opens, unless the user's own lid action for the power source is Do nothing; a notice raised with the lid closed and the session unlocked is shown again with the closed-lid report |
@@ -1730,6 +1772,9 @@ named `real_e2e_*`.
 - `packaging/e2e-update.ps1`: the update path on a real install with a local feed (debug builds only,
   `WAKESHOT_UPDATE_FEED`) and checklist 14, on the active copy `Wakeshot int update`, 125 checks (research
   "Update end to end: a local feed, the wait for holds and Setup over a hold").
+- `packaging/store-e2e.ps1` (2026-11-27 and 2026-11-30): the Store build from a locally signed package, on the active
+  copy `Wakeshot test store-e2e`: holds, `wakeshot run`, a removal, a reset and an update during a hold, the guard's
+  give-up, 228 checks (research "Store build end to end (2026-11-27)").
 
 A real Wakeshot changes the same settings, so the dev tools look for one first (`store::RealPlaces`, `RealSign`). The
 harness `examples/power_check.rs` refuses every command that changes something while a tray runs, the Store package

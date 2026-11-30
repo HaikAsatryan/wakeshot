@@ -67,7 +67,7 @@ cargo test -p wakeshot-tray --no-default-features --features store --locked --ta
   hibernate and resume" and "Manual power checks: sleep, a closed lid, sign-out and RunOnce").
 - A user's own sleep (Start > Sleep) ends every request; after resume it is not honored until it is taken again
   (`docs/research.md`, "Windows power facts" and "Lid, sleep, hibernate and resume", "Resume").
-- The build is chosen at run time by package identity (`package::Flavor::detect()`), except Velopack. The Store build
-  keeps its data in its package's LocalState and its journal in `%USERPROFILE%\.wakeshot` (only while settings are
-  overridden), and writes no Run, RunOnce or Path entry. Both builds share the three mutexes, so one tray runs
-  (`docs/architecture.md` sections 2, 4 and 6).
+- The build is chosen at run time by package identity (`package::Flavor::detect()`), except Velopack and the guard,
+  which takes its build from its command line. The Store build keeps its data in its package's LocalState and its
+  journal in `%USERPROFILE%\.wakeshot` (only while settings are overridden), and writes no Run, RunOnce or Path entry.
+  Both builds share the three mutexes, so one tray runs (`docs/architecture.md` sections 2, 4 and 6).

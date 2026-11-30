@@ -67,22 +67,27 @@ run's artifacts across attempts; not tried on this repo yet).
 Once. The tenant and the app registration can be made any time; `STORE_SUBMIT` waits until the first submission is
 live, because Microsoft requires the first submission, with the age rating, in Partner Center, and the app "must
 already be published and live in Microsoft Store" before the CLI can update it (Learn, read 2026-11-21). Exact labels
-come from Learn pages read 2026-11-21; where a label was not seen, the step says so.
+come from Learn pages read 2026-11-21; where a label was not seen, the step says so. "Seen 2026-11-30" is what the repo
+owner saw in Partner Center that day.
 
 1. Open https://partner.microsoft.com/dashboard, select the gear icon (top right), then **Account settings**, then
    **Tenants**.
 2. Select **Create Microsoft Entra ID**. In the wizard, pick a free directory name (for example `wakeshot`, which
    gives `wakeshot.onmicrosoft.com`) and a global admin user name and password for the new directory. This is a new
-   account, not your Microsoft account; keep it in your password manager. Finish the wizard and wait for the
-   confirmation. It costs nothing (Learn).
+   account, not your Microsoft account; keep it in your password manager. The form also asks for a business name, an
+   address and a card; an individual can fill it in (seen 2026-11-30). Finish the wizard and wait for the confirmation.
+   It costs nothing (Learn); whether the card is charged was not seen. The new directory did not show in **Tenants** at
+   first (seen 2026-11-30).
 3. Go to **Account settings** > **User management** > the **Microsoft Entra applications** tab > **Add Microsoft Entra
    application** > **Create Microsoft Entra application**. Display name: `Wakeshot release`. Reply URL:
    `https://haikasatryan.github.io/wakeshot/`. **Next**. Role: **Manager**. **Create**. If Partner Center asks you to
    sign in to the new directory, use the account from step 2.
-4. Select the application's name. Copy the **Tenant ID** and the **Client ID**. Select **Add new key** and copy the
-   **Key** at once (it is shown only once); note its expiry date.
-5. Find the **Seller ID** under **Account settings** (Learn says the "Developer settings or Identifiers" page; not
-   seen by us).
+4. Select the application's name. Copy the **Tenant ID** and the **Client ID**. Select **Add new key**: it makes the key
+   at once (seen 2026-11-30). Copy the **Key** then (it is shown only once); note its expiry date.
+5. Find the **Seller ID**. Learn says the "Developer settings or Identifiers" page of **Account settings**, but
+   **Identifiers** shows only the Windows publisher ID and the phone publisher ID, not the Seller ID (seen 2026-11-30).
+   The owner found it after being sent to **Legal info**; the page that shows it was not seen by us, so its place is not
+   verified.
 6. In a terminal, set the four secrets; paste each value when asked:
 
    ```powershell
@@ -110,7 +115,7 @@ come from Learn pages read 2026-11-21; where a label was not seen, the step says
 | `STORE_TENANT_ID` | The Microsoft Entra tenant (directory) ID | The application's page in Partner Center (step 4), or **Overview** in the Entra admin center |
 | `STORE_CLIENT_ID` | The application (client) ID of `Wakeshot release` | The application's page (step 4) |
 | `STORE_CLIENT_SECRET` | The application's key | **Add new key** (step 4) or **New client secret** (step 7); shown once |
-| `STORE_SELLER_ID` | The Partner Center account's Seller ID | **Account settings** (step 5) |
+| `STORE_SELLER_ID` | The Partner Center account's Seller ID | Found by way of **Legal info**, not on **Identifiers** (step 5; the exact page is not verified) |
 
 Only the job's sign-in step reads the secrets, from the environment; no step prints them, and GitHub masks them in
 the log. To turn the automatic path off: `gh variable delete STORE_SUBMIT -R HaikAsatryan/wakeshot`.

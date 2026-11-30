@@ -559,15 +559,16 @@ The Store build is the same app: the same holds, menu, notices, sounds and `wake
 - **Removal** (Settings > Apps > Installed apps > Wakeshot > Uninstall): Windows asks Wakeshot to close first, and it
   puts your power settings back as it closes; if that fails, its guard does. Windows then deletes the app's folder.
   `%USERPROFILE%\.wakeshot` stays only if every restore failed, so a reinstall from the Store can still put your values
-  back.
+  back. If Wakeshot was running when you removed or reset it, Windows starts it again by itself: at the next install, or
+  right after the reset. That counts as its first start.
 
-**Both builds on one PC.** Only one Wakeshot runs, and it is the Store one. When it starts, it asks a running
-Wakeshot from GitHub to quit, which puts your settings back as it quits. Then a notice, "Two copies of Wakeshot",
-offers to remove the GitHub copy; Wakeshot asks before it does. On its first start the Store build copies your
-Automatic setting from the GitHub build. From version 1.0.0 on, a Wakeshot from GitHub that starts while the Store
-build is installed hands over to it and exits; at sign-in, once the Store build has run, it only exits, so the Store
-build's own switch in Settings > Apps > Startup decides. Keep awake does not carry over, and the tray icon starts
-unpinned again.
+**Both builds on one PC.** Only one Wakeshot runs, and it is the Store one. When it starts, it asks a running Wakeshot
+from GitHub to quit, which puts your settings back as it quits. Then a notice, "Two copies of Wakeshot", offers to
+remove the GitHub copy; Wakeshot asks before it does. On its first start (also the first one after a removal or a reset)
+the Store build copies your Automatic setting from the GitHub build. From version 1.0.0 on, a Wakeshot from GitHub that
+starts while the Store build is installed hands over to it and exits; at sign-in, once the Store build has run, it only
+exits, so the Store build's own switch in Settings > Apps > Startup decides. Keep awake does not carry over, and the
+tray icon starts unpinned again.
 
 </details>
 
@@ -599,21 +600,22 @@ that needs admin rights, which Wakeshot never asks for.
 - There is no sign-in restore entry, so after a crash your settings come back when Wakeshot next starts: at your next
   sign-in while start at sign-in is on, or only when you open Wakeshot while it is off.
 - You remove it during a hold, and both its own restore and its guard's fail: your saved values stay in
-  `%USERPROFILE%\.wakeshot` until you install it from the Store again. The GitHub build does not read them.
+  `%USERPROFILE%\.wakeshot` until you install it from the Store again. The GitHub build never puts them back. It reads
+  them only when it has to reset a lost record of its own, to leave those settings alone.
 - An update waits until Wakeshot next starts, also when nothing holds. If you never sign out, restart or quit it, you
   keep the old version.
 - With both builds installed, Start shows two entries named Wakeshot. And if the GitHub build's `wakeshot` command comes
   first on your `Path`, it reads the GitHub build's folder, so it says Wakeshot is not running while the Store one runs.
 
-**A lost record of your values goes to Windows defaults.** If Wakeshot cannot read the file with your saved values
-for 2 minutes of run time (a damaged file: at once), it sets the file aside. On the plan in use, each setting that
-holds exactly the value Wakeshot writes (lid Do nothing, battery sleep Never, and the 1-minute screen and sleep
-timeouts after a closed-lid work end) goes to Windows' default for that plan; any other value is yours and stays. A
-notice says what was reset, and the log has the old values. So if you had set Do nothing, Never or 1 minute
-yourself, set it again (Windows' default battery sleep was 3 minutes on our test laptop). An uninstall that finds a
-damaged file does the same reset, with no notice. During those 2 minutes a lid close gets no lock, and with nothing
-holding, a closed laptop that a crashed Wakeshot left at Do nothing may run unlocked for up to about 7 minutes before
-it sleeps.
+**A lost record of your values goes to Windows defaults.** If Wakeshot cannot read the file with your saved values for 2
+minutes of run time (a damaged file: at once), it sets the file aside. On the plan in use, each setting that holds
+exactly the value Wakeshot writes (lid Do nothing, battery sleep Never, and the 1-minute screen and sleep timeouts after
+a closed-lid work end) goes to Windows' default for that plan; any other value is yours and stays. A notice says what
+was reset, and the log has the old values. So if you had set Do nothing, Never or 1 minute yourself, set it again
+(Windows' default battery sleep was 3 minutes on our test laptop). Quit, a sign-out and an uninstall that find a damaged
+file do the same reset, with no notice. A reset that fails is tried again each time Wakeshot starts. During those 2
+minutes a lid close gets no lock, and with nothing holding, a closed laptop that a crashed Wakeshot left at Do nothing
+may run unlocked for up to about 7 minutes before it sleeps.
 
 **A failed restore brings Wakeshot back.** When the guard or the restore at sign-in cannot put your settings back for
 2 minutes, it starts Wakeshot, even with start at login off, so you see the warning and the retries go on. That
@@ -704,7 +706,7 @@ Uninstall Wakeshot like any app, from Settings > Apps. For the Microsoft Store b
    and the entry that gives its notices their name and icon, first;
 2. puts your power settings back if Wakeshot had changed them, trying for up to 25 seconds; if the file with your
    saved values is damaged, it sets each setting that holds exactly Wakeshot's value to Windows' default instead (see
-   [Limits](#limits));
+   [Limits](#limits)); what the Microsoft Store build has in force is left to it;
 3. deletes `%LocalAppData%\Wakeshot` whole, after a good restore or when there was nothing to restore;
 4. deletes the app folder, the Start menu shortcut and the app's entry in the Apps list.
 
@@ -713,7 +715,8 @@ What stays:
 - After a restore that failed: `journal.json` and `logs\` in `%LocalAppData%\Wakeshot`, so a reinstall can still put
   your values back; the log holds them if you prefer to set them by hand. Until then the lid action stays Do nothing
   and battery sleep Never (see [Limits](#limits)).
-- After a damaged file was reset: `logs\` in `%LocalAppData%\Wakeshot`, since the log holds your old values.
+- After a damaged file was reset: `logs\` in `%LocalAppData%\Wakeshot`, since the log holds your old values. If that
+  reset failed, the damaged file too (`journal.json.corrupt`), so a reinstalled Wakeshot tries again when it starts.
 - The installer's own logs: `%LocalAppData%\velopack\velopack.log` and
   `%LocalAppData%\velopack\velopack_HaikAsatryan.Wakeshot.log`. Delete them by hand if you like.
 - Windows' own record of the tray icons it has seen, `HKCU\Control Panel\NotifyIconSettings\<id>`, and of the apps

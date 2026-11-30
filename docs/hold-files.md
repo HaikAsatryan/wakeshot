@@ -13,11 +13,11 @@ Each build of Wakeshot has its own `holds` folder:
 | From GitHub (the Setup, winget) | `%LocalAppData%\Wakeshot\holds\`, for example `C:\Users\<you>\AppData\Local\Wakeshot\holds\` |
 | From the Microsoft Store | `%LocalAppData%\Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState\holds\`, in the app's own package folder |
 
-Use the Store folder when the Store build is installed, else the GitHub one. When both are installed, the Store
-build's Wakeshot is the one that runs, so its folder is the right one then too. A script can ask Windows:
-`Get-AppxPackage -Name Haik.Wakeshot` returns the package when the Store build is installed for you, and nothing
-when it is not. The examples below do that. Create the folder if it does not exist. `wakeshot run` finds the right
-folder by itself.
+Use the Store folder when the Store build is installed, else the GitHub one. When both are installed, the Store build's
+Wakeshot is the one that runs once it has been opened, so its folder is the right one then too. A script can ask
+Windows: `Get-AppxPackage -Name Haik.Wakeshot` returns the package when the Store build is installed for you, and
+nothing when it is not. The examples below do that. Create the folder if it does not exist. `wakeshot run` finds the
+right folder by itself.
 
 One file per hold. The name must end in `.json`; Wakeshot never reads a file with any other name. Two names are
 Wakeshot's own:

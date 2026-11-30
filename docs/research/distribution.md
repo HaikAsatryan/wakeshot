@@ -524,11 +524,13 @@ Add-AppxPackage -Path WakeshotMsixTest_1.0.1.0.msix                             
 Add-AppxPackage -Path WakeshotMsixTest_1.0.1.0.msix -ForceApplicationShutdown               # closes the app
 Add-AppxPackage -Path WakeshotMsixTest_1.0.1.0.msix -DeferRegistrationWhenPackagesAreInUse  # waits for next launch
 
-# Cleanup: the certificate out of both stores by thumbprint, with its private key. -DeleteKey works only with -Path:
+# Cleanup: the certificate out of its stores by thumbprint, with its private key. -DeleteKey works only with -Path:
 # piped from Get-ChildItem it fails in PowerShell 7 and 5.1 and leaves the certificate (docs/research.md, "MSIX
-# package logos, listing images and the pack script").
+# package logos, listing images and the pack script"). New-SelfSignedCertificate also puts a copy without the key in
+# CurrentUser\CA, which stays when the one in My goes (docs/research.md, "Two builds on one PC: the handover live").
 Get-ChildItem Cert:\LocalMachine\TrustedPeople | Where-Object Thumbprint -eq $thumb | Remove-Item
 Remove-Item -Path "Cert:\CurrentUser\My\$thumb" -DeleteKey
+Remove-Item -LiteralPath "Cert:\CurrentUser\CA\$thumb"   # seen 2026-11-30, not in the runs of this section
 ```
 
 - The package family name came out as `WakeshotMsixTest_ct5hw8sg3sqqm`; the suffix is a hash of the Publisher.

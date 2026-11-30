@@ -567,7 +567,7 @@ def main(argv):
         print(f"note: {u} is not linked from any page")
     for e in errors:
         print(f"error: {e}")
-    print(f"{len(errors)} errors, {len(waits)} spots wait for other cards")
+    print(f"{len(errors)} errors, {len(waits)} spots still wait")
     return 1 if errors else 0
 
 

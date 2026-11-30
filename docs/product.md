@@ -209,6 +209,8 @@ rules below do not settle follows this rule.
    holds exactly the value Wakeshot writes (lid Do nothing, battery sleep Never, and the 1-minute screen and sleep
    timeouts of the work end rule) goes to Windows' default for that plan; any other value is the user's and stays.
    The uninstall hook runs the same reset on a damaged journal, since no tray starts after it (log only, no notice).
+   Quit and the end of the session run it with their restore: log only too, since Wakeshot ends there (a session end
+   that Windows cancels can still show the notice).
    For battery sleep that default is 180 seconds on the test laptop (`research.md`, "Windows defaults of the three
    keys"), so a user whose own value was Never gets 3 minutes. The log gets each old and new value, the bad file is
    set aside, and one notice says what was reset and that a user who had their own values should set them again.
@@ -308,9 +310,9 @@ after a closed-lid work end). The README says so.
   Velopack updater: the Store updates it, and an update waits until Wakeshot next starts (sign-in, restart, or Quit
   and open), even when nothing holds, so it never ends a hold (plan signed off by Haik, 2026-11-21). It needs Windows
   11 24H2 (build 26100) or later, the first version where an update can wait like that; older Windows 11 keeps the
-  GitHub build (Haik, 2026-11-21, who left the cut-off to the orchestrator: below 24H2 a Store update could close
-  Wakeshot during a hold). No RunOnce backup: the tray restores when it starts at sign-in. Once the package is
-  removed, the guard exits after its restore.
+  GitHub build (Haik, 2026-11-21, who delegated the cut-off: below 24H2 a Store update could close Wakeshot during a
+  hold). No RunOnce backup: the tray restores when it starts at sign-in. Once the package is removed, the guard exits
+  after its restore.
 - The install paths know about each other (Haik, 2026-11-21): once the Store build is out, the install command
   installs it through winget's `msstore` source and falls back to the GitHub Setup. The two builds see each other at
   start, only one tray runs, and the Store build offers to remove the GitHub build. winget lists two packages

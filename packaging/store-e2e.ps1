@@ -57,8 +57,9 @@ The steps:
 
 The end, whatever stops the run: Quit or end every process of the package, remove the package at Medium, put back the
 active plan and its values if they differ, delete the copy, delete the probe's value and folders, remove the
-certificate from both stores by thumbprint, then compare every value with BEFORE. Windows' own records of the package
-(its notification settings key and its notify icon entry) are not ours and stay.
+certificate from its stores by thumbprint (TrustedPeople, My, and the copy without the key that
+New-SelfSignedCertificate puts in Cert:\CurrentUser\CA), then compare every value with BEFORE. Windows' own records of
+the package (its notification settings key and its notify icon entry) are not ours and stay.
 
 It refuses (exit 2, nothing changed) unless it runs elevated, and while a wakeshot-tray.exe runs, a known keep-awake
 app runs, a Haik.Wakeshot package is installed, a GitHub or Store journal exists, the active plan is a copy from a cut
@@ -1732,6 +1733,10 @@ static class Probe {
             Get-ChildItem Cert:\LocalMachine\TrustedPeople | Where-Object { $_.Thumbprint -eq $Thumbprint -and $_.Subject -ceq $Subject } | Remove-Item
             $mine = Get-Item -LiteralPath "Cert:\CurrentUser\My\$Thumbprint" -ErrorAction SilentlyContinue
             if ($mine -and $mine.Subject -ceq $Subject) { Remove-Item -Path "Cert:\CurrentUser\My\$Thumbprint" -DeleteKey }
+            # New-SelfSignedCertificate also puts a copy without the key in CurrentUser\CA, and the removal above leaves it
+            # there (research.md, "Two builds on one PC: the handover live").
+            $noKey = Get-Item -LiteralPath "Cert:\CurrentUser\CA\$Thumbprint" -ErrorAction SilentlyContinue
+            if ($noKey -and $noKey.Subject -ceq $Subject) { Remove-Item -LiteralPath "Cert:\CurrentUser\CA\$Thumbprint" }
         },
         {
             $null = [StoreE2e.Native]::KeepSystemOn($false)
@@ -1752,7 +1757,9 @@ static class Probe {
         Test-Check "end: no '$CopyName' plan left, plan list equals BEFORE" (($plans -join '; ') -ceq ($Before.Plans -join '; ')) "now: $($plans -join '; ')"
         Test-Check "end: no $Name package for any user" (@(Get-AppxPackage -AllUsers -Name $Name).Count -eq 0) "$(Get-AppxPackage -AllUsers -Name $Name | ForEach-Object PackageFullName)"
         $certs = @(Get-ChildItem Cert:\LocalMachine\TrustedPeople, Cert:\CurrentUser\My | Where-Object { $_.Thumbprint -eq $Thumbprint -or $_.Subject -ceq $Subject })
-        Test-Check 'end: no test certificate in either store' ($certs.Count -eq 0) "$(($certs | ForEach-Object { "$($_.PSParentPath) $($_.Thumbprint)" }) -join '; ')"
+        # There only this run's counts: a copy an earlier run left has no key, and this run does not remove it.
+        $certs += @(Get-ChildItem Cert:\CurrentUser\CA | Where-Object Thumbprint -eq $Thumbprint)
+        Test-Check 'end: no test certificate in the three stores' ($certs.Count -eq 0) "$(($certs | ForEach-Object { "$($_.PSParentPath) $($_.Thumbprint)" }) -join '; ')"
         Test-Check "end: no $JournalDir" (-not (Test-Path -LiteralPath $JournalDir)) 'it exists'
         Test-Check "end: no $PackageData" (-not (Test-Path -LiteralPath $PackageData)) 'it exists'
         Test-Check 'end: RunOnce key equals BEFORE' ((Get-KeyText $RunOnceSub) -ceq $Before.RunOnce) 'it changed'

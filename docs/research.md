@@ -4334,7 +4334,10 @@ the live run is left to the handover end-to-end test.
   asks (`QUIT_WAIT_MS`), then on, up to 120 s from the ask, unless a window of another process shows a new tray took
   the mutex (`LEAVING_WAIT_MS`); it looks for a holder's window every 250 ms for up to 120 s, not 10 s. A GitHub tray
   that yields watches up to 30 s for the Store tray, then runs itself (`STORE_START_WAIT_MS`). The notice's click asks
-  Yes or No first. Read in `handover.rs` on 2026-11-27; the real timings are still not verified.
+  Yes or No first. Read in `handover.rs` on 2026-11-27.
+- **Later (live, 2026-11-30):** the open by a GitHub tray, and a quit that took 0.09 to 0.10 s from the ask to the
+  mutex, are seen ("Two builds on one PC: the handover live"); a slower quit and the elevated GitHub tray are still not
+  verified.
 
 ### Two builds on one PC: the sign-in start and the Store CLI (2026-11-23)
 
@@ -4353,10 +4356,11 @@ Checked 2026-11-23 on the test laptop (build 26300).
   So `LocalState\state.json` is the GitHub tray's sign that the Store tray ran. **Verified** (code read 2026-11-23).
   That an install already makes `%LOCALAPPDATA%\Packages\<family>\LocalState` before the first launch: **not
   verified**; the code does not rely on the folder.
-- **Not verified:** that a start through `explorer.exe shell:AppsFolder\<family>!App` turns the startup task on (also
-  open under "The install command's Store path"). The GitHub tray's quiet exit at sign-in relies on it for a user whose
-  only Store start was the GitHub tray's open. The handover end-to-end test can check it: after that first open, sign
-  out and in, and see the Store tray start by its task.
+- **Not verified** then: that a start through `explorer.exe shell:AppsFolder\<family>!App` turns the startup task on
+  (also open under "The install command's Store path"). The GitHub tray's quiet exit at sign-in relies on it for a user
+  whose only Store start was the GitHub tray's open. Seen since: the first such start, from a script, set the task's
+  `State` to 2 ("Store build end to end", "Startup task"). That the task then starts the tray at a sign-in is still
+  **not verified**.
 - **The updated hook sees a 0.1.0 Run value as the old form.** Velopack runs `--veloapp-updated` from the new exe after
   the swap of `current` ("Velopack checks for Wakeshot", item 4), and 0.1.0's install hook wrote
   the quoted `current\wakeshot-tray.exe` alone, so the hook's own exe path matches it and the value gets ` --signin`.
@@ -4582,7 +4586,8 @@ release.
   loads nothing from other sites, so it shows a plain "Get it from Microsoft Store" link instead.
 - **Not verified:** that `Get-Process` shows the `WindowsApps` path of a packaged full-trust process to an unpackaged
   Medium shell (the script's "it runs" check for the Store build relies on it), and that a start through `explorer.exe
-  shell:AppsFolder\<family>!App` counts as the first launch that turns on the startup task.
+  shell:AppsFolder\<family>!App` counts as the first launch that turns on the startup task (seen since: "Store build end
+  to end", "Startup task").
 
 ### MSIX package logos, listing images and the pack script (2026-11-22)
 
@@ -4681,6 +4686,11 @@ behavior comes from its source.
   poll` waits while it is `CommitStarted` and returns -1 on `CommitFailed`. The default log level is Critical, so
   logger lines, the upload URL among them, print only with `--verbose`. **Verified** (source and Learn); not run.
   The `store` job uses this flow, tested only against a fake `msstore`.
+- **Partner Center as the repo owner saw it (told by the owner on 2026-11-30; the Identifiers page from the owner's screenshot).** The form that
+  makes the Entra directory asks for a business name, an address and a card, and an individual can fill it in; whether
+  the card is charged was not seen. The new directory did not show in **Tenants** at first. **Add new key** makes the key
+  at once. **Identifiers** shows the Windows publisher ID and the phone publisher ID only, not the Seller ID. The owner
+  found the Seller ID after being sent to **Legal info**; the page that showed it: **not verified**.
 - **CI.** `CI=true` (GitHub sets it) or `TF_BUILD=true` makes the CLI skip every browser launch and its "Press Enter"
   prompt. `msstore reconfigure` asks nothing when the tenant, seller and client IDs and a secret are all given.
   **Verified** (source).
@@ -4789,8 +4799,9 @@ battery sleep on the copy was 180 that day, not 18000).
   does), but a first run logged `notice shown: FirstRun`: the core notifies FirstRun while it handles `Started`,
   before the `Session(Locked)` event that comes next (`core.rs`, `tray_mode.rs` `first_events`). **Seen**, the
   reason by code reading. Since 2026-11-30 the lock is fed before `Started`, so FirstRun waits too. That
-  was **not seen** live: the screen was not locked in that run, and FirstRun and OtherCopy both showed at once, in the
-  trays Windows started after a reinstall and after a reset.
+  was **not seen** in this script's run: the screen was not locked, and FirstRun and OtherCopy both showed at once, in
+  the trays Windows started after a reinstall and after a reset. It was seen later that day ("Two builds on one PC: the
+  handover live", "Notices on a locked screen").
 - **Startup task.** No `...\AppModel\SystemAppData\Haik.Wakeshot_ys8fx5e73rvh0\WakeshotStartup` key after the
   install, nor after a `wakeshot` call through the alias; `State` 2 after the first start from `shell:AppsFolder`;
   still 2 after the update to 1.0.1.0. Not tested: a start by the task at sign-in, so whether it passes arguments.
@@ -4893,9 +4904,9 @@ battery sleep on the copy was 180 that day, not 18000).
 - Nothing of the damaged-journal code showed in any saved log of 2026-11-30 (no line with damaged, corrupt or lost; the
   log of step 6 and of 6b up to the removal went with the package). The warnings in the logs are the held lock's, the
   two `wakeshot run` refusals that were asked for, and a Copilot session check. **Seen.**
-- Not tested here: FirstRun held on a locked screen; that a Store guard's restore leaves a GitHub
-  `RunOnce\WakeshotRestore` value alone (no such value was there in any run); a sign-in start by the startup task; the
-  Store's own update path; a Store-signed package; build 26100.
+- Not tested here: FirstRun held on a locked screen (seen in the handover's run); that a Store guard's restore leaves a
+  GitHub `RunOnce\WakeshotRestore` value alone (no such value was there in any run); a sign-in start by the startup task;
+  the Store's own update path; a Store-signed package; build 26100.
 
 ### The Store guard's identity, read from inside and from outside (2026-11-30)
 
@@ -4929,7 +4940,8 @@ way (its source read on 2026-11-27).
   noted there. Either way the code must not ask: since 2026-11-30 the guard follows the build its tray names on the
   command line (`recovery::GuardBuild`).
 - **Not tested:** the same from a Medium packaged parent (the real tray is one; its guard gave the same outside reads),
-  the new give-up start through `shell:AppsFolder` from a real guard, another Windows build.
+  another Windows build. The give-up start through `shell:AppsFolder` from a real guard is seen since ("Store build end
+  to end", "Give-up after a reset", 2026-11-30).
 
 ### Velopack checks for Wakeshot
 

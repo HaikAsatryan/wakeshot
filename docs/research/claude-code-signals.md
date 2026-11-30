@@ -578,6 +578,6 @@ supersedes the 2026-11-07 one where they differ.
 - **A new tail reads the whole transcript**: when the resumed process listed the same `sessionId` after the old
   file was gone, the watch thread fed the transcript from byte 0 (706091 bytes, the exact sum of all earlier feeds),
   and the open task count stayed right (the step 3 shell was closed). **Verified (live)**.
-- **The installed tray held the whole time anyway**: an orchestrator CLI session was working, so `wakeshot-tray.exe`
+- **The installed tray held the whole time anyway**: another Claude Code session was working, so `wakeshot-tray.exe`
   stayed under SYSTEM; only the per-session tray lines show this session's holds. A clean test of the PC sleeping
   after a Desktop turn needs no other agent working. Not run.
