@@ -447,7 +447,13 @@ S-state by the System log, and name a gap by its start.
   sleep a laptop whose lid is already closed. It ran for 263 s after the 506, until the lid opened at 455 s idle,
   below the 600 s sleep timeout; the spike's "no standby" RESULT means only "no gap". So after a release, a closed
   laptop most likely stays awake until the user's sleep timeout (inferred from H; the test laptop's AC value was 3 h
-  then; not tested with the lid closed).
+  then; not tested with the lid closed). Seen in daily use on battery, lid open, 2026-11-27 to 11-28 (Wakeshot 0.1.0):
+  with no hold (the Wakeshot log shows the last one ending at 22:55:57 and the settings put back), the screen went off
+  at 23:59 at 44.6% and the laptop stayed fully on until Windows' battery pre-critical step at 04:09 (3.5%), under a
+  battery sleep timeout of 18000 s. `powercfg /sleepstudy` for that session: idle source "Sleep Timeout", 17837 s left
+  at screen off, "No CS Phase" 99% of the time, 7.9 W on average, none of it split by app (what drew it was not
+  found). The same happened on 2026-11-27 from 13:27 to 17:15 (41% to 3.5%). So a long battery sleep timeout costs
+  full power with the screen off.
 - **SetSuspendState.** `(FALSE)` (sleep) and `(TRUE)` (hibernate), Medium token, lid open, AC: both hibernated.
   Kernel-Power 187 SystemAction 2 and 3, then 42 and 107 with TargetState and EffectiveState 5 (S4);
   Power-Troubleshooter 1 HiberWriteDuration 7950 and 8156 ms (about 1.3 M pages), BiosInitDuration 8584 and 8566 ms,
