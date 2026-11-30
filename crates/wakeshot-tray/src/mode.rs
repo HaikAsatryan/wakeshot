@@ -21,7 +21,7 @@ pub fn parse(args: &[OsString]) -> Option<Mode> {
     let first = args.first().map(|a| a.to_str());
     match first {
         None => Some(Mode::Tray(Start::Other)),
-        // `guard::run` parses the rest (pid, start time, stop event).
+        // `guard::run` parses the rest (pid, start time, stop event, folders, build).
         Some(Some("--guard")) => Some(Mode::Guard),
         Some(Some("--restore")) if args.len() == 1 => Some(Mode::Restore),
         // Windows starts the Store build with it after closing it for an update (`package::register_restart`). Both
@@ -77,6 +77,28 @@ mod tests {
         );
         assert_eq!(parse(&args(&["--restarted", "x"])), None);
         assert_eq!(parse(&args(&["--restarted", "--dry-run"])), None);
+    }
+
+    /// `guard::run` waits on a real tray and restores real plans, so its text is checked: everything in it that depends
+    /// on the build takes the one on the guard's line, and nothing asks this process's own identity. `main` reaches
+    /// nothing else before it in the Store flavor.
+    #[test]
+    fn guard_mode_takes_the_build_from_its_line() {
+        let guard = include_str!("guard.rs");
+        for wired in [
+            "recovery::guard_data_dir(args)",
+            "Win32Recovery::for_build(args.build.clone())",
+            "FileNet::restore_only(dir, args.build.auto_start(), log.clone())",
+        ] {
+            assert_eq!(guard.matches(wired).count(), 1, "{wired}");
+        }
+        for own in ["Flavor", "detect", "AutoStart", "::real()", "::own()"] {
+            let reads = guard.matches(own).count();
+            // `Names::real`: the mutex names, the same in both builds.
+            let allowed = guard.matches("Names::real()").count();
+            let want = if own == "::real()" { allowed } else { 0 };
+            assert_eq!(reads, want, "{own}");
+        }
     }
 
     /// `main` has no test of its own, so its text is checked: the start the parse gave reaches `tray_mode::run` in

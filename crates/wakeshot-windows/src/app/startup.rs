@@ -475,7 +475,7 @@ pub fn started(
     }
 }
 
-/// Whether to post `Session(SessionChange::Locked)` right after `Started`: the only way the core learns of a lock that
+/// Whether to post `Session(SessionChange::Locked)` right before `Started`: the only way the core learns of a lock that
 /// began before the tray. Read it after `session::register`, so a lock that comes between the two is still seen: at
 /// worst twice, which leaves the core locked as before.
 pub fn locked_at_start(log: &dyn Log) -> bool {

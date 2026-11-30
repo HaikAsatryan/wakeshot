@@ -14,6 +14,7 @@ use crate::command::{
     ApplyError, Command, CountdownReason, Failure, HibernateEnd, HibernateSkip, Outcome, RestoreWhy,
 };
 use crate::event::{Event, SessionChange};
+use crate::files::Config;
 use crate::policy::ending::{FALLBACK_MS, IDLE_MS};
 use crate::policy::lid::SOURCE_SETTLE_MS;
 use crate::process::{Alive, FileTime};
@@ -4162,8 +4163,8 @@ fn notices_raised_off_the_console_go_out_when_it_comes_back() {
 #[test]
 fn a_tray_started_while_locked_holds_the_updated_notice_until_unlock() {
     let mut sim = Sim::new();
-    sim.start();
     sim.send(session(SessionChange::Locked));
+    sim.start();
     let mut out = sim.send(Event::Updated {
         version: "1.1.0".to_owned(),
     });
@@ -4178,6 +4179,49 @@ fn a_tray_started_while_locked_holds_the_updated_notice_until_unlock() {
         "{}",
         sim.trace()
     );
+}
+
+/// The lock of a tray that starts while locked comes before `Started`, so the notice `Started` itself raises waits
+/// too. The config is written at once, so the next start is no first run.
+#[test]
+fn a_first_run_while_locked_holds_its_notice_until_unlock() {
+    let first_run = || {
+        Start {
+            first_run: true,
+            ..Start::default()
+        }
+        .into_event()
+    };
+    let mut sim = Sim::new();
+    let out = sim.send(session(SessionChange::Locked));
+    assert!(out.is_empty(), "nothing runs before the start: {out:?}");
+    let mut out = sim.send(first_run());
+    assert!(
+        out.contains(&Command::WriteConfig(Config::default())),
+        "{}",
+        sim.trace()
+    );
+    out.extend(sim.run(MINUTE));
+    assert!(notices(&out).is_empty(), "{}", sim.trace());
+    let out = sim.send(session(SessionChange::Unlocked));
+    assert_eq!(notices(&out), [&Notice::FirstRun], "{}", sim.trace());
+    sim.send(session(SessionChange::Locked));
+    let out = sim.send(session(SessionChange::Unlocked));
+    assert!(notices(&out).is_empty(), "once: {}", sim.trace());
+
+    // Unlocked, or a session change the core does not take before the start: at once.
+    for early in [
+        None,
+        Some(SessionChange::Unlocked),
+        Some(SessionChange::ConsoleLeft),
+    ] {
+        let mut sim = Sim::new();
+        if let Some(change) = early {
+            assert!(sim.send(session(change)).is_empty());
+        }
+        let out = sim.send(first_run());
+        assert_eq!(notices(&out), [&Notice::FirstRun], "{}", sim.trace());
+    }
 }
 
 #[test]

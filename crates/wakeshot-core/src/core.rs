@@ -19,7 +19,7 @@ mod view;
 use std::collections::BTreeSet;
 
 use crate::command::{Command, Failure, FileKind, HibernateEnd, Outcome, RestoreWhy};
-use crate::event::Event;
+use crate::event::{Event, SessionChange};
 use crate::files::{Config, HoldFile};
 use crate::holds::file::{format_expires, parse_expires};
 use crate::holds::{HoldId, HoldKind};
@@ -48,7 +48,15 @@ impl Core {
 
     pub fn handle(&mut self, now: Now, event: Event) -> Vec<Command> {
         let mut out = Vec::new();
-        if self.state.quit || (!self.state.started && !matches!(event, Event::Started { .. })) {
+        if self.state.quit {
+            return out;
+        }
+        if !self.state.started && !matches!(event, Event::Started { .. }) {
+            // Only a lock that began before the tray comes first, so the notices `Started` raises wait for the unlock
+            // too. The rest of `take_locked` has nothing to act on yet.
+            if event == Event::Session(SessionChange::Locked) {
+                self.state.session_locked = true;
+            }
             return out;
         }
         // A hibernate that resumed is a resume too: the requests need taking again (decision 16).

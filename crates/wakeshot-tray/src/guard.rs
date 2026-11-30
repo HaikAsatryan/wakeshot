@@ -9,9 +9,9 @@ use wakeshot_windows::power::journal::FileNet;
 use wakeshot_windows::power::plan::Win32Power;
 use wakeshot_windows::process::SystemLiveness;
 use wakeshot_windows::recovery::{self, GuardArgs, RecoveryDeps, Win32Recovery};
-use wakeshot_windows::store::{AutoStart, Names};
+use wakeshot_windows::store::Names;
 
-/// `args`: what follows `--guard` (the tray's pid, start time and the stop event, then the tray's folders).
+/// `args`: what follows `--guard` (the tray's pid, start time and the stop event, the tray's folders, its build).
 pub fn run(args: &[OsString]) -> ExitCode {
     // The tray's folders, never this process's own identity, decide where the journal is.
     let Ok(dir) = recovery::guard_data_dir(args) else {
@@ -27,11 +27,12 @@ pub fn run(args: &[OsString]) -> ExitCode {
         }
     };
     let names = Names::real();
-    let os = Win32Recovery::this_exe();
+    // The tray's build too, for every rule that depends on it: nothing below reads this process's identity.
+    let os = Win32Recovery::for_build(args.build.clone());
     let mut deps = RecoveryDeps {
         plans: Win32Power::new(log.clone()),
-        // The real RunOnce value: the restore's clean-up only ever clears it.
-        net: FileNet::restore_only(dir, AutoStart::real(), log.clone()),
+        // The GitHub build's real RunOnce value: the restore's clean-up only ever clears it. None in the Store build.
+        net: FileNet::restore_only(dir, args.build.auto_start(), log.clone()),
         names: &names,
         log: &*log,
         liveness: &SystemLiveness,

@@ -1,6 +1,6 @@
 //! Which build runs, from the process's package identity: the Store build has one, the GitHub build has none. Also
-//! whether a package family is installed, another process's family, the Store build's LocalState folder and its
-//! restart registration (architecture section 2, "Two builds").
+//! whether a package family is installed, another process's family, the Store build's LocalState folder, its start
+//! through Explorer and its restart registration (architecture section 2, "Two builds").
 //!
 //! The paths and rules follow the identity the process really has, so this crate needs no cargo feature per build,
 //! and tests pass a `Flavor` value to try both.
@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::Packaging::Appx::{
     GetCurrentPackageFamilyName, GetCurrentPackageFullName, GetPackageFamilyName,
-    GetPackagesByPackageFamily,
+    GetPackagesByPackageFamily, PackageFamilyNameFromFullName,
 };
 use windows::Win32::System::Recovery::{
     RESTART_NO_CRASH, RESTART_NO_HANG, RESTART_NO_REBOOT, RegisterApplicationRestart,
@@ -57,6 +57,49 @@ impl Flavor {
     pub fn is_store(&self) -> bool {
         matches!(self, Self::Store { .. })
     }
+
+    /// The flavor as one command line argument, for a process that must follow its caller's build rather than its own
+    /// identity (the guard); [`Flavor::from_arg`] takes it back.
+    pub fn to_arg(&self) -> String {
+        match self {
+            Self::Github => GITHUB_ARG.to_owned(),
+            Self::Store { full_name, .. } => format!("{STORE_ARG}{full_name}"),
+        }
+    }
+
+    /// `None`: not `github`, and not `store:` with a package full name Windows takes.
+    pub fn from_arg(arg: &str) -> Option<Self> {
+        if arg == GITHUB_ARG {
+            return Some(Self::Github);
+        }
+        let full_name = arg.strip_prefix(STORE_ARG)?;
+        let family = family_of_full_name(full_name).ok()?;
+        Some(Self::Store {
+            family,
+            full_name: full_name.to_owned(),
+        })
+    }
+}
+
+/// [`Flavor::to_arg`]'s text for the GitHub build.
+const GITHUB_ARG: &str = "github";
+
+/// [`Flavor::to_arg`]'s text for the Store build starts with this; the package full name follows.
+const STORE_ARG: &str = "store:";
+
+/// The family in a package full name (`PackageFamilyNameFromFullName`, which also checks the name's form).
+fn family_of_full_name(full_name: &str) -> Result<String, WinError> {
+    const CALL: &str = "PackageFamilyNameFromFullName";
+    // The call would read a name with a NUL in it as a shorter one.
+    if full_name.contains('\0') {
+        return Err(win32(CALL, ERROR_INVALID_DATA));
+    }
+    let name = HSTRING::from(full_name);
+    let family = read_name(CALL, |len, buf| {
+        // SAFETY: the name is a live, NUL-terminated string; `len` and `buf` as `read_name` sizes them.
+        unsafe { PackageFamilyNameFromFullName(&name, len, buf) }
+    })?;
+    family.ok_or_else(|| win32(CALL, APPMODEL_ERROR_NO_PACKAGE))
 }
 
 /// What the identity read found.
@@ -133,8 +176,16 @@ pub fn family_local_state(family: &str) -> Result<PathBuf, WinError> {
         .join("LocalState"))
 }
 
+/// The argument that makes Explorer start the tray of the package `family` (`explorer.exe <this>`), as Start does, so
+/// the tray gets the package identity. Started by its path under Explorer, its token has no package (research "The
+/// Store guard's identity, read from inside and from outside"). `App` is the tray's application id in the Store
+/// package's manifest.
+pub fn app_target(family: &str) -> String {
+    format!(r"shell:AppsFolder\{family}!App")
+}
+
 /// Whether a package of `family` is installed for this user (`GetPackagesByPackageFamily`). The GitHub build asks
-/// with [`STORE_FAMILY`]; the guard asks with its own family.
+/// with [`STORE_FAMILY`]; the guard asks with the family its command line names.
 pub fn family_registered(family: &str) -> Result<bool, WinError> {
     let name = HSTRING::from(family);
     let (mut count, mut length) = (0u32, 0u32);
@@ -327,6 +378,56 @@ mod tests {
         assert_eq!(
             disagree.error.map(|e| e.code),
             Some(APPMODEL_ERROR_NO_PACKAGE.0)
+        );
+    }
+
+    /// What the guard's line carries: each build comes back as it was, and nothing else is taken.
+    #[test]
+    fn a_flavor_round_trips_as_one_argument() {
+        assert_eq!(Flavor::Github.to_arg(), "github");
+        assert_eq!(Flavor::from_arg("github"), Some(Flavor::Github));
+
+        let full_name = "Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0";
+        let store = Flavor::Store {
+            family: STORE_FAMILY.to_owned(),
+            full_name: full_name.to_owned(),
+        };
+        assert_eq!(store.to_arg(), format!("store:{full_name}"));
+        assert_eq!(Flavor::from_arg(&store.to_arg()), Some(store));
+
+        // A sideloaded test package keeps its own family.
+        let test = Flavor::from_arg("store:WakeshotMsixTest_1.2.3.4_arm64__ct5hw8sg3sqqm").unwrap();
+        assert_eq!(test.family(), Some("WakeshotMsixTest_ct5hw8sg3sqqm"));
+
+        for bad in [
+            "",
+            "GitHub",
+            "github ",
+            "store",
+            "store:",
+            "Store:Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0",
+            "store:Haik.Wakeshot_ys8fx5e73rvh0",
+            "store:Haik.Wakeshot_1.0.0.0_x64__",
+            "store:Haik.Wakeshot_1.0.0_x64__ys8fx5e73rvh0",
+            r"store:..\Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0",
+            "store:Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0 x",
+            "store:Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0\0x",
+            "winget",
+        ] {
+            assert_eq!(Flavor::from_arg(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn explorer_starts_the_tray_by_its_family() {
+        assert_eq!(
+            app_target(STORE_FAMILY),
+            r"shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App"
+        );
+        // The handover's form, for the Store build's own family.
+        assert_eq!(
+            app_target(STORE_FAMILY),
+            crate::handover::store_app_target()
         );
     }
 

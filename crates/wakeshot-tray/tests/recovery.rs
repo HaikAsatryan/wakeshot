@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use wakeshot_core::process::{Lookup, ProcessRef};
+use wakeshot_windows::package::Flavor;
 use wakeshot_windows::power::journal::GuardControl;
 use wakeshot_windows::process::{self, Liveness, SystemLiveness};
-use wakeshot_windows::recovery::{GuardArgs, STOP_EVENT_PREFIX, StopEvent, TrayGuard};
+use wakeshot_windows::recovery::{GuardArgs, GuardBuild, STOP_EVENT_PREFIX, StopEvent, TrayGuard};
 use wakeshot_windows::store::DataDir;
 use wakeshot_windows::testing::MemoryLog;
 
@@ -185,6 +186,7 @@ fn guard_exits_when_its_tray_dies() {
         tray: tray.process(),
         stop_event: name,
         dir: Some(DataDir::at(dir.0.clone())),
+        build: GuardBuild::Named(Flavor::Github),
     };
     let mut guard = Kid::guard(&args, &own);
     dir.wait_for_line("guard started for tray pid");
@@ -226,11 +228,12 @@ fn guard_exits_stopped_when_its_event_is_set() {
     let tray = Kid::sleeping();
     let name = event_name();
     let event = StopEvent::create(&name).unwrap().expect("a new name");
-    // No folders: the three-argument form a tray of an older version starts, so the guard uses its own.
+    // No folders: the guard uses its build's.
     let args = GuardArgs {
         tray: tray.process(),
         stop_event: name,
         dir: None,
+        build: GuardBuild::Named(Flavor::Github),
     };
     let mut guard = Kid::guard(&args, &dir);
     dir.wait_for_line("guard started for tray pid");
@@ -246,6 +249,55 @@ fn guard_exits_stopped_when_its_event_is_set() {
     assert!(log.contains(&line), "{log}");
     assert!(!log.contains("is gone"), "{log}");
     dir.assert_only_logs();
+}
+
+/// The exe takes each build part: the Store build's, none (a tray of an older version: the GitHub build), and one it
+/// does not know, which it logs and guards on with.
+#[test]
+fn guard_runs_with_any_build_part() {
+    if release_build() {
+        return;
+    }
+    let store = "build=store:Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0";
+    for (part, says) in [
+        (
+            Some(store),
+            "build store:Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0",
+        ),
+        (None, "build github"),
+        (Some("build=winget"), "build winget"),
+    ] {
+        let dir = TempDir::new("build-part");
+        // The folders are on the line, so the own ones stay empty whatever the build is.
+        let own = TempDir::new("build-part-own");
+        let mut tray = Kid::sleeping();
+        let name = event_name();
+        let _event = StopEvent::create(&name).unwrap().expect("a new name");
+        let args = GuardArgs {
+            tray: tray.process(),
+            stop_event: name,
+            dir: Some(DataDir::at(dir.0.clone())),
+            build: GuardBuild::Named(Flavor::Github),
+        };
+        let mut line = args.command();
+        assert_eq!(line.pop().unwrap(), "build=github");
+        line.extend(part.map(OsString::from));
+        let mut command = Command::new(TRAY_EXE);
+        command.args(&line).env(DATA_DIR_ENV, &own.0);
+        let mut guard = Kid::start(&mut command, "guard");
+        dir.wait_for_line("guard started for tray pid");
+        thread::sleep(Duration::from_millis(300));
+        tray.end();
+        let status = guard.exit_within(LEAVE_WITHIN);
+        let log = dir.log();
+        assert_eq!(status.map(|s| s.code()), Some(Some(0)), "{part:?}: {log}");
+        assert!(log.contains(says), "{part:?}: {log}");
+        let unknown = log.contains("is not one this version knows");
+        assert_eq!(unknown, part == Some("build=winget"), "{log}");
+        assert!(log.contains("no journal, nothing to restore"), "{log}");
+        dir.assert_only_logs();
+        assert_eq!(fs::read_dir(&own.0).unwrap().count(), 0, "{part:?}");
+    }
 }
 
 #[test]

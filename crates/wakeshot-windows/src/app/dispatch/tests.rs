@@ -993,7 +993,7 @@ fn the_window_can_call_in_again_through_the_trait() {
 }
 
 #[test]
-fn started_is_always_the_cores_first_event() {
+fn started_is_the_cores_first_event_but_for_a_lock() {
     let updated = Event::Updated {
         version: "1.1.0".to_owned(),
     };
@@ -1006,8 +1006,8 @@ fn started_is_always_the_cores_first_event() {
     assert_eq!(
         w.fed()[..4],
         [
-            started(),
             Event::Session(SessionChange::Locked),
+            started(),
             Event::JournalCorrupt,
             updated.clone(),
         ]
@@ -1057,6 +1057,45 @@ fn other_copy_comes_after_started_and_its_first_run_notice() {
     assert!(notices(&w.queue()).is_empty());
 }
 
+/// The same first run with the screen locked at the start: both wait, and come in the same order at the unlock. The
+/// config is written at once.
+#[test]
+fn a_first_run_while_locked_shows_its_notices_at_the_unlock() {
+    let first_run = Start {
+        first_run: true,
+        ..Start::default()
+    }
+    .into_event();
+    let w = World::new(vec![
+        first_run.clone(),
+        Event::OtherCopy,
+        Event::Session(SessionChange::Locked),
+    ]);
+    assert_eq!(
+        w.fed()[..3],
+        [
+            Event::Session(SessionChange::Locked),
+            first_run,
+            Event::OtherCopy
+        ]
+    );
+    let queued = w.queue();
+    assert!(notices(&queued).is_empty(), "{queued:?}");
+    assert!(
+        queued.contains(&Command::WriteConfig(Config::default())),
+        "{queued:?}"
+    );
+    for _ in 0..4 {
+        w.fire();
+    }
+    assert!(notices(&w.queue()).is_empty());
+    w.d.on_session(SessionChange::Unlocked);
+    assert_eq!(notices(&w.queue()), [&Notice::FirstRun, &Notice::OtherCopy]);
+    w.d.on_session(SessionChange::Locked);
+    w.d.on_session(SessionChange::Unlocked);
+    assert!(notices(&w.queue()).is_empty(), "shown once");
+}
+
 #[test]
 fn started_locked_updated_gives_no_notice_until_unlocked() {
     let w = World::new(vec![
@@ -1066,7 +1105,10 @@ fn started_locked_updated_gives_no_notice_until_unlocked() {
             version: "1.1.0".to_owned(),
         },
     ]);
-    assert_eq!(w.fed()[0], started());
+    assert_eq!(
+        w.fed()[..2],
+        [Event::Session(SessionChange::Locked), started()]
+    );
     for _ in 0..4 {
         w.fire();
     }

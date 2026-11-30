@@ -135,9 +135,10 @@ pub struct Dispatcher<R> {
 }
 
 impl<R: LoopRunners> Dispatcher<R> {
-    /// Feeds `first` before anything else, in the order `event.rs` promises the core: `Started`, then
-    /// `Session(Locked)`, `JournalCorrupt`, `Updated`, then any other as given. The core drops what comes before
-    /// `Started`, so the order is kept here whatever order the caller built.
+    /// Feeds `first` before anything else, in the order `event.rs` promises the core: `Session(Locked)`, `Started`,
+    /// `JournalCorrupt`, `Updated`, then any other as given. The core drops what else comes before `Started`, and shows
+    /// the notices of `Started` at once unless it knows of the lock, so the order is kept here whatever order the
+    /// caller built.
     pub fn new(
         core: Core,
         clock: Box<dyn Clock>,
@@ -467,8 +468,8 @@ impl<R: LoopRunners> Dispatcher<R> {
 /// 11", "Pair"), and the click is what the other-copy notice is for.
 fn first_rank(event: &Event) -> u8 {
     match event {
-        Event::Started { .. } => 0,
-        Event::Session(SessionChange::Locked) => 1,
+        Event::Session(SessionChange::Locked) => 0,
+        Event::Started { .. } => 1,
         Event::JournalCorrupt => 2,
         Event::Updated { .. } => 3,
         Event::OtherCopy => 4,

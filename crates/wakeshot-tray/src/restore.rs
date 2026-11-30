@@ -16,7 +16,7 @@ pub fn run() -> ExitCode {
     };
     let log = recovery::open_log(&dir, Proc::Restore);
     let names = Names::real();
-    let os = Win32Recovery::this_exe();
+    let os = Win32Recovery::own();
     let mut deps = RecoveryDeps {
         plans: Win32Power::new(log.clone()),
         // The real RunOnce value: Windows deleted it before running this, and the clean-up only ever clears it.

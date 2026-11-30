@@ -4766,6 +4766,40 @@ at the last run's first start.
 - Not tested here: the guard's give-up rule with the package identity (the guard has none), a sign-in start by the
   startup task, the Store's own update path, a Store-signed package, build 26100.
 
+### The Store guard's identity, read from inside and from outside (2026-11-30)
+
+Why "Store build end to end" read no package on the guard, while the test package's Explorer-parented child of
+2026-11-21 said it had one. Checked 2026-11-30 on the test laptop (build 26300.9974) with the Store's PowerShell 7.7,
+a full-trust package that is installed anyway: nothing was installed and no power setting written. A script in the
+packaged `pwsh.exe` (elevated) started that same exe of its package with P/Invoke, the way `process::spawn_outside_tree`
+does: `CREATE_NO_WINDOW`, `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` = the shell's Explorer opened with
+`PROCESS_CREATE_PROCESS`, the exe as the application name, no inheritance. The spike's child was started in the same
+way (its source read on 2026-11-27).
+
+- **From outside the child has no package.** `GetPackageFullName` and `GetPackageFamilyName` on the handle from
+  `CreateProcessW`, and on one from `OpenProcess`: 15700; `GetApplicationUserModelId`: 15703. The same as the real
+  guard. The same exe started plainly, as its own child: the package and its app id. **Seen.**
+- **Its token has no package claim.** The child ended at once with 0x80008082; the .NET host's own trace says
+  `hostfxr.dll`, next to the exe, failed to load with 0x80070005. That file's ACL lets Users execute it only while the
+  token has `WIN://SYSAPPID` naming the package (`(XA;ID;0x1200a9;;;BU;(WIN://SYSAPPID Contains
+  "Microsoft.PowerShell_8wekyb3d8bbwe"))`; plain Users may only read). So the child takes Explorer's token with no
+  package added, and cannot load a DLL from its own package's folder. Wakeshot's guard loads none (static CRT, one
+  exe), which is why it runs. **Seen**, the reason from the ACL.
+- **The two reads look at different places.** `kernelbase.dll` 10.0.26100.9974 disassembled with `dumpbin /disasm`:
+  `GetCurrentPackageFullName` and `GetCurrentPackageFamilyName` take a lock and read a list in the module's own data
+  (15700 when it is empty); they never open a token. `GetPackageFullName` opens the process's token (`TOKEN_QUERY`) and
+  reads class 39, `TokenSecurityAttributes`. So in one process the first may name a package and the second none. The
+  spike read the first (the child asked about itself), the end-to-end script the second. **Seen** in the code of this
+  build only; what fills the list was not traced.
+- **What the guard reads about itself: not verified.** The pwsh child could not run far enough to ask. The spike's child
+  said the package, and in "Give-up after a removal" the guard ended 4.9 s later than after a reset (115.07 s against
+  110.18 s), which is the pause between the two package reads that only a guard that counts itself as the Store build
+  makes: so its own `Flavor::detect()` most likely said Store (inference). This also explains the "about 5 s later"
+  noted there. Either way the code must not ask: since 2026-11-30 the guard follows the build its tray names on the
+  command line (`recovery::GuardBuild`).
+- **Not tested:** the same from a Medium packaged parent (the real tray is one; its guard gave the same outside reads),
+  the new give-up start through `shell:AppsFolder` from a real guard, another Windows build.
+
 ### Velopack checks for Wakeshot
 
 Checked 2026-11-03 between 21:50 and 22:15 on the test laptop. A throwaway

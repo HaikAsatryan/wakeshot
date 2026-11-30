@@ -27,14 +27,16 @@ pub enum SessionChange {
 ///
 /// The core may rely on:
 ///
-/// - `Started` comes first and once. Its `config` wins over the one `Core::new` got. `journal`: the entries this
+/// - `Started` comes first, but for the `Session(Locked)` of a tray that starts while the session is locked, and once.
+///   The core drops any other event before it. Its `config` wins over the one `Core::new` got. `journal`: the entries this
 ///   version knows, `None` when there are none. `journal_unread`: `journal.json` did not read at start (then
 ///   `journal` is `None`), so what it holds is not known and the core retries it as `Restore { why: Leftover }` on
 ///   each tick, for two minutes, then sends `ResetLost`. `owner`: this tray holds the settings mutex. `on_console`:
 ///   this session is on the PC's own screen. `tray`: this tray's own process, for `state.json` and the Keep awake
 ///   hold. `first_run`: `config.json` was missing at start, so the core shows `Notice::FirstRun` and writes the config.
-/// - A tray that starts while the session is locked gets `Session(Locked)` right after `Started`, before
-///   `JournalCorrupt` and `Updated`: the only way the core learns of a lock that began before the tray.
+/// - A tray that starts while the session is locked gets `Session(Locked)` right before `Started`: the only way the
+///   core learns of a lock that began before the tray. Before, so that the notices of `Started` itself (`FirstRun`)
+///   wait for the unlock too, as those of `JournalCorrupt` and `Updated` do.
 /// - `Sources` pairs each session with the adapter's liveness answer; the parser never checks liveness.
 /// - `Plan(Err)` is a failed read: never values, and it releases nothing.
 /// - `ActivePlan`: the active plan changed (`GUID_ACTIVE_POWERSCHEME`). The core sends `ReadPlan` when it differs

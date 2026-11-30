@@ -43,12 +43,13 @@ each bin of one package (docs.rs). Change it to one package if the two dependenc
 lists end up the same. macOS and Linux later add an adapter crate next to `wakeshot-windows`; the core does not change.
 
 Two builds, from one codebase: the GitHub build (Velopack Setup, from GitHub Releases and winget) and the Microsoft
-Store build (an MSIX bundle the Store installs and updates). What differs is set in two ways:
+Store build (an MSIX bundle the Store installs and updates). What differs is set in three ways:
 
 | Part | How it is chosen |
 |---|---|
 | Velopack (the updater, its hooks, the explicit app id); the restart registration | at build time: the tray's cargo feature `github` (the default) links `velopack` and builds `velo.rs`; `store` (`--no-default-features --features store`) links no updater and builds `restart.rs` instead. `main.rs` stops a build with both features or with neither (`compile_error!`), so never `--all-features` |
-| Data and journal folders, Run and RunOnce values, the tray icon's GUID, the handover role, starts outside the package, the guard's give-up | at run time, by the package identity the process has: `package::Flavor::detect()` (`GetCurrentPackageFamilyName`; 15700, `APPMODEL_ERROR_NO_PACKAGE`, is the GitHub flavor; any package identity is the Store flavor, so a sideloaded test package acts the same) |
+| Data and journal folders, Run and RunOnce values, the tray icon's GUID, the handover role, starts outside the package | at run time, by the package identity the process has: `package::Flavor::detect()` (`GetCurrentPackageFamilyName`; 15700, `APPMODEL_ERROR_NO_PACKAGE`, is the GitHub flavor; any package identity is the Store flavor, so a sideloaded test package acts the same) |
+| The guard's folders, its RunOnce clean-up and its give-up | at run time, by the build the tray names on the guard's command line (`recovery::GuardBuild`), never by the guard's own identity (section 5, "Guard") |
 
 The feature keeps the updater out of the Store exe, so a Store reviewer finds none, and that exe is smaller (x64
 release: 1,643,520 bytes against 3,224,576; research "The tray's Store flavor: features, tree, size and restart
@@ -646,7 +647,7 @@ Every decision in `product.md`, by section, and where the design carries it out.
 | Process | Started by | Lives | Job |
 |---|---|---|---|
 | Tray: `wakeshot-tray.exe` | GitHub build: the Run value at sign-in (`--signin`), Start menu, Velopack after an update, restore mode or guard after a failed restore. Store build: the startup task at sign-in, Start menu, a GitHub tray that hands over ("Two builds on one PC" below), Windows after it closed the app for an update (`--restarted`), the guard after a failed restore while the package is installed | the user session | everything |
-| Guard: `wakeshot-tray.exe --guard <pid> <start> <stop event> [<data folder> <journal folder>]` | the tray, before its first settings write, outside the tray's process tree (section 5); the tray passes its two folders, so the guard restores the journal the tray wrote | while settings are overridden; the tray starts a new one if it ends | wait on the tray; restore if it dies |
+| Guard: `wakeshot-tray.exe --guard <pid> <start> <stop event> [<data folder> <journal folder>] [build=<build>]` | the tray, before its first settings write, outside the tray's process tree (section 5); the tray passes its two folders and its build, so the guard restores the journal the tray wrote, by that build's rules | while settings are overridden; the tray starts a new one if it ends | wait on the tray; restore if it dies |
 | Restore: `wakeshot-tray.exe --restore` | GitHub build only: RunOnce at the next sign-in (the Velopack hooks run the restore routine in their own process, section 6). The Store build sets no RunOnce, so nothing starts this mode there | seconds; up to 2 minutes when the restore fails | restore if a journal exists and its owner is dead |
 | CLI: `wakeshot.exe` | the user; in the Store build through the app execution alias `wakeshot.exe` | one command | run, Keep awake, Automatic, status, restore, open log, diagnostics |
 
@@ -746,8 +747,9 @@ How they talk: files, and one window message between the two builds' trays. No p
    copies Automatic from the GitHub build's `%LocalAppData%\Wakeshot\config.json` when that reads as version 1, read
    only.
 8. Window, icon (retry until the taskbar exists; re-add on `TaskbarCreated`, tested; its GUID per build, section 5),
-   notifications (one banner at a time, section 5), watchers, first reads, then `Started`, then `Session(Locked)` when
-   the session was locked at start, then `JournalCorrupt` when a corrupt journal was set aside at start or left by
+   notifications (one banner at a time, section 5), watchers, first reads, then `Session(Locked)` when the session was
+   locked at start, then `Started` (after the lock, so the first-run notice it raises waits for the unlock like every
+   other notice), then `JournalCorrupt` when a corrupt journal was set aside at start or left by
    another process (the core resets it as a lost journal), then `Updated` when Velopack restarted the tray, then
    `OtherCopy` when the Store build finds the GitHub build installed. After Quit: the IO
    thread runs what is queued (up to 10 s), the update and watch threads stop, the icon and the requests go, the
@@ -1011,16 +1013,26 @@ Guard:
 - Velopack kills the guard with the tray on update, uninstall and Setup.exe over an install; the hooks restore
   (section 6).
 - The tray passes its data and journal folders on the guard's command line (full paths), and the guard restores the
-  journal there, whatever its own identity says; a guard started by an older tray, with three arguments, uses its own
-  folders (`recovery::guard_data_dir`).
+  journal there, whatever its own identity says; without them it uses its build's folders (`recovery::guard_data_dir`).
+- The tray passes its build too, last: `build=github`, or `build=store:<package full name>`. Every rule of the guard
+  that depends on the build follows it, never the guard's own identity: a Store guard's token has no package (seen:
+  `GetPackageFullName` on its handle gives 15700), while `GetCurrentPackageFullName` reads the process's own memory
+  and may still say the package (research "The Store guard's identity, read from inside and from outside"). A line
+  without it, from an older tray, is the GitHub build's. A build the guard does not know is logged and never stops
+  it: it waits and restores as always, clears no RunOnce value and starts no tray.
 - Store build: removal and a Store reset end the package's processes but not a process started with Explorer as its
-  parent, so the guard lives on, still with package identity, and its power writes still work (both seen in a test
-  package; research "MSIX: removal and update while the app runs"). Its log is in LocalState, which removal deletes,
-  so a guard after removal logs into nothing. One rule is new, for the give-up after 2 minutes of failed restores:
-  before it starts a tray it reads `GetPackagesByPackageFamily` twice, 5 s apart (`PACKAGE_RECHECK_MS`; a Store reset
-  read 0 for about 0.4 s while the package stayed), and only when both say the package is gone it starts no tray (that
-  would run a removed package), logs an error, keeps the journal and exits. A read that fails counts as installed.
-  Store policy 10.2.7's "exits after its restore" holds: a guard already exits after its restore or its stop event.
+  parent, so the guard lives on, and its power writes still work (seen with the real package; research "Store build end
+  to end (2026-11-27)"). Its log is in LocalState, which removal deletes, so a guard after removal logs into nothing.
+  Its restore clears no RunOnce value: the Store build sets none, and the real one may be a GitHub leftover's. The
+  give-up after 2 minutes of failed restores differs too. Before it starts a tray it reads
+  `GetPackagesByPackageFamily` for the family on its line twice, 5 s apart (`PACKAGE_RECHECK_MS`; a Store reset read 0
+  for about 0.4 s while the package stayed), and only when both say the package is gone it starts no tray, logs an
+  error, keeps the journal and exits. A read that fails counts as installed. Otherwise it asks Explorer to open the
+  package's app (`shell:AppsFolder\<family>!App`, as Start does), never the exe by its path, whose token would have no
+  package. Explorer gives no answer, so a start that opens nothing looks the same to the guard: it exits 1 and the
+  journal stays for the next tray start, as after a start that fails. Change it, to go on retrying
+  until a tray's window shows, when a log shows a give-up with no tray start after it. Store policy 10.2.7's "exits
+  after its restore" holds: a guard already exits after its restore or its stop event.
 
 Logon restore: while anything is owned, `HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce` value `WakeshotRestore`
 runs `wakeshot-tray.exe --restore` at the next sign-in, also with start at login off. Windows deletes the value before

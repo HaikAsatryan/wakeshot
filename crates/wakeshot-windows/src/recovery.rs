@@ -6,7 +6,7 @@
 //! `power::journal::restore_locked`.
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,8 +16,8 @@ use wakeshot_core::ownership::restore::Found;
 use wakeshot_core::process::{Alive, FileTime, ProcessRef};
 use wakeshot_core::settings::JournalOwner;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, SetLastError,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, GetLastError,
+    HANDLE, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Threading::{
     CREATE_EVENT_MANUAL_RESET, CreateEventExW, EVENT_ALL_ACCESS, GetExitCodeProcess, INFINITE,
@@ -26,11 +26,12 @@ use windows::Win32::System::Threading::{
 use windows::core::HSTRING;
 
 use crate::WinError;
+use crate::handover;
 use crate::log::{Level, Log, LogWriter, Proc};
 use crate::package::{self, Flavor};
 use crate::power::journal::{GuardControl, restore_locked};
-use crate::process::{self, Liveness, ProcessHandle};
-use crate::store::{DataDir, Names};
+use crate::process::{self, Liveness, ProcessHandle, Spawned, Started};
+use crate::store::{AutoStart, DataDir, Names};
 
 /// A failed restore is tried again this often (architecture section 5, restore step 7).
 pub const RETRY_EVERY_MS: u64 = 10_000;
@@ -62,21 +63,67 @@ const POLL_MS: u32 = 1_000;
 /// Stop event names `TrayGuard` tries before it reports the start as failed.
 const NAME_TRIES: u32 = 8;
 
-/// The guard's command line after `--guard`: the tray's pid and start time, the guard's own stop event, and the
-/// tray's data and journal folders.
+/// The build's argument on the guard's line starts with this, which no folder (a full path) does.
+const BUILD_ARG: &str = "build=";
+
+/// The tray's build, as the guard's command line names it. Every rule of the guard that depends on the build reads
+/// this, never the guard's own identity: a Store guard, started under Explorer, has no package on its token, while its
+/// own memory may still name one (research "The Store guard's identity, read from inside and from outside").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardBuild {
+    /// The build named; a line that names none (a tray of an older version) is the GitHub build's.
+    Named(Flavor),
+    /// The text of a build this version does not know. The guard waits and restores all the same, and does only what
+    /// is right in every build: it clears no RunOnce value (one left set costs a start that finds no journal; one
+    /// cleared may be the other build's) and starts no tray (the wrong start would run a tray that does not read this
+    /// journal). The journal then waits for the next tray start, as after any failed tray start.
+    Unknown(String),
+}
+
+impl GuardBuild {
+    /// What the guard's restore clears RunOnce under: the GitHub build's real key, or nothing.
+    pub fn auto_start(&self) -> AutoStart {
+        match self {
+            Self::Named(flavor) => AutoStart::for_flavor(flavor),
+            Self::Unknown(_) => AutoStart::off(),
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        Flavor::from_arg(text).map_or_else(|| Self::Unknown(text.to_owned()), Self::Named)
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Named(flavor) => flavor.to_arg(),
+            Self::Unknown(text) => text.clone(),
+        }
+    }
+}
+
+/// The guard's command line after `--guard`: the tray's pid and start time, the guard's own stop event, the tray's
+/// data and journal folders, and the tray's build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuardArgs {
     pub tray: ProcessRef,
     pub stop_event: String,
     /// The tray's folders, so the guard restores the journal the tray wrote whatever its own package identity says.
-    /// `None`: a tray of an older version started this guard, which then uses its own `DataDir::real`, as before.
+    /// `None`: a tray of an older version started this guard, or its folders did not read; the guard then uses the
+    /// folders of `build` ([`guard_data_dir`]).
     pub dir: Option<DataDir>,
+    pub build: GuardBuild,
 }
 
 impl GuardArgs {
-    /// `<pid> <start> <stop event> [<data folder> <journal folder>]`: three or five, nothing more; both folders full
-    /// paths. `Err` says what is wrong, for the log.
+    /// `<pid> <start> <stop event> [<data folder> <journal folder>] [build=<build>]`, nothing more; both folders full
+    /// paths. `Err` says what is wrong, for the log. A build it does not know is no error ([`GuardBuild::Unknown`]):
+    /// a guard that stopped for it would leave the tray unguarded.
     pub fn parse(args: &[OsString]) -> Result<Self, String> {
+        let build = args.split_last().and_then(|(last, rest)| {
+            let text = last.to_string_lossy();
+            Some((GuardBuild::parse(text.strip_prefix(BUILD_ARG)?), rest))
+        });
+        let (build, args) = build.unwrap_or((GuardBuild::Named(Flavor::Github), args));
         let (pid, start, event, dir) = match args {
             [pid, start, event] => (pid, start, event, None),
             [pid, start, event, root, journal] => {
@@ -91,8 +138,8 @@ impl GuardArgs {
             }
             _ => {
                 return Err(format!(
-                    "expected 3 arguments (pid, start time, stop event) or 5 (and the data and journal folders), \
-                     got {}",
+                    "expected 3 arguments (pid, start time, stop event) or 5 (and the data and journal folders), each \
+                     with or without {BUILD_ARG}<build> after them, got {}",
                     args.len()
                 ));
             }
@@ -117,6 +164,7 @@ impl GuardArgs {
             },
             stop_event,
             dir,
+            build,
         })
     }
 
@@ -132,16 +180,22 @@ impl GuardArgs {
             line.push(dir.root().into());
             line.push(dir.journal_dir().into());
         }
+        line.push(format!("{BUILD_ARG}{}", self.build.text()).into());
         line
     }
 }
 
-/// The guard's folders: the ones the tray passed on its command line (`args` is what follows `--guard`), else its own
-/// [`DataDir::real`]. A command line that does not parse falls back too; `GuardArgs::parse` then logs why.
+/// The guard's folders: the ones the tray passed on its command line (`args` is what follows `--guard`), else those of
+/// the build it named. A command line that does not parse, or names no folders and a build this version does not
+/// know, falls back to this process's own [`DataDir::real`]; the log then says why.
 pub fn guard_data_dir(args: &[OsString]) -> Result<DataDir, WinError> {
-    match GuardArgs::parse(args).ok().and_then(|args| args.dir) {
-        Some(dir) => Ok(dir),
-        None => DataDir::real(),
+    match GuardArgs::parse(args) {
+        Ok(GuardArgs { dir: Some(dir), .. }) => Ok(dir),
+        Ok(GuardArgs {
+            build: GuardBuild::Named(flavor),
+            ..
+        }) => DataDir::for_flavor(&flavor),
+        Ok(_) | Err(_) => DataDir::real(),
     }
 }
 
@@ -165,10 +219,13 @@ pub enum Wake {
 
 /// A tray the give-up step started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TrayStarted {
-    pub pid: u32,
-    /// `false`: started as this process's own child, because Explorer could not be its parent.
-    pub outside_tree: bool,
+pub enum TrayStarted {
+    /// The GitHub build: the tray exe by its path. `outside_tree`: `false` as this process's own child, because
+    /// Explorer could not be its parent.
+    Exe { pid: u32, outside_tree: bool },
+    /// The Store build: Explorer was asked to open the package's app ([`package::app_target`]). Explorer gives no
+    /// answer, so whether a tray came shows only in that tray's own log lines.
+    App(Started),
 }
 
 /// The guard's wait, the retry clock, the package check and the tray start: the parts of both modes that block, start
@@ -179,45 +236,67 @@ pub trait RecoveryOs {
     /// Milliseconds on a clock that never goes back; only differences count.
     fn now_ms(&self) -> u64;
     fn sleep_ms(&self, ms: u64);
-    /// Whether this process's own package is still installed for this user (`package::family_registered`); `None`
-    /// for the GitHub build, which has no package.
+    /// Whether the Store build's package is still installed for this user (`package::family_registered`); `None` for
+    /// the GitHub build, which has no package.
     fn package_installed(&self) -> Option<Result<bool, WinError>>;
-    /// Starts `wakeshot-tray.exe` with no arguments, which is tray mode.
+    /// Starts the tray with no arguments, which is tray mode.
     fn start_tray(&self) -> Result<TrayStarted, WinError>;
 }
 
-/// The real waits, the real package check and the real tray start.
+/// The real waits, the real package check and the real tray start, for one build.
 #[derive(Debug)]
 pub struct Win32Recovery {
-    tray_exe: Result<PathBuf, WinError>,
+    build: GuardBuild,
     clock: Instant,
-    /// This process's package family; `None` in the GitHub build.
-    family: Option<String>,
 }
 
 impl Win32Recovery {
-    /// The tray is this exe: both modes run as `wakeshot-tray.exe --guard` and `--restore`. A path that cannot be
-    /// read fails only the tray start, so the restore itself still runs.
-    pub fn this_exe() -> Self {
-        let exe = std::env::current_exe().map_err(|e| io_error("GetModuleFileNameW", &e));
+    /// Restore mode's: the build this process is.
+    pub fn own() -> Self {
+        Self::for_build(GuardBuild::Named(Flavor::detect().clone()))
+    }
+
+    /// The guard's: the build its command line names.
+    pub fn for_build(build: GuardBuild) -> Self {
         Self {
-            tray_exe: exe,
+            build,
             clock: Instant::now(),
-            family: own_family(),
         }
     }
 
-    pub fn new(tray_exe: PathBuf) -> Self {
-        Self {
-            tray_exe: Ok(tray_exe),
-            clock: Instant::now(),
-            family: own_family(),
+    /// The tray start of each build, over the two ways to start a process.
+    ///
+    /// GitHub: this exe by its path, under Explorer, as a start from the Start menu would be, so the tray never lives
+    /// in this process's tree; both modes run as the tray exe. Store: the package's app through Explorer, never the
+    /// exe by its path under Explorer, whose token has no package: such a tray may count as the GitHub build, hold the
+    /// tray mutex and never read this journal.
+    fn start_tray_with(
+        &self,
+        by_path: impl FnOnce(&Path) -> Result<Spawned, WinError>,
+        outside_package: impl FnOnce(&Flavor, &Path, &OsStr) -> Result<Started, WinError>,
+    ) -> Result<TrayStarted, WinError> {
+        match &self.build {
+            GuardBuild::Named(Flavor::Github) => {
+                // Read here, so a path that does not read fails only the tray start.
+                let exe =
+                    std::env::current_exe().map_err(|e| io_error("GetModuleFileNameW", &e))?;
+                let spawned = by_path(&exe)?;
+                Ok(TrayStarted::Exe {
+                    pid: spawned.handle.process().pid,
+                    outside_tree: spawned.outside_tree,
+                })
+            }
+            GuardBuild::Named(flavor @ Flavor::Store { family, .. }) => {
+                let target = package::app_target(family);
+                let explorer = handover::explorer_exe()?;
+                outside_package(flavor, &explorer, OsStr::new(&target)).map(TrayStarted::App)
+            }
+            GuardBuild::Unknown(_) => Err(WinError {
+                call: "the build on the guard's command line",
+                code: ERROR_INVALID_PARAMETER.0,
+            }),
         }
     }
-}
-
-fn own_family() -> Option<String> {
-    Flavor::detect().family().map(str::to_owned)
 }
 
 impl RecoveryOs for Win32Recovery {
@@ -234,17 +313,17 @@ impl RecoveryOs for Win32Recovery {
     }
 
     fn package_installed(&self) -> Option<Result<bool, WinError>> {
-        self.family.as_deref().map(package::family_registered)
+        match &self.build {
+            GuardBuild::Named(flavor) => flavor.family().map(package::family_registered),
+            GuardBuild::Unknown(_) => None,
+        }
     }
 
     fn start_tray(&self) -> Result<TrayStarted, WinError> {
-        let exe = self.tray_exe.as_ref().map_err(|e| *e)?;
-        // Under Explorer, as a start from the Start menu would be, so the tray never lives in this process's tree.
-        let spawned = process::spawn_outside_tree(exe, &[])?;
-        Ok(TrayStarted {
-            pid: spawned.handle.process().pid,
-            outside_tree: spawned.outside_tree,
-        })
+        self.start_tray_with(
+            |exe| process::spawn_outside_tree(exe, &[]),
+            process::start_outside_package,
+        )
     }
 }
 
@@ -438,6 +517,8 @@ impl Guard {
 pub struct TrayGuard {
     exe: PathBuf,
     tray: ProcessRef,
+    /// This tray's build, for the guard's line.
+    flavor: Flavor,
     log: Arc<dyn Log>,
     /// The `<n>` of the last stop event made.
     made: u64,
@@ -456,6 +537,7 @@ impl TrayGuard {
         Self {
             exe,
             tray,
+            flavor: Flavor::detect().clone(),
             log,
             made: 0,
             current: None,
@@ -480,15 +562,20 @@ impl TrayGuard {
         self.log.line(level, AREA, text);
     }
 
+    fn args(&self, stop_event: String) -> GuardArgs {
+        GuardArgs {
+            tray: self.tray,
+            stop_event,
+            // Read here, not once in `new`: a test harness sets its data folder just before it asks for a guard. A
+            // folder that does not read leaves the guard to find it by the build.
+            dir: DataDir::for_flavor(&self.flavor).ok(),
+            build: GuardBuild::Named(self.flavor.clone()),
+        }
+    }
+
     fn start(&mut self) -> Result<Guard, WinError> {
         let (event, name) = self.new_event()?;
-        let args = GuardArgs {
-            tray: self.tray,
-            stop_event: name,
-            // Read here, not once in `new`: a test harness sets its data folder just before it asks for a guard. A
-            // folder that does not read leaves the guard its own, as an older tray would.
-            dir: DataDir::real().ok(),
-        };
+        let args = self.args(name);
         let mut line = self.lead.clone();
         line.extend(args.command());
         let spawned = process::spawn_outside_tree(&self.exe, &line)?;
@@ -660,10 +747,20 @@ pub fn run_guard<P: PlanIo, N: SafetyNet>(
 ) -> GuardEnd {
     let tray = args.tray;
     let text = format!(
-        "guard started for tray pid {} (start {}), stop event {}",
-        tray.pid, tray.start, args.stop_event
+        "guard started for tray pid {} (start {}), stop event {}, build {}",
+        tray.pid,
+        tray.start,
+        args.stop_event,
+        args.build.text()
     );
     deps.note(Level::Info, &text);
+    if let GuardBuild::Unknown(build) = &args.build {
+        let text = format!(
+            "the build {build:?} on the command line is not one this version knows: the guard restores as always, \
+             but clears no RunOnce value and starts no tray"
+        );
+        deps.note(Level::Error, &text);
+    }
     let end = match deps.os.wait_for_tray(args, deps.log) {
         Wake::Stopped => GuardEnd::Stopped,
         Wake::TrayGone => {
@@ -698,6 +795,10 @@ pub fn run_restore_mode<P: PlanIo, N: SafetyNet>(
 /// safety tick and shows the warning. The Store build first checks that its package is still installed: after a
 /// removal it starts nothing, logs one line, leaves the journal and ends, as Store policy 10.2.7 wants of a process
 /// that outlives its package (architecture section 5, "Guard").
+///
+/// A start that fails, or through Explorer opens nothing, leaves the journal as it is too, and the mode ends: the next
+/// tray start restores it. Stronger, not built: watch for the tray's window and go on retrying without it; change to
+/// that when a log shows a give-up with no tray start after it.
 pub fn give_up(os: &dyn RecoveryOs, log: &dyn Log) -> GiveUp {
     if package_gone(os, log) {
         let text = format!(
@@ -710,14 +811,10 @@ pub fn give_up(os: &dyn RecoveryOs, log: &dyn Log) -> GiveUp {
     }
     match os.start_tray() {
         Ok(tray) => {
-            let how = match tray.outside_tree {
-                true => "",
-                false => " as this process's own child",
-            };
             let text = format!(
-                "restore still fails after {} s: started the tray (pid {}){how} to keep trying and warn",
+                "restore still fails after {} s: {} to keep trying and warn",
                 RETRY_FOR_MS / 1000,
-                tray.pid
+                started_text(tray)
             );
             log.line(Level::Warn, AREA, &text);
             GiveUp::TrayStarted(tray)
@@ -735,9 +832,29 @@ pub fn give_up(os: &dyn RecoveryOs, log: &dyn Log) -> GiveUp {
     }
 }
 
+fn started_text(tray: TrayStarted) -> String {
+    match tray {
+        TrayStarted::Exe {
+            pid,
+            outside_tree: true,
+        } => format!("started the tray (pid {pid})"),
+        TrayStarted::Exe {
+            pid,
+            outside_tree: false,
+        } => format!("started the tray (pid {pid}) as this process's own child"),
+        TrayStarted::App(Started::ByExplorer) => {
+            "asked Explorer to open Wakeshot's package".to_owned()
+        }
+        TrayStarted::App(Started::Plain { pid, explorer }) => {
+            let why = explorer.map_or_else(String::new, |e| format!(", {}", error_text(e)));
+            format!("asked Explorer (explorer.exe pid {pid}{why}) to open Wakeshot's package")
+        }
+    }
+}
+
 /// `true` only when two reads [`PACKAGE_RECHECK_MS`] apart both say the package is not installed. The GitHub build
-/// has no package to lose. A read that fails counts as installed: then the tray start is tried as always, and a start
-/// of a removed package's exe fails on its own.
+/// has no package to lose. A read that fails counts as installed: then the tray start is tried as always, and Explorer
+/// finds no app of a removed package.
 fn package_gone(os: &dyn RecoveryOs, log: &dyn Log) -> bool {
     let gone = || match os.package_installed() {
         None | Some(Ok(true)) => false,
@@ -909,9 +1026,9 @@ fn describe(recovered: Recovered) -> String {
             "the journal does not parse; left for the next sign-in or tray start".to_owned()
         }
         Recovered::GaveUp(GiveUp::TrayStarted(tray)) => format!(
-            "gave up after {} s and started the tray (pid {})",
+            "gave up after {} s and {}",
             RETRY_FOR_MS / 1000,
-            tray.pid
+            started_text(tray)
         ),
         Recovered::GaveUp(GiveUp::StartFailed(e)) => format!(
             "gave up after {} s; the tray did not start ({})",
@@ -1003,10 +1120,14 @@ mod tests {
     };
     /// The code a scripted failure returns.
     const FAILED: u32 = 31;
-    const STARTED: TrayStarted = TrayStarted {
+    const STARTED: TrayStarted = TrayStarted::Exe {
         pid: 4321,
         outside_tree: true,
     };
+    /// The Store package's full name, as a Store tray's guard line carries it.
+    const STORE_FULL: &str = "Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0";
+    /// A full name whose family no PC has.
+    const GONE_FULL: &str = "Wakeshot.NoSuchPackage_1.0.0.0_x64__0000000000000";
 
     fn user_values(plan: Guid) -> PlanValues {
         PlanValues {
@@ -1151,11 +1272,33 @@ mod tests {
         }
     }
 
+    fn github() -> GuardBuild {
+        GuardBuild::Named(Flavor::Github)
+    }
+
+    /// The Store build, as its tray's line names it.
+    fn store(full_name: &str) -> GuardBuild {
+        let build = GuardBuild::parse(&format!("store:{full_name}"));
+        assert!(
+            matches!(&build, GuardBuild::Named(flavor) if flavor.is_store()),
+            "{build:?}"
+        );
+        build
+    }
+
     fn guard_args(tray: ProcessRef) -> GuardArgs {
         GuardArgs {
             tray,
             stop_event: format!("{STOP_EVENT_PREFIX}{}.1", tray.pid),
             dir: None,
+            build: github(),
+        }
+    }
+
+    fn guard_args_of(tray: ProcessRef, build: GuardBuild) -> GuardArgs {
+        GuardArgs {
+            build,
+            ..guard_args(tray)
         }
     }
 
@@ -1436,11 +1579,13 @@ mod tests {
             },
             stop_event: event.to_owned(),
             dir: None,
+            build: github(),
         };
         assert_eq!(good, want);
         let command = good.command();
         assert_eq!(command[0], "--guard");
-        assert_eq!(command.len(), 4);
+        assert_eq!(command[4], "build=github");
+        assert_eq!(command.len(), 5);
         assert_eq!(GuardArgs::parse(&command[1..]), Ok(want.clone()));
 
         // A tray of this version passes its folders; the Store layout has two.
@@ -1457,12 +1602,18 @@ mod tests {
             }
         );
         let command = with.command();
-        assert_eq!(command.len(), 6);
+        assert_eq!(command.len(), 7);
         assert_eq!(GuardArgs::parse(&command[1..]), Ok(with.clone()));
         assert_eq!(guard_data_dir(&command[1..]), Ok(split));
 
-        let bad: [&[&str]; 19] = [
+        let bad: [&[&str]; 24] = [
             &[],
+            // The build part comes last, once, and replaces no other argument.
+            &["build=github"],
+            &["1", "2", "build=github"],
+            &["1", "2", event, "build=github", "x"],
+            &["1", "2", event, "build=github", "build=github"],
+            &["1", "2", event, root, "build=github"],
             &["1", "2"],
             &["1", "2", event, "x"],
             &["1", "2", event, root],
@@ -1490,6 +1641,382 @@ mod tests {
         assert!(GuardArgs::parse(&["1".into(), "2".into(), odd]).is_err());
     }
 
+    /// The line of a tray that names its build, with and without folders, and the lines of older trays, which name
+    /// none and count as the GitHub build's.
+    #[test]
+    fn guard_args_carry_the_build() {
+        let os = |list: &[&str]| -> Vec<OsString> { list.iter().map(OsString::from).collect() };
+        let event = r"Local\Wakeshot.GuardStop.9120.3";
+        let root = r"C:\Users\A B\AppData\Local\Packages\Haik.Wakeshot_ys8fx5e73rvh0\LocalState";
+        let journal = r"C:\Users\A B\.wakeshot";
+        let build = |list: &[&str]| GuardArgs::parse(&os(list)).unwrap().build;
+        let store_part = format!("build=store:{STORE_FULL}");
+        let store_flavor = Flavor::Store {
+            family: package::STORE_FAMILY.to_owned(),
+            full_name: STORE_FULL.to_owned(),
+        };
+
+        // Older trays.
+        assert_eq!(build(&["1", "2", event]), github());
+        assert_eq!(build(&["1", "2", event, root, journal]), github());
+
+        assert_eq!(build(&["1", "2", event, "build=github"]), github());
+        assert_eq!(
+            build(&["1", "2", event, root, journal, "build=github"]),
+            github()
+        );
+        for line in [
+            &["1", "2", event, &store_part][..],
+            &["1", "2", event, root, journal, &store_part],
+        ] {
+            let args = GuardArgs::parse(&os(line)).unwrap();
+            assert_eq!(args.build, GuardBuild::Named(store_flavor.clone()));
+            assert_eq!(args.dir.is_some(), line.len() == 6);
+            let command = args.command();
+            assert_eq!(command.last().unwrap(), store_part.as_str());
+            assert_eq!(GuardArgs::parse(&command[1..]), Ok(args));
+        }
+
+        // Folders on the line win; without them they are the named build's, whatever this process's identity is
+        // (none, so the GitHub build).
+        let dir = |list: &[&str]| guard_data_dir(&os(list)).unwrap();
+        let split = DataDir::split(PathBuf::from(root), PathBuf::from(journal));
+        for part in ["build=github", &store_part, "build=other"] {
+            assert_eq!(dir(&["1", "2", event, root, journal, part]), split);
+        }
+        let of = |flavor| DataDir::for_flavor(flavor).unwrap();
+        assert_eq!(dir(&["1", "2", event]), of(&Flavor::Github));
+        assert_eq!(dir(&["1", "2", event, &store_part]), of(&store_flavor));
+        if std::env::var_os("WAKESHOT_DATA_DIR").is_none() {
+            assert_ne!(of(&store_flavor), of(&Flavor::Github));
+        }
+
+        // A line that does not parse, or a build this version does not know with no folders: the own ones, as before.
+        let own = DataDir::real().unwrap();
+        assert_eq!(dir(&["1", "2"]), own);
+        assert_eq!(dir(&["1", "2", event, "build=other"]), own);
+    }
+
+    /// A build this version does not know never stops the guard: the line parses, the restore runs, and what depends
+    /// on the build does the least.
+    #[test]
+    fn an_unknown_build_still_guards_and_does_the_least() {
+        let event = r"Local\Wakeshot.GuardStop.9120.3";
+        let unknown = |text: &str| GuardBuild::Unknown(text.to_owned());
+        for (part, want) in [
+            ("build=", unknown("")),
+            ("build=winget", unknown("winget")),
+            ("build=GitHub", unknown("GitHub")),
+            ("build=store", unknown("store")),
+            ("build=store:", unknown("store:")),
+            (
+                "build=store:Haik.Wakeshot_ys8fx5e73rvh0",
+                unknown("store:Haik.Wakeshot_ys8fx5e73rvh0"),
+            ),
+        ] {
+            let line = ["9120", "5", event, part].map(OsString::from);
+            let args = GuardArgs::parse(&line).unwrap();
+            assert_eq!(args.build, want);
+            // The same text goes out again, so the log and a second parse agree.
+            assert_eq!(args.command()[4], part);
+        }
+        // Not Unicode: still a build part, and an unknown one.
+        let odd: Vec<u16> = "build=".encode_utf16().chain([0xD800]).collect();
+        let line = [
+            "9120".into(),
+            "5".into(),
+            event.into(),
+            OsString::from_wide(&odd),
+        ];
+        let args = GuardArgs::parse(&line).unwrap();
+        assert_eq!(args.build, unknown("\u{FFFD}"));
+
+        assert_eq!(args.build.auto_start(), AutoStart::off());
+        let os = Win32Recovery::for_build(args.build.clone());
+        assert_eq!(os.package_installed(), None);
+        let started = os.start_tray_with(
+            |exe| panic!("{} started", exe.display()),
+            |_, exe, target| panic!("{} {target:?} started", exe.display()),
+        );
+        assert_eq!(started.map_err(|e| e.code), Err(ERROR_INVALID_PARAMETER.0));
+
+        let fake = guard_world(TRAY, &all_ours(), vec![]);
+        let run = Run::new(TestOs::waking(Wake::TrayGone));
+        let end = run.guard(&fake, &guard_args_of(tray_of(TRAY), unknown("winget")));
+        assert_eq!(end, GuardEnd::TrayGone(Recovered::Restored));
+        assert_restored(&fake);
+        assert!(run.has_line(Level::Error, r#"the build "winget" on the command line"#));
+
+        // A known build says nothing at Error.
+        for build in [github(), store(STORE_FULL)] {
+            let fake = guard_world(TRAY, &all_ours(), vec![]);
+            let run = Run::new(TestOs::waking(Wake::TrayGone));
+            run.guard(&fake, &guard_args_of(tray_of(TRAY), build.clone()));
+            assert!(!run.has_line(Level::Error, "build"));
+            assert!(run.has_line(Level::Info, &format!(", build {}", build.text())));
+        }
+    }
+
+    /// The restore's clean-up clears the RunOnce value of the GitHub build only: a Store guard's restore must leave
+    /// the one a GitHub leftover needs, and an unknown build's guard leaves it too.
+    #[test]
+    fn a_store_guards_restore_leaves_run_once_alone() {
+        assert_eq!(
+            github().auto_start(),
+            AutoStart::for_flavor(&Flavor::Github)
+        );
+        assert!(!github().auto_start().is_off());
+        let build = store(STORE_FULL);
+        // Before any restore runs: with another answer the one below would clear the real value.
+        assert_eq!(build.auto_start(), AutoStart::off());
+
+        // A whole restore in the Store layout, as `guard.rs` wires it.
+        let dir = TempDir::new("store-run-once");
+        let data = DataDir::split(dir.0.join("LocalState"), dir.0.join(".wakeshot"));
+        let journal = data.file(crate::store::DataFile::Journal);
+        let entries = vec![entry(P1, LidDc, false), entry(P1, SleepDc, false)];
+        let fake = applied(&entries);
+        let log = Arc::new(MemoryLog::default());
+        let mut net = FileNet::restore_only(data, build.auto_start(), log.clone());
+        net.save_journal(&file(TRAY, entries, vec![])).unwrap();
+        assert!(journal.exists());
+        let run = Run::new(TestOs::waking(Wake::TrayGone));
+        let args = guard_args_of(tray_of(TRAY), build);
+        let end = run_guard(&args, &mut run.deps(fake.clone(), net));
+        assert_eq!(end, GuardEnd::TrayGone(Recovered::Restored));
+        assert_originals(&fake, "store guard");
+        assert!(!journal.exists());
+        assert!(!dir.0.join(".wakeshot").exists(), "the folder goes with it");
+        assert_eq!(lines_with(&log, RUN_ONCE_NAME), 0);
+    }
+
+    /// The tray start of each build, asked of a `Win32Recovery`, with what it would start.
+    fn start_of(build: GuardBuild) -> (Result<TrayStarted, WinError>, Vec<String>) {
+        let started = Mutex::new(Vec::new());
+        let note = |text: String| started.lock().unwrap().push(text);
+        let result = Win32Recovery::for_build(build).start_tray_with(
+            |exe| {
+                note(format!("path {}", exe.display()));
+                Err(WinError {
+                    call: "CreateProcessW",
+                    code: FAILED,
+                })
+            },
+            |flavor, exe, args| {
+                note(format!("{} {}", exe.display(), args.display()));
+                assert!(flavor.is_store());
+                Ok(Started::ByExplorer)
+            },
+        );
+        (result, started.into_inner().unwrap())
+    }
+
+    /// The Store build's tray is the package's app, opened by Explorer; by its path it would run without the package
+    /// identity. The GitHub build's is this exe.
+    #[test]
+    fn the_give_up_start_follows_the_build() {
+        let explorer = handover::explorer_exe().unwrap();
+        let (result, started) = start_of(store(STORE_FULL));
+        assert_eq!(result, Ok(TrayStarted::App(Started::ByExplorer)));
+        assert_eq!(
+            started,
+            [format!(
+                r"{} shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App",
+                explorer.display()
+            )]
+        );
+        // A sideloaded test package opens its own app.
+        let (_, started) = start_of(store(GONE_FULL));
+        assert!(
+            started[0].ends_with(r"shell:AppsFolder\Wakeshot.NoSuchPackage_0000000000000!App"),
+            "{started:?}"
+        );
+
+        let (result, started) = start_of(github());
+        assert_eq!(result.map_err(|e| e.code), Err(FAILED));
+        assert_eq!(started, [format!("path {}", this_exe().display())]);
+
+        // Restore mode follows this process's identity, which the test process does not have.
+        assert_eq!(Win32Recovery::own().build, github());
+    }
+
+    /// `TestOs` with the package reads and the tray start of the build the guard's line names.
+    struct BuildOs {
+        os: TestOs,
+        build: Win32Recovery,
+        started: Mutex<Vec<String>>,
+        start: Result<Started, WinError>,
+    }
+
+    impl BuildOs {
+        /// As `guard.rs` builds it: from the parsed line.
+        fn new(args: &GuardArgs, os: TestOs, start: Result<Started, WinError>) -> Self {
+            Self {
+                os,
+                build: Win32Recovery::for_build(args.build.clone()),
+                started: Mutex::default(),
+                start,
+            }
+        }
+    }
+
+    impl RecoveryOs for BuildOs {
+        fn wait_for_tray(&self, args: &GuardArgs, log: &dyn Log) -> Wake {
+            self.os.wait_for_tray(args, log)
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.os.now_ms()
+        }
+
+        fn sleep_ms(&self, ms: u64) {
+            self.os.sleep_ms(ms);
+        }
+
+        /// The scripted reads, if any; then the real one, for the line's family.
+        fn package_installed(&self) -> Option<Result<bool, WinError>> {
+            let scripted = self.os.package_installed();
+            scripted.or_else(|| self.build.package_installed())
+        }
+
+        fn start_tray(&self) -> Result<TrayStarted, WinError> {
+            self.build.start_tray_with(
+                |exe| panic!("{} started by its path", exe.display()),
+                |_, _, target| {
+                    let mut started = self.started.lock().unwrap();
+                    started.push(target.to_string_lossy().into_owned());
+                    self.start
+                },
+            )
+        }
+    }
+
+    /// Guard mode from the line on, for the Store build, with every restore failing: the end, the starts it asked for
+    /// and its log.
+    fn store_give_up(
+        fake: &FakePlans,
+        full_name: &str,
+        reads: &[Result<bool, WinError>],
+        start: Result<Started, WinError>,
+    ) -> (GuardEnd, BuildOs, MemoryLog) {
+        let line = guard_args_of(tray_of(TRAY), store(full_name)).command();
+        let args = GuardArgs::parse(&line[1..]).unwrap();
+        let os = BuildOs::new(&args, TestOs::store(reads), start);
+        let run = Run::new(TestOs::default());
+        let plans = Flaky {
+            inner: fake.clone(),
+            fails: u32::MAX,
+        };
+        let mut deps = RecoveryDeps {
+            plans,
+            net: fake.clone(),
+            names: &run.names,
+            log: &run.log,
+            liveness: &*run.liveness,
+            os: &os,
+        };
+        let end = run_guard(&args, &mut deps);
+        (end, os, run.log)
+    }
+
+    /// What a give-up of any kind leaves: the journal with every entry, never deleted, saved or moved, so the next
+    /// tray start restores it.
+    fn assert_journal_kept(fake: &FakePlans) {
+        assert_reachable(fake, "gave up");
+        assert_eq!(fake.state().known_entries().len(), 5);
+        let c = calls(fake);
+        assert_eq!(count(&c, &Call::LoadJournal), c.len(), "{c:?}");
+    }
+
+    /// The line's family is what is asked for, not this process's own identity, which here is none: with both reads
+    /// saying gone, no tray starts.
+    #[test]
+    fn store_guard_reads_its_lines_package_and_starts_no_tray_once_it_is_gone() {
+        let fake = guard_world(TRAY, &all_ours(), vec![]);
+        let (end, os, log) = store_give_up(&fake, GONE_FULL, &[], Ok(Started::ByExplorer));
+        assert_eq!(
+            end,
+            GuardEnd::TrayGone(Recovered::GaveUp(GiveUp::PackageGone))
+        );
+        assert_eq!(end.exit_code(), EXIT_FAILED);
+        assert!(os.started.into_inner().unwrap().is_empty());
+        // The 12 pauses of the retry, then the one between the two reads.
+        assert_eq!(os.os.sleeps(), 13);
+        assert_eq!(os.os.package_reads(), 2);
+        assert_eq!(lines_with(&log, "no longer installed: no tray started"), 1);
+        assert_journal_kept(&fake);
+    }
+
+    /// A Store reset reads 0 for a moment: the second read finds the package, and Explorer is asked for its app. The
+    /// journal stays, whatever comes of the start.
+    #[test]
+    fn store_guard_asks_explorer_for_the_app_once_a_read_finds_the_package() {
+        const APP: &str = r"shell:AppsFolder\Haik.Wakeshot_ys8fx5e73rvh0!App";
+        let plain = Started::Plain {
+            pid: 77,
+            explorer: Some(WinError {
+                call: "FindWindowSW",
+                code: 5,
+            }),
+        };
+        let asked = "asked Explorer to open Wakeshot's package";
+        let plainly = "asked Explorer (explorer.exe pid 77, FindWindowSW failed with 5) to open Wakeshot's package";
+        for (reads, sleeps, how, says) in [
+            (&[Ok(false), Ok(true)][..], 13, Started::ByExplorer, asked),
+            (&[Ok(true)], 12, Started::ByExplorer, asked),
+            (&[Ok(true)], 12, plain, plainly),
+        ] {
+            let fake = guard_world(TRAY, &all_ours(), vec![]);
+            let (end, os, log) = store_give_up(&fake, STORE_FULL, reads, Ok(how));
+            let started = GiveUp::TrayStarted(TrayStarted::App(how));
+            assert_eq!(end, GuardEnd::TrayGone(Recovered::GaveUp(started)));
+            assert_eq!(end.exit_code(), EXIT_FAILED);
+            assert_eq!(os.started.into_inner().unwrap(), [APP]);
+            assert_eq!(os.os.sleeps(), sleeps);
+            assert_eq!(os.os.package_reads() as usize, reads.len());
+            let line = format!("restore still fails after 120 s: {says} to keep trying and warn");
+            assert_eq!(lines_with(&log, &line), 1);
+            assert_eq!(
+                lines_with(&log, &format!("gave up after 120 s and {says}")),
+                1
+            );
+            assert_journal_kept(&fake);
+        }
+
+        // Explorer does not answer: no second way is tried, and never the exe's path.
+        let fake = guard_world(TRAY, &all_ours(), vec![]);
+        let timeout = WinError {
+            call: "ShellExecute",
+            code: 1460,
+        };
+        let (end, os, log) = store_give_up(&fake, STORE_FULL, &[Ok(true)], Err(timeout));
+        assert_eq!(
+            end,
+            GuardEnd::TrayGone(Recovered::GaveUp(GiveUp::StartFailed(timeout)))
+        );
+        assert_eq!(end.exit_code(), EXIT_FAILED);
+        assert_eq!(os.started.into_inner().unwrap(), [APP]);
+        assert_eq!(
+            lines_with(
+                &log,
+                "the tray did not start (ShellExecute failed with 1460): the values stay as they are until Wakeshot \
+                 next starts"
+            ),
+            1
+        );
+        assert_journal_kept(&fake);
+    }
+
+    /// Whose package is read: the line's, never this process's own.
+    #[test]
+    fn the_package_check_follows_the_build() {
+        let installed = |build| Win32Recovery::for_build(build).package_installed();
+        assert_eq!(installed(github()), None);
+        assert_eq!(installed(store(GONE_FULL)), Some(Ok(false)));
+        assert!(installed(store(STORE_FULL)).is_some());
+        assert_eq!(Win32Recovery::own().package_installed(), None);
+    }
+
     #[test]
     fn guard_exits_on_stop_event() {
         let me = process::current().unwrap();
@@ -1506,6 +2033,7 @@ mod tests {
             tray: me,
             stop_event: name,
             dir: None,
+            build: github(),
         };
         let run = Run::new(TestOs::default());
         let setter = thread::spawn(move || {
@@ -1546,6 +2074,7 @@ mod tests {
             tray,
             stop_event: name,
             dir: None,
+            build: github(),
         };
         let run = Run::new(TestOs::default());
         let ender = thread::spawn(move || {
@@ -2234,12 +2763,13 @@ mod tests {
     const ROLE_BAD_ARGS: u32 = 12;
     const ROLE_NO_EVENT: u32 = 13;
     const ROLE_NO_FOLDERS: u32 = 14;
+    const ROLE_OTHER_BUILD: u32 = 15;
     /// How long the guard role lingers after its stop, so a test sees it leaving.
     const ROLE_LINGER_MS: u64 = 500;
 
     /// The child role. Started with `role_lead()` and then `wakeshot-recovery-sleep-ms=<ms>`, it sleeps; with
-    /// `--guard <pid> <start> <event> <data folder> <journal folder>`, it is a guard that waits as the real one does
-    /// and exits with its wake as the code. Started any other way it ends at once.
+    /// `--guard <pid> <start> <event> <data folder> <journal folder> build=<build>`, it is a guard that waits as the
+    /// real one does and exits with its wake as the code. Started any other way it ends at once.
     #[test]
     #[ignore = "a child role for the other tests of this module"]
     fn child_role() {
@@ -2260,6 +2790,9 @@ mod tests {
         // The tray passes its own folders, which this process, with the same environment, reads the same.
         if guard.dir.is_none() || guard.dir != DataDir::real().ok() {
             std::process::exit(ROLE_NO_FOLDERS as i32);
+        }
+        if args.last() != Some(&OsString::from("build=github")) {
+            std::process::exit(ROLE_OTHER_BUILD as i32);
         }
         if StopEvent::open(&guard.stop_event).is_err() {
             std::process::exit(ROLE_NO_EVENT as i32);
@@ -2358,6 +2891,33 @@ mod tests {
             .iter()
             .filter(|(_, _, text)| text.contains(part))
             .count()
+    }
+
+    /// A tray passes its own build and that build's folders to its guard.
+    #[test]
+    fn tray_guard_names_its_build() {
+        let me = process::current().unwrap();
+        let mut guard = TrayGuard::new(this_exe(), me, Arc::new(MemoryLog::default()));
+        let event = format!("{STOP_EVENT_PREFIX}{}.1", me.pid);
+        // This test process is the GitHub build, and so is a tray in it.
+        let args = guard.args(event.clone());
+        assert_eq!(args.build, github());
+        assert_eq!(args.dir, DataDir::for_flavor(&Flavor::Github).ok());
+        assert!(args.dir.is_some());
+
+        let GuardBuild::Named(flavor) = store(STORE_FULL) else {
+            unreachable!("a named build");
+        };
+        guard.flavor = flavor.clone();
+        let args = guard.args(event);
+        assert_eq!(args.build, GuardBuild::Named(flavor.clone()));
+        assert_eq!(args.dir, DataDir::for_flavor(&flavor).ok());
+        let line = args.command();
+        assert_eq!(
+            line.last().unwrap().to_str(),
+            Some("build=store:Haik.Wakeshot_1.0.0.0_x64__ys8fx5e73rvh0")
+        );
+        assert_eq!(GuardArgs::parse(&line[1..]), Ok(args));
     }
 
     #[test]

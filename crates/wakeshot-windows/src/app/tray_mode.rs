@@ -573,9 +573,9 @@ where
     Ended::Code(code)
 }
 
-/// The events `Dispatcher::new` feeds before any other, in the order `event.rs` promises the core: `Started`, then
-/// `Session(Locked)`, `JournalCorrupt` and `Updated`, then `OtherCopy` (the Store build found the GitHub build
-/// installed), each only when it applies. The dispatcher sorts them again.
+/// The events `Dispatcher::new` feeds before any other, in the order `event.rs` promises the core: `Session(Locked)`,
+/// `Started`, `JournalCorrupt` and `Updated`, then `OtherCopy` (the Store build found the GitHub build installed), each
+/// but `Started` only when it applies. The dispatcher sorts them again.
 fn first_events(
     started: Event,
     locked: bool,
@@ -583,10 +583,11 @@ fn first_events(
     updated: Option<String>,
     other_copy: bool,
 ) -> Vec<Event> {
-    let mut first = vec![started];
+    let mut first = Vec::new();
     if locked {
         first.push(Event::Session(SessionChange::Locked));
     }
+    first.push(started);
     if corrupt {
         first.push(Event::JournalCorrupt);
     }
@@ -1917,7 +1918,7 @@ mod tests {
     }
 
     #[test]
-    fn updated_comes_after_started_locked_and_journal_corrupt_never_first() {
+    fn updated_comes_after_locked_started_and_journal_corrupt_never_first() {
         let started = Start::default().into_event();
         let updated = Event::Updated {
             version: "1.1.0".to_owned(),
@@ -1930,8 +1931,8 @@ mod tests {
         assert_eq!(
             first_events(started.clone(), true, false, v(), false),
             [
-                started.clone(),
                 Event::Session(SessionChange::Locked),
+                started.clone(),
                 updated.clone()
             ]
         );
@@ -1942,8 +1943,8 @@ mod tests {
         assert_eq!(
             first_events(started.clone(), true, true, v(), false),
             [
-                started.clone(),
                 Event::Session(SessionChange::Locked),
+                started.clone(),
                 Event::JournalCorrupt,
                 updated
             ]
@@ -1966,8 +1967,8 @@ mod tests {
         assert_eq!(
             first_events(started.clone(), true, true, None, true),
             [
-                started,
                 Event::Session(SessionChange::Locked),
+                started,
                 Event::JournalCorrupt,
                 Event::OtherCopy
             ]

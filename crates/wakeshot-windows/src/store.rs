@@ -80,12 +80,17 @@ impl DataDir {
     /// The real folders of the build that runs ([`Flavor::detect`]); in debug builds `WAKESHOT_DATA_DIR` wins and
     /// holds everything, the journal too, so tests never touch a real folder.
     pub fn real() -> Result<Self, WinError> {
+        Self::for_flavor(Flavor::detect())
+    }
+
+    /// [`DataDir::real`] of a given build: the guard's, which follows the build its command line names.
+    pub fn for_flavor(flavor: &Flavor) -> Result<Self, WinError> {
         let over = if cfg!(debug_assertions) {
             std::env::var_os(DATA_DIR_ENV)
         } else {
             None
         };
-        Self::real_for(Flavor::detect(), over)
+        Self::real_for(flavor, over)
     }
 
     /// [`DataDir::real`] with `dry-run` added under both folders.
@@ -1547,8 +1552,14 @@ mod tests {
         let dry = dir.clone().dry_run_of();
         assert!(dry.root().ends_with(r"Wakeshot\dry-run"));
         assert_eq!(dry.journal_dir(), dry.root());
-        // `dry_run` follows `real`, override or not.
+        // `dry_run` follows `real`, override or not, and `real` is the one of this process's build.
         let real = DataDir::real().unwrap();
+        for flavor in [Flavor::Github, store_flavor()] {
+            let over = std::env::var_os(DATA_DIR_ENV).filter(|_| cfg!(debug_assertions));
+            let want = DataDir::real_for(&flavor, over).unwrap();
+            assert_eq!(DataDir::for_flavor(&flavor), Ok(want), "{flavor:?}");
+        }
+        assert_eq!(DataDir::for_flavor(&Flavor::Github), Ok(real.clone()));
         let dry = DataDir::dry_run().unwrap();
         assert_eq!(dry.root(), real.root().join("dry-run"));
         assert_eq!(dry.journal_dir(), real.journal_dir().join("dry-run"));

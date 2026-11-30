@@ -111,7 +111,7 @@ pub fn on_console() -> Result<bool, WinError> {
 }
 
 /// This session's lock state now (`WTSSessionInfoEx`, `SessionFlags`). `None` when the query fails or the state is
-/// unknown. Tray startup feeds `Session(Locked)` right after `Started` on `Some(true)`.
+/// unknown. Tray startup feeds `Session(Locked)` right before `Started` on `Some(true)`.
 pub fn locked_now() -> Option<bool> {
     let mut buffer = PWSTR::null();
     let mut bytes = 0u32;

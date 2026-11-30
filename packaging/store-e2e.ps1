@@ -27,7 +27,7 @@ The steps:
    LocalState, a start header that names the Store build and the package. One screen capture of the corner where
    notices show, when the screen is not locked. The startup task's state before and after the first start (step 10).
 2. `wakeshot keep-awake 30m`: the copy's lid action and battery sleep change, the journal is in %USERPROFILE%\.wakeshot,
-   no RunOnce value in the real HKCU, a guard runs with the package identity and names both folders.
+   no RunOnce value in the real HKCU, a guard runs, and its command line names both folders and the Store build.
 3. `wakeshot keep-awake off`: values back, the journal and its folder gone, the guard gone.
 4. `wakeshot run` of a probe (a small C# exe, compiled here with the .NET Framework's csc) that writes an HKCU value and
    a new folder under %LOCALAPPDATA%, prints its package identity and exits 300: no identity, real writes, output
@@ -1084,11 +1084,13 @@ static class Probe {
     Test-Check 'step 2: no WakeshotRestore RunOnce value in the real HKCU' ($null -eq (Get-RegValue $RunOnceSub 'WakeshotRestore')) 'the value is there'
     if ($guard) {
         $gid = [int]$guard.ProcessId
-        Test-Check 'step 2: the guard has the package identity' ([StoreE2e.Native]::PackageOf($gid) -eq $script:OldFull) ([StoreE2e.Native]::PackageOf($gid))
+        # A fact to record, not a rule: the guard follows the build on its command line, never its own identity.
+        Info "step 2: the guard's package, read from outside: $([StoreE2e.Native]::PackageOf($gid))"
         Test-Check 'step 2: the guard runs at Medium' ([StoreE2e.Native]::Integrity($gid) -like 'Medium*') ([StoreE2e.Native]::Integrity($gid))
         $line = $guard.CommandLine
         $named = $line.IndexOf($LocalState, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $line.IndexOf($JournalDir, [StringComparison]::OrdinalIgnoreCase) -ge 0
         Test-Check 'step 2: the guard names LocalState and the journal folder' $named $line
+        Test-Check 'step 2: the guard names the Store build' ($line -match "\sbuild=store:$([regex]::Escape($script:OldFull))\s*$") $line
         Test-Check "step 2: the guard's parent is Explorer" ([int]$guard.ParentProcessId -eq [StoreE2e.Native]::ShellPid()) "parent $($guard.ParentProcessId), Explorer $([StoreE2e.Native]::ShellPid())"
     }
     Test-Check 'step 2: LocalState\holds\keep-awake.json' (Test-Path -LiteralPath (Join-Path $Holds 'keep-awake.json')) 'missing'
@@ -1096,6 +1098,7 @@ static class Probe {
     $text = Read-Text $StoreLog $logFrom
     Show-Lines 'step 2: log lines' $text
     Test-Check "step 2: the guard's lines are in LocalState's log" ($text -match "guard\s+INFO\s+recovery: guard started for tray pid $id ") 'no guard start line there'
+    Test-Check 'step 2: the guard took the Store build from its line' ($text -match "recovery: guard started for tray pid $id .*, build store:$([regex]::Escape($script:OldFull))\s") 'its start line names another build'
     Test-Check "step 2: nothing new in the GitHub build's log" ((Get-FileLength $GithubLog) -eq $githubFrom) "$GithubLog grew"
     Test-RealPlan 'step 2'
 

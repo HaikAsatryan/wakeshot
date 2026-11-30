@@ -23,7 +23,7 @@ use wakeshot_core::files::StateFile;
 use wakeshot_core::holds::file::format_expires;
 use wakeshot_core::text;
 use wakeshot_core::view::KeepAwake;
-use wakeshot_windows::clock;
+use wakeshot_windows::{clock, session};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowThreadProcessId,
@@ -132,6 +132,10 @@ fn real_e2e_start_writes_state_and_a_second_start_exits_at_once() {
 #[ignore = "starts the dry-run tray, whose icon shows on the taskbar: run by hand, alone"]
 fn real_e2e_first_run_notice_once_then_none() {
     if skip() {
+        return;
+    }
+    if session::locked_now() == Some(true) {
+        eprintln!("skipped: the screen is locked, so the first-run notice waits for the unlock");
         return;
     }
     let data = TempData::new("first-run");
