@@ -978,8 +978,8 @@ fn clean_on_disk(dir: &DataDir, step: DataFolder) -> Vec<Undeleted> {
     if !undeleted.is_empty() {
         return undeleted;
     }
-    // Every process opens the log with delete sharing, so this hook's own open handle does not stop the delete
-    // (tested, `real_delete_all_takes_the_open_log_too`).
+    // A process has the log open only while it writes a line, with delete sharing, so this hook's own log does not stop
+    // the delete (tested, `real_delete_all_takes_the_open_log_too`).
     let last = [
         (log_file.as_path(), false, "DeleteFileW"),
         (logs.as_path(), true, "RemoveDirectoryW"),

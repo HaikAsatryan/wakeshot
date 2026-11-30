@@ -34,7 +34,7 @@ Needs `vpk` 1.2.161 (`dotnet tool install -g vpk --version 1.2.161`), the same v
 
 ```powershell
 cargo build --release --locked --target x86_64-pc-windows-msvc -p wakeshot-tray -p wakeshot-cli
-./packaging/pack.ps1 -Version 0.1.0 -Cpu x64 -ExeDir target/x86_64-pc-windows-msvc/release -OutDir <new folder> -Icon assets/wakeshot.ico
+./packaging/pack.ps1 -Version 1.0.0 -Cpu x64 -ExeDir target/x86_64-pc-windows-msvc/release -OutDir <new folder> -Icon assets/wakeshot.ico
 ```
 
 - `-OutDir` must be new or empty, so an old file never passes for a new one.
@@ -65,8 +65,8 @@ it moves that folder aside first.
 4. Tag that commit and push the tag:
 
    ```powershell
-   git tag v0.1.0
-   git push origin v0.1.0
+   git tag v1.0.0
+   git push origin v1.0.0
    ```
 
    The run fails at once when the tag is not `v` plus the `Cargo.toml` version.

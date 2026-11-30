@@ -14,7 +14,7 @@ deletes the data folder, and a journal in it would make the install and uninstal
 it only for a user where Wakeshot was never installed: a CI runner, or a test account.
 
 .EXAMPLE
-./packaging/smoke-test.ps1 -Setup out/x64/HaikAsatryan.Wakeshot-win-x64-Setup.exe -Version 0.1.0
+./packaging/smoke-test.ps1 -Setup out/x64/HaikAsatryan.Wakeshot-win-x64-Setup.exe -Version 1.0.0
 #>
 [CmdletBinding()]
 param(

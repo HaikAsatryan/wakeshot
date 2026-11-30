@@ -15,7 +15,7 @@ app id's IconUri at it, so the header of each Wakeshot notice shows the app icon
 NoticeAppId). Velopack then puts it in place with each install and update and removes it with the app.
 
 .EXAMPLE
-./packaging/pack.ps1 -Version 0.1.0 -Cpu x64 -ExeDir target/x86_64-pc-windows-msvc/release -OutDir out/x64 -Icon assets/wakeshot.ico
+./packaging/pack.ps1 -Version 1.0.0 -Cpu x64 -ExeDir target/x86_64-pc-windows-msvc/release -OutDir out/x64 -Icon assets/wakeshot.ico
 #>
 [CmdletBinding()]
 param(

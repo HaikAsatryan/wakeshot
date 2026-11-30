@@ -2684,10 +2684,10 @@ mod tests {
         assert_originals(&fake, "restore-only form");
     }
 
-    /// The guard keeps its log open for as long as it runs, and in the Store build the log is in LocalState, which a
-    /// removal deletes while a guard may still run. A file held open without delete sharing would keep the file and
-    /// its folder (research "MSIX: children, named objects, LocalState and reset", "Removal and a file held open"); the
-    /// log's handle lets the whole folder go.
+    /// In the Store build the log is in LocalState, which a removal deletes while a guard may still run. A file held
+    /// open without delete sharing would keep the file and its folder (research "MSIX: children, named objects,
+    /// LocalState and reset", "Removal and a file held open"). The guard's log opens its file only for each line, with
+    /// delete sharing, so a guard that still logs lets the whole folder go.
     #[test]
     fn an_open_guard_log_never_keeps_its_folder() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -2701,7 +2701,7 @@ mod tests {
         assert!(data.logs().join("wakeshot.log").is_file());
         fs::remove_dir_all(&local_state).expect("the folder goes while the log is open");
         assert!(!local_state.exists());
-        // The log handle still takes lines; they go nowhere.
+        // The log still takes lines; they go nowhere.
         log.line(Level::Info, AREA, "after the folder went");
 
         // The check above is not empty: a file held without delete sharing keeps the folder.

@@ -19,7 +19,7 @@ body:
       label: Diagnostics file
       description: >-
         Drag the `wakeshot-diagnostics-....txt` file here. Read it first if you like. If you cannot make it, paste
-        the lines around the problem from `%LocalAppData%\Wakeshot\logs\wakeshot.log` in the Log box at the end.
+        the lines around the problem from the log (`wakeshot log` opens it) in the Log box at the end.
     validations:
       required: false
 
@@ -29,8 +29,22 @@ body:
       label: Wakeshot version
       description: >-
         The diagnostics file says it on its first lines. Without it: the log says it each time Wakeshot starts, as
-        `Wakeshot 0.1.0 starts`; `wakeshot log` opens the log.
-      placeholder: 0.1.0
+        `Wakeshot 1.0.0 starts`; `wakeshot log` opens the log.
+      placeholder: 1.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: build
+    attributes:
+      label: Which build
+      description: >-
+        The diagnostics file says it in its `Package` line. Without it: the log has the same line each time Wakeshot
+        starts. It says `GitHub build` or `Store build`.
+      options:
+        - GitHub build
+        - Microsoft Store build
+        - Not sure
     validations:
       required: true
 
@@ -83,7 +97,6 @@ body:
     attributes:
       label: Log
       description: >-
-        Only without the diagnostics file: the lines around the problem from
-        `%LocalAppData%\Wakeshot\logs\wakeshot.log`. It holds no prompts or full command lines, but read it first and
-        remove anything private, such as your user name in a path.
+        Only without the diagnostics file: the lines around the problem from the log (`wakeshot log` opens it). It holds
+        no prompts or full command lines, but read it first and remove anything private, such as your user name in a path.
       render: text

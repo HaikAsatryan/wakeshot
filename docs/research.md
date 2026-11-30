@@ -4686,11 +4686,12 @@ behavior comes from its source.
   poll` waits while it is `CommitStarted` and returns -1 on `CommitFailed`. The default log level is Critical, so
   logger lines, the upload URL among them, print only with `--verbose`. **Verified** (source and Learn); not run.
   The `store` job uses this flow, tested only against a fake `msstore`.
-- **Partner Center as the repo owner saw it (told by the owner on 2026-11-30; the Identifiers page from the owner's screenshot).** The form that
-  makes the Entra directory asks for a business name, an address and a card, and an individual can fill it in; whether
-  the card is charged was not seen. The new directory did not show in **Tenants** at first. **Add new key** makes the key
-  at once. **Identifiers** shows the Windows publisher ID and the phone publisher ID only, not the Seller ID. The owner
-  found the Seller ID after being sent to **Legal info**; the page that showed it: **not verified**.
+- **Partner Center as the repo owner saw it (told by the owner on 2026-11-30; the Identifiers page from the owner's
+  screenshot).** The form that makes the Entra directory asks for a business name, an address and a card, and an
+  individual can fill it in; whether the card is charged was not seen. The new directory did not show in **Tenants**
+  at first. **Add new key** makes the key at once. **Identifiers** shows the Windows publisher ID and the phone
+  publisher ID only, not the Seller ID. The owner found the Seller ID after being sent to **Legal info**; the page
+  that showed it: **not verified**.
 - **CI.** `CI=true` (GitHub sets it) or `TF_BUILD=true` makes the CLI skip every browser launch and its "Press Enter"
   prompt. `msstore reconfigure` asks nothing when the tenant, seller and client IDs and a secret are all given.
   **Verified** (source).
