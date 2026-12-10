@@ -28,7 +28,12 @@ Paste this line into PowerShell, not as administrator:
 irm https://haikasatryan.github.io/wakeshot/install.ps1 | iex
 ```
 
-It installs the latest release and starts Wakeshot. To read the script first, run the line without `| iex`.
+On Windows 11 24H2 or later it installs Wakeshot from the Microsoft Store with winget. Without winget, on an older
+Windows, or when the Store is blocked, it installs the latest release from GitHub. Either way it starts Wakeshot. To
+read the script first, run the line without `| iex`.
+
+Or get it from the [Microsoft Store](https://apps.microsoft.com/detail/9P150C6R0511). The Store build needs Windows 11
+24H2 or later, and the Store keeps it up to date.
 
 Or download the Setup from [Releases](https://github.com/HaikAsatryan/wakeshot/releases) and run it:
 `HaikAsatryan.Wakeshot-win-x64-Setup.exe`, or `HaikAsatryan.Wakeshot-win-arm64-Setup.exe` for Windows on Arm. It
@@ -47,7 +52,9 @@ Then start Wakeshot once from the Start menu. From then on it starts by itself e
 <details>
 <summary>What the install sets up, the SmartScreen warning, and updates</summary>
 
-- **The install command** picks the Setup for your PC from what Windows runs on, x64 or ARM64, and downloads it
+- **The install command** first tries the Microsoft Store build through winget, on Windows 11 24H2 or later, and
+  opens it once so it starts at each sign-in. Otherwise it picks the Setup for your PC from what Windows runs on, x64
+  or ARM64, and downloads it
   from the latest release with that release's `SHA256SUMS.txt`. It runs the Setup silently only when the Setup's
   SHA-256 matches, then starts Wakeshot. In a PowerShell that runs as administrator it stops and installs nothing:
   Wakeshot must install and run as you. Every release from v0.1.0 on has `SHA256SUMS.txt`, so you can check a
@@ -67,8 +74,10 @@ Then start Wakeshot once from the Start menu. From then on it starts by itself e
   the Setup that carried Windows' mark for downloaded files; the download from Releases may look different. The
   install command skips this warning: a file PowerShell downloads has no such mark. Signing comes through SignPath
   Foundation's free program once Wakeshot has users; signed builds then show "SignPath Foundation" as the publisher.
+  The Microsoft Store build is signed by Microsoft.
 - **Updates.** Wakeshot updates itself, also when winget installed it, so `winget upgrade --all` skips it. More in
-  [Updates and privacy](#updates-and-privacy).
+  [Updates and privacy](#updates-and-privacy). The Microsoft Store build is updated by the Store
+  ([how](#the-microsoft-store-build)).
 
 </details>
 
