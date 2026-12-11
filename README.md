@@ -29,8 +29,8 @@ irm https://haikasatryan.github.io/wakeshot/install.ps1 | iex
 ```
 
 On Windows 11 24H2 or later it installs Wakeshot from the Microsoft Store with winget. Without winget, on an older
-Windows, or when the Store is blocked, it installs the latest release from GitHub. Either way it starts Wakeshot. To
-read the script first, run the line without `| iex`.
+Windows, when the Store is blocked, or over Wakeshot from GitHub, it installs the latest release from GitHub. Either
+way it starts Wakeshot. To read the script first, run the line without `| iex`.
 
 Or get it from the [Microsoft Store](https://apps.microsoft.com/detail/9P150C6R0511). The Store build needs Windows 11
 24H2 or later, and the Store keeps it up to date.

@@ -175,8 +175,11 @@ $cases = @(
     @{ Name = 'says so when the Store build does not start'; Winget = '0x00000000'; Store = $true; TrayStarts = $false
         Fetches = $false; Expect = 'installed from the Microsoft Store, but it did not start' }
     @{ Name = 'does not take a running GitHub tray for the Store build'; Winget = '0x00000000'; Store = $true
-        Installed = $true; TrayUp = $true; TrayStarts = $false; Fetches = $false
+        TrayUp = $true; TrayStarts = $false; Fetches = $false
         Expect = 'installed from the Microsoft Store, but it did not start' }
+    @{ Name = 'goes to the Setup when Wakeshot from GitHub is installed'; Winget = '0x8A15002B'; Installed = $true
+        Expect = 'Wakeshot from GitHub is installed on this PC, and winget takes it for the Microsoft Store build\. Installing the Setup from GitHub.*installed and running'
+        NotExpect = 'from the Microsoft Store and running|already installed'; Runs = $true }
     @{ Name = 'falls back when the Store does not have Wakeshot'
         Expect = 'did not find Wakeshot in the Microsoft Store\. Installing the Setup from GitHub.*9\.9\.9 is installed and running'; Runs = $true }
     @{ Name = 'falls back without winget'; Winget = $null
@@ -281,7 +284,7 @@ try {
         if ($output -notmatch "(?s)$($spec.Expect)") { [void] $problems.Add("output lacks /$($spec.Expect)/") }
         if ($spec.NotExpect -and $output -match $spec.NotExpect) { [void] $problems.Add("output has /$($spec.NotExpect)/") }
         $wingetRuns = @(if (Test-Path -LiteralPath $wingetLog) { Get-Content -LiteralPath $wingetLog })
-        $wantWinget = $live -and -not $spec.Admin -and $build -ge 26100 -and $winget -and $winget -ne 'broken'
+        $wantWinget = $live -and -not $spec.Admin -and $build -ge 26100 -and $winget -and $winget -ne 'broken' -and -not $spec.Installed
         if (-not $live -and $c.BuildRead) { [void] $problems.Add('read the Windows build with the Store switch off') }
         if ($wingetRuns.Count -ne [int] $wantWinget) { [void] $problems.Add("winget runs: $($wingetRuns.Count)") }
         if (@($wingetRuns | Where-Object { $_ -cne $wingetArgs }).Count) { [void] $problems.Add("winget got: $wingetRuns") }

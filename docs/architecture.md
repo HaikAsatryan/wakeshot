@@ -878,9 +878,12 @@ handover live"):
   only inside a handover, for under 0.25 s.
 - With the screen locked, the Store tray showed neither its first-run notice nor "Two copies of Wakeshot".
 - `UninstallString` named an `Update.exe` that is there.
+- A real sign-in with both builds (2026-12-11, after a Windows Update restart): the GitHub tray from its Run value
+  exited without opening anything, the Store tray started from its startup task, and its "Two copies of Wakeshot" notice
+  waited until the user was back. A click and a Yes ran Velopack's uninstall, which removed every piece of the GitHub
+  build; the Store tray went on (research "The Store listing live: winget's matches and the install command").
 
-Not tested: a real sign-in with both builds (both startup entries at once); ARM64; the notices after an unlock, and a
-click on "Two copies of Wakeshot", also as the older of two banners; a first Store start opened by a GitHub tray (a
+Not tested: ARM64; a click on "Two copies of Wakeshot" as the older of two banners; a first Store start opened by a GitHub tray (a
 first start through the same `shell:AppsFolder` target did turn the startup task on, research "Store build end to end
 (2026-11-27)"); a quit slower than 0.1 s, so neither of the two waits; a Store app that does not open, so not the watch;
 an elevated GitHub tray; an update, not a Setup run, from 0.1.0 to 1.0.0. The handover's rules have unit tests (research

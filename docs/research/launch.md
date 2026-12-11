@@ -469,6 +469,17 @@ ones in the table), after the first submission by hand; later submissions go liv
   it (winget-cli source, read by the helper). So when the Store app and `winget upgrade --all` both install through
   winget's code, one waits for the other; it is not MSI's `_MSIExecute` mutex. That the Store's own Win32 installs go
   through winget's code is reported (a Microsoft manager quoted by Windows Latest, 2024), not verified.
+- Wakeshot's own case, seen 2026-12-10 (winget 1.30.320, build 26300), the day the Store listing went live. With only
+  the GitHub build 1.0.0 installed, winget matched it to the Store entry: `winget list Wakeshot` and `winget list --id
+  9P150C6R0511` show `Wakeshot 9P150C6R0511 1.0.0 msstore`; `winget list --id HaikAsatryan.Wakeshot` shows
+  `ARP\User\X64\HaikAsatryan.Wakeshot 1.0.0` with no source. `winget install --id 9P150C6R0511 --source msstore` then
+  went to upgrade ("Found an existing package already installed... No available upgrade found") and installed
+  nothing. The Store app installed the Store build. With only the Store build, `winget list` shows `9P150C6R0511
+  1.0.0.0 msstore` and no upgrade. So #4347's matching holds here too. Not seen: winget's outputs with both builds
+  installed (both were installed 2026-12-10 to 12-11 for the "Two copies" click, but winget was not asked then), and
+  `winget upgrade` with a newer Store version than the GitHub install; the worst case above (the Store build installed
+  beside a GitHub install) stays inferred. After the click removed the GitHub build (2026-12-11), `winget list
+  Wakeshot` shows only the `msstore` line again (`docs/research.md`, "The Store listing live").
 
 ### Listing needs (for later)
 

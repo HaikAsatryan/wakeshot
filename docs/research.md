@@ -4589,6 +4589,42 @@ release.
   shell:AppsFolder\<family>!App` counts as the first launch that turns on the startup task (seen since: "Store build end
   to end", "Startup task").
 
+### The Store listing live: winget's matches and the install command (2026-12-10)
+
+Seen on the test laptop (Windows build 26300, winget 1.30.320) on the day the listing went live, with Haik's GitHub
+install 1.0.0 and then the Store build 1.0.0.0. Details in `docs/research/launch.md`, "winget and the Store side by
+side".
+
+- **winget ties a GitHub install to the Store entry.** With only the GitHub build installed, `winget list Wakeshot`
+  and `winget list --id 9P150C6R0511` both show it as `Wakeshot 9P150C6R0511 1.0.0 msstore`. `winget list --id
+  HaikAsatryan.Wakeshot` shows `ARP\User\X64\HaikAsatryan.Wakeshot 1.0.0` with no source (winget-pkgs has no
+  manifest yet). So the open question in "The install command's Store path" is settled the other way round: winget
+  ties the GitHub build's uninstall entry to the `msstore` entry.
+- **So the install command fails over a GitHub install.** `winget install --id 9P150C6R0511 --source msstore --exact`
+  (run by the live install command at Medium, through Explorer) printed "Found an existing package already
+  installed. Trying to upgrade the installed package... No available upgrade found." and installed nothing (no
+  package after). The script took that code as "already installed" and printed "Wakeshot is installed from the
+  Microsoft Store, but it did not start." Fixed the same day: with the GitHub build's uninstall entry there, the
+  script skips winget and goes on with the Setup, with one line of why (a case in `packaging/install-script-test.ps1`
+  that fails on the old script).
+- **With only the Store build**: `winget list` shows `Wakeshot 9P150C6R0511 1.0.0.0 msstore`, `--id
+  HaikAsatryan.Wakeshot` finds nothing, and `winget upgrade --include-unknown` has no Wakeshot line.
+- **A real sign-in with both builds, and the "Two copies" click (2026-12-11).** Haik ran the GitHub 1.0.0 Setup over
+  the Store build (12-10 17:05). Windows Update restarted the PC at 05:54 (System event 1074) and signed him in by
+  itself. The GitHub tray started from its Run value (05:56:46) and exited at once, opening nothing: the Store build
+  "is installed and has run before, and this tray started at sign-in". The Store tray started 33 s later (parent
+  `sihost.exe`, no arguments; it writes no Run value, so its startup task started it), found the GitHub build and held
+  the notice until Haik was back (10:07:48; the core holds notices only while the session is locked or another
+  session has the screen, so a lock after the automatic sign-in is **inferred**, the log has no lock line). The banner
+  faded unclicked and was gone: a balloon is not kept in the notification centre ("Manual checklist on the test
+  laptop", "Screen session of 2026-11-05"). A new start showed it again at once; a click and a Yes started `Update.exe --uninstall` through
+  Explorer, and Velopack's own log shows the uninstall hook (108 ms), the Start menu shortcut, the install folder and
+  the uninstall key removed, "Finished successfully" within 1 s. After: no uninstall key, install folder,
+  `%LOCALAPPDATA%\Wakeshot`, Run value, RunOnce value, Path entry, shortcut or notice app id; one Store tray, still
+  holding, with Haik's originals in its journal; `winget list Wakeshot` shows only the `msstore` line. **Seen.**
+- **Not seen:** winget's outputs with both builds installed (they were not recorded while both were there), and what
+  `winget upgrade` does when the Store has a newer version than a GitHub install.
+
 ### MSIX package logos, listing images and the pack script (2026-11-22)
 
 For `packaging/msix/` and `packaging/store/images/`. Learn read 2026-11-21 UTC

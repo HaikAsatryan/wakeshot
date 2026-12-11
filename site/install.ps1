@@ -9,7 +9,8 @@
 #   2. Once Wakeshot is in the Microsoft Store ($storeLive below), on Windows 11 24H2 or later, with winget, installs
 #      it from there: "winget install --id 9P150C6R0511 --source msstore". Then it opens Wakeshot once, so that it
 #      starts at each sign-in, and stops. When the Store build is already installed, it only opens it. Without winget,
-#      on an older Windows, or when winget fails, it says why in one line and goes on with the Setup from GitHub:
+#      on an older Windows, when Wakeshot from GitHub is installed, or when winget fails, it says why in one line and
+#      goes on with the Setup from GitHub:
 #   3. Picks the Setup for this PC, x64 or ARM64, and finds the latest release on GitHub.
 #   4. Downloads that release's SHA256SUMS.txt, then its Setup, into a new folder in %LOCALAPPDATA%.
 #   5. Checks the Setup's SHA-256 against SHA256SUMS.txt. When the file or the Setup's line is missing, or the hash
@@ -105,6 +106,10 @@
                 $why = "the Microsoft Store build needs Windows 11 24H2 or later, and this PC runs build $build"
             } elseif (-not $winget) {
                 $why = 'winget is not on this PC'
+            } elseif (Get-TrayPath) {
+                # winget takes the GitHub build's uninstall entry for the Store package, so its install turns into an
+                # upgrade that finds nothing newer and installs nothing (docs/research.md, "The Store listing live").
+                $why = 'Wakeshot from GitHub is installed on this PC, and winget takes it for the Microsoft Store build'
             } else {
                 Write-Host 'Installing Wakeshot from the Microsoft Store with winget...'
                 try {

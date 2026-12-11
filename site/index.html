@@ -211,7 +211,7 @@
       <p>Paste this line into PowerShell, not as administrator:</p>
       <pre><code>irm https://haikasatryan.github.io/wakeshot/install.ps1 | iex</code></pre>
       <!-- if store -->
-      <p>On Windows 11 24H2 or later it installs Wakeshot from the Microsoft Store with winget and starts it. Without winget, on an older Windows, or when the Store is blocked, it picks the Setup for your PC, x64 or ARM64, downloads it from the latest release, checks it against the release's <a href="https://github.com/HaikAsatryan/wakeshot/releases/latest/download/SHA256SUMS.txt">SHA-256 list</a>, installs Wakeshot for your user and starts it. To read the script first, run the line without <code>| iex</code>, or download <a href="install.ps1">install.ps1</a>.</p>
+      <p>On Windows 11 24H2 or later it installs Wakeshot from the Microsoft Store with winget and starts it. Without winget, on an older Windows, when the Store is blocked, or over Wakeshot from GitHub, it picks the Setup for your PC, x64 or ARM64, downloads it from the latest release, checks it against the release's <a href="https://github.com/HaikAsatryan/wakeshot/releases/latest/download/SHA256SUMS.txt">SHA-256 list</a>, installs Wakeshot for your user and starts it. To read the script first, run the line without <code>| iex</code>, or download <a href="install.ps1">install.ps1</a>.</p>
       <p>Or open the Store page yourself: <a href="https://apps.microsoft.com/detail/9P150C6R0511">Get it from Microsoft Store</a>. The Store build needs Windows 11 24H2 or later, and the Store keeps it up to date.</p>
       <!-- end if -->
       <!-- if not store -->
