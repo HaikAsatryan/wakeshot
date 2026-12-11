@@ -92,7 +92,8 @@ if ($FromDir) {
             # The public URL, the same one the manifest gives winget.
             $url = "https://github.com/$Repo/releases/download/v$Version/$name"
             $file = Join-Path $download $name
-            Invoke-WebRequest -Uri $url -OutFile $file
+            # github.com's edge answered 504 to Setup downloads on 2026-11-08; a short miss must not fail a release.
+            Invoke-WebRequest -Uri $url -OutFile $file -MaximumRetryCount 3 -RetryIntervalSec 10
             $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
             # GitHub keeps its own SHA-256 of each asset; a mismatch means the download is not the uploaded file.
             $digest = $asset[0].PSObject.Properties['digest']
