@@ -20,18 +20,18 @@ apps on the Mac use (about 65 apps' icons from the Mac App Store and their repos
 | Name | Hex | Where |
 |---|---|---|
 | Plate | `#628C2B` to `#3E7C3B` | The app icon's plate, top left to bottom right, at 120 degrees as CSS reads the angle |
-| Plate shade | `#2C5A26` | The bottom of the plate, lit frames only |
-| Light core | `#FFFBE8` | The middle of the light; the bar's right end (the bar runs from white) |
-| Light edge | `#FFEA9C` | The light's edge in small frames, its glow and bloom; the page's step numbers and dark focus ring |
+| Plate shade | `#2C5A26` | The bottom of the plate, lit frames only; the page's plate in the dark theme |
+| Light core | `#FFFBE8` | The middle of the light; the bar's right end (the bar runs from white); text and the install command's box on the page's plate |
+| Light edge | `#FFEA9C` | The light's edge in small frames, its glow and bloom; the page's focus ring on its plate and on the dark page |
 | Lit rim | `#F7DC7F` | The light's outermost ring in lit frames (30 px and up), so the lit light keeps a warm edge |
 | Holding on dark | `#B6E05A` | The tray light while holding, dark taskbar; links and buttons on the dark page; the video's accent |
 | Holding on light | `#3B7A2A` | The tray light while holding, light taskbar |
-| Link on light | `#33701F` | Links, buttons and focus ring on the light page; the step number discs on both pages |
+| Link on light | `#33701F` | Links and focus ring on the light page; the page's plate in the light theme |
 | Glyph ink | `#FFFFFF`, `#1A1A1A` | The tray line and outline on a dark and on a light taskbar, as Windows' own glyphs |
 
-Page, light: page `#FBFCF7`, text `#1A1D17`, muted `#525C49`, panel `#F0F4E8`, line `#D8E0CC`, button text white.
-Page, dark: page `#121610`, text `#EEF2E8`, muted `#B3BCA8`, panel `#1A2017`, line `#2E3829`, button text
-`#121610`. The video and the social card are dark on `#121610`; the video's own tokens (dim `#A3AD99`, panel
+Page, light: page `#FBFCF7`, text `#1A1D17`, muted `#525C49`, panel `#F0F4E8`, line `#D8E0CC`, plate `#33701F`, code
+on the plate `#2C5A26`. Page, dark: page `#121610`, text `#EEF2E8`, muted `#B3BCA8`, panel `#1A2017`, line `#2E3829`,
+plate `#2C5A26`, code on the plate `#21451C`. On both plates: text `#FFFBE8`, muted `#E4EED6`. The video and the social card are dark on `#121610`; the video's own tokens (dim `#A3AD99`, panel
 `#1B2118`, terminal `#0C0F0B`) are in `media/src/theme.ts`. The README loop sits on GitHub's own page colours,
 `#FFFFFF` and `#0D1117`.
 
@@ -61,7 +61,9 @@ simulations:
 | Half rule at 48 px (share of the icon at 3:1), light / dark Start | 69% / 91% | 68% / 87% | 50% |
 | Page text on page, light / dark | 16.53 / 16.12 | 16.47 / 16.05 | 4.5 |
 | Page link on page, light / dark | 5.86 / 12.02 | 5.58 / 11.79 | 4.5 |
-| Step number `#FFEA9C` on its disc `#33701F` (the page's lowest text pair) | 5.03 | 4.61 | 4.5 |
+| Text `#FFFBE8` on the page's plate, light / dark | 5.81 / 7.78 | 5.50 / 7.43 | 4.5 |
+| Muted `#E4EED6` on the page's plate, light / dark (light: the page's lowest text pair) | 5.03 / 6.74 | 4.82 / 6.50 | 4.5 |
+| Focus ring `#FFEA9C` on the page's plate, light / dark | 5.03 / 6.74 | 4.63 / 6.24 | 3.0 |
 | Lockup word on GitHub `#FFFFFF` / `#0D1117` | 17.04 / 16.67 | 17.02 / 16.67 | 4.5 |
 
 The app icon is measured on its drawn pixels, `app_icon(size)` at every frame: each fully covered pixel of a shape
@@ -73,7 +75,7 @@ keeps 3:1. The bloom ends 1.6 light radii from the centre, so at the bar's top e
 bar keeps 3:1 as drawn at every frame. Checked by the `art.rs` tests
 `glyph_contrast_on_taskbars`, `app_icon_contrast` and `half_the_icon_keeps_3_to_1_on_start`, plain and colour-blind
 (the simulation is not rounded to whole levels, so these numbers differ from a rounded run by up to 0.03); by `python
-site/check_page.py --colours site` for the page (every pair, both themes, under the hero's glows too); and by a script
+site/check_page.py --colours site` for the page (every pair, both themes); and by a script
 for the page's colour-blind column (`docs/research.md`).
 
 ## Tray icon
@@ -142,7 +144,7 @@ for the page's colour-blind column (`docs/research.md`).
 
 - **Instrument Sans SemiBold**, tracking -0.01em, version 1.000 from the designer's repo (SIL Open Font License 1.1,
   no Reserved Font Name), self-hosted as WOFF2 in `site/fonts/` and `media/public/fonts/` with `OFL.txt`. Used for the
-  name in the lockup, the page hero, the social card, the video and any later Mac or store picture; Instrument Sans
+  name in the lockup, the page's headings, the social card, the video and any later Mac or store picture; Instrument Sans
   Regular for the other words of the social card and the video. Not used in the Windows app (its UI is the system's
   Segoe UI Variable, like Windows' own apps), in the page's body text (the system font stack) or in the app icon. Why:
   a free font can go into pictures, the video, a web font and a Mac app, while Segoe UI Variable "is not available
@@ -153,8 +155,9 @@ for the page's colour-blind column (`docs/research.md`).
 - **The lockup**: the app icon beside "Wakeshot", the word's cap height 0.46 of the plate and centred on it, 0.26 of
   the plate between them, the word `#1A1D17` on light and `#EEF2E8` on dark. `site/wakeshot-lockup-light.svg` and
   `-dark.svg` (304 x 80 px) carry the letters as outlines, so any viewer draws them. The README header is the lockup
-  in a centred `<h1>`, one `<picture>` with alt "Wakeshot"; the page hero is the same lockup in live text, a row, not
-  the icon over the name. Change it when the lockup sits beside other apps' lockups and looks small.
+  in a centred `<h1>`, one `<picture>` with alt "Wakeshot". The page's footer has the same lockup in live text. At the
+  page's top the light and the bar stand beside the name without the icon's plate, because there the page is the plate:
+  a green icon on the green would fade into it. Change it when the lockup sits beside other apps' lockups and looks small.
 - **The stacked lockup**: the app icon over "Wakeshot", for 16:9 frames, where a row leaves the frame empty above and
   below; the video's end card uses it. The word's cap height 0.36 of the plate (the word set at half the plate's
   side), 0.26 of the plate from the plate's bottom to the word's cap line (the row lockup's gap), the word's ink
@@ -168,8 +171,18 @@ for the page's colour-blind column (`docs/research.md`).
 
 ## Page and media
 
-- The page uses Moss in both themes (colours above), the warm light glowing round the hero's icon, the step numbers as
-  the light on a Moss disc, one interactive colour per theme. No request leaves the page.
+- **The page is the app icon at full size.** Its top and its install section are the Moss plate, in both themes. The
+  icon's light over its line is the chart of a night: the line is the time from 22:00 to 07:30, to scale; the light is on
+  over the stretch where the agent works and an outline over the stretch where the PC sleeps; a second, thin line shows
+  the same night without Wakeshot. Why: it shows what Wakeshot does before a word is read, and no other tool could use
+  the picture. The light, its gap and the bar keep the icon's proportions. Once, as the page opens, the light comes on in
+  place and the night runs along the line; with reduced motion nothing moves. Change it when visitors read the chart as a
+  player or a slider.
+- Filled is yes and outline is no in the comparison, as in the tray; the words stay, so shape and colour are never the
+  only sign. One interactive colour per theme. No scripts, and no request leaves the page.
+- **The Microsoft Store badge** is Microsoft's own drawing, 56 px tall, never recoloured or redrawn, with at least a
+  quarter of its height clear round it, and it links to the listing (`docs/research.md`, "The Store badge"). Never the
+  bag alone on a button of ours: the guidelines allow only the badge.
 - The README loop (`media/out/icon-loop-dark.gif`, `-light.gif`): the tray glyph at 128 px going idle, holding,
   idle; the light comes on in 0.44 s and goes off in 0.8 s, in place; 5 s, on GitHub's page colours, so it shows no
   box. In the video the tray glyph's light comes on in place at 12 s, and the end card's app icon lights the same way.
@@ -202,4 +215,5 @@ the Icon Composer article and WWDC25 sessions 220 and 361, read on the web 2026-
 | `assets/wakeshot.ico`, `assets/wakeshot-notice.png`, `site/favicon.ico` (16, 32, 48), `site/wakeshot.svg`, `site/wakeshot-lockup-light.svg`, `-dark.svg`, the review sheets `docs/research/img/ux/icon-sheet-*.png` and `icon-app.png`, the package logos in `packaging/msix/Assets/`, the Store tile `packaging/store/images/app-tile-300.png` | `art.rs`: `cargo test --locked -p wakeshot-windows tray::art::write_art_files -- --ignored`; golden tests hold each file equal to the art. The three glyph sheets are what `media/scripts/check-art.mjs` holds the media's tray glyphs to. The SVGs are the 256 px frame as shapes, from the same layout and constants; the lockups add the word's outlines, kept in `art.rs` as fixed path data that changes only with the font |
 | `site/social-card.png` | `python site/social_card.py`, from `site/social-card.html` (which shows the dark lockup): run it again after an art change |
 | `media/out/icon-loop-*.gif`, the video and its poster | `npm run loop`, `npm run video` and `npm run poster` in `media/` (`npm run draft` for a draft with stand-ins), drawn from `media/src/art/heldLight.ts`, an exact port of `art.rs`: `node scripts/check-art.mjs` fails on any pixel that differs, and CI runs it (job `art-port`) |
+| `site/microsoft-store-badge.svg` | Microsoft: the English badge, dark, from `https://get.microsoft.com/images/en-us%20dark.svg` (2026-12-14), unchanged but for its line ends (LF, as `.gitattributes` asks) |
 | `site/fonts/`, `media/public/fonts/` | the designer's repo, `Instrument/instrument-sans` at commit `7fa22308`, unchanged |

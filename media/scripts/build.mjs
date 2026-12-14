@@ -2,8 +2,8 @@
 //   node scripts/build.mjs loop     out/icon-loop-light.gif, out/icon-loop-dark.gif (frames from Remotion, the GIF
 //                                   from scripts/lib/gif.mjs so its colours stay exact)
 //   node scripts/build.mjs draft    out/draft/wakeshot-promo-draft.mp4 and its poster (stand-ins allowed, marked)
-//   node scripts/build.mjs video    out/wakeshot-promo.mp4 and out/wakeshot-promo-poster.png (refuses stand-ins)
-//   node scripts/build.mjs poster   out/wakeshot-promo-poster.png only (refuses stand-ins)
+//   node scripts/build.mjs video    out/wakeshot-promo.mp4 and its poster, .png and .jpg (refuses stand-ins)
+//   node scripts/build.mjs poster   out/wakeshot-promo-poster.png and .jpg only (refuses stand-ins)
 //   node scripts/build.mjs states   out/state-<holding|idle|off>-<light|dark>.png: the tray glyph per state for the
 //                                   README's state table, from the art port (no Remotion)
 // MEDIA_CONCURRENCY sets how many frames render at once (default 4, so other work on the laptop keeps its cores).
@@ -113,6 +113,14 @@ const VIDEO_FLAGS = [
   `--concurrency=${concurrency}`,
 ];
 
+/** The poster twice: the PNG for the Store, which takes only PNG, and a light JPEG for the page, where every visit loads it. */
+function posters() {
+  const still = (file, ...flags) =>
+    remotion('still', 'src/index.ts', 'Promo', file, `--frame=${POSTER_FRAME}`, '--props={"draft":false}', ...flags);
+  still('out/wakeshot-promo-poster.png');
+  still('out/wakeshot-promo-poster.jpg', '--image-format=jpeg', '--jpeg-quality=90');
+}
+
 const mode = process.argv[2];
 mkdirSync(join(media, 'out', 'draft'), {recursive: true});
 switch (mode) {
@@ -129,14 +137,14 @@ switch (mode) {
     assertFinal();
     sounds();
     remotion('render', 'src/index.ts', 'Promo', 'out/wakeshot-promo.mp4', '--props={"draft":false}', ...VIDEO_FLAGS);
-    remotion('still', 'src/index.ts', 'Promo', 'out/wakeshot-promo-poster.png', `--frame=${POSTER_FRAME}`, '--props={"draft":false}');
+    posters();
     break;
   case 'states':
     states();
     break;
   case 'poster':
     assertFinal();
-    remotion('still', 'src/index.ts', 'Promo', 'out/wakeshot-promo-poster.png', `--frame=${POSTER_FRAME}`, '--props={"draft":false}');
+    posters();
     break;
   default:
     console.error('usage: node scripts/build.mjs loop|draft|video|poster|states');

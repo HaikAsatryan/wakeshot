@@ -7,9 +7,8 @@ critical visuals and text in the top two-thirds". So the pictures carry no text 
 listing fields, in packaging/store/listing/), and each group sits a little above the middle.
 
 The captures are the README's and the video's, taken at 200% display scale, and are placed pixel for pixel, never
-scaled, so the menu text stays sharp. The background is the page's hero (site/style.css, docs/brand.md): the page
-colour, the faint moss haze along the top and the cream glow, here behind the captures, with an ordered dither so the
-glow shows no bands.
+scaled, so the menu text stays sharp. The background is the page's colour (docs/brand.md) with a faint moss haze along
+the top and a cream glow behind the captures, with an ordered dither so the glow shows no bands.
 
 | File | Theme | Captures (media/public/shots/) |
 |---|---|---|
@@ -34,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 SHOTS = HERE.parent.parent.parent / "media" / "public" / "shots"
 WIDTH, HEIGHT = 1920, 1080
 
-# docs/brand.md, "Page, light" and "Page, dark"; the glows are site/style.css's --glow and --glow-core.
+# docs/brand.md, "Page, light" and "Page, dark"; the haze and the glow are these pictures' own.
 THEMES = {
     "light": {
         "bg": (0xFB, 0xFC, 0xF7),

@@ -31,7 +31,7 @@ const OUTPUTS = {
   loop: ['out/icon-loop-light.gif', 'out/icon-loop-dark.gif'],
   states: ['holding', 'idle', 'off'].flatMap((s) => [`out/state-${s}-light.png`, `out/state-${s}-dark.png`]),
   draft: ['public/sound/soundtrack.wav', 'out/draft/wakeshot-promo-draft.mp4', 'out/draft/wakeshot-promo-poster-draft.png'],
-  video: ['public/sound/soundtrack.wav', 'out/wakeshot-promo.mp4', 'out/wakeshot-promo-poster.png'],
+  video: ['public/sound/soundtrack.wav', 'out/wakeshot-promo.mp4', 'out/wakeshot-promo-poster.png', 'out/wakeshot-promo-poster.jpg'],
 };
 const modes = final ? ['loop', 'states', 'draft', 'video'] : ['loop', 'states', 'draft'];
 

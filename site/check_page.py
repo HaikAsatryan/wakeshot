@@ -6,7 +6,7 @@ Microsoft Store page (STORE_PAGE); a link into the repo
 names a file the repo lacks, or a #heading its Markdown file lacks (README.md for the repo's own address); an image
 has no alt; the page has a script, an event handler attribute or an embedded frame; any text file holds an em dash
 or an emoji; a PowerShell script holds anything but ASCII; a colour pair of style.css drops below WCAG 2.2 AA in the
-light or the dark theme (text 4.5, focus ring and button edge 3.0); a share tag (og:, twitter:) points outside the
+light or the dark theme (text 4.5; focus ring, command box and the holding light 3.0); a share tag (og:, twitter:) points outside the
 page's Pages address or to a missing file, has an image without alt text, or says a title or description other than
 the page's own; a page of REQUIRED is missing or no other page links it.
 
@@ -70,17 +70,16 @@ UNLINKED_OK = {"OFL.txt", "wakeshot-lockup-light.svg", "social-card.html", "soci
 # policy (Store Policies 10.5.1), so a lost file or footer link would break a live listing, not only this page.
 REQUIRED = ("privacy.html",)
 
-# The colour pairs style.css must keep, by custom property name: (front, back, least WCAG ratio). "hero" is the page
-# under the hero's two see-through glows, bottom layer first: a pair must hold on the bare page, under each glow alone
-# and under both at full strength, because the hero's text sits on every mix between them.
-SURFACES = {"hero": ("bg", "glow", "glow-core")}
+# The colour pairs style.css must keep, by custom property name: (front, back, least WCAG ratio). "field" is the moss
+# plate of the header and the install section. A colour a theme does not set keeps its light value, as in the browser.
 PAIRS = [
-    ("text", "bg", 4.5), ("text", "panel", 4.5), ("text", "hero", 4.5),
-    ("muted", "bg", 4.5), ("muted", "panel", 4.5), ("muted", "hero", 4.5),
-    ("link", "bg", 4.5), ("link", "panel", 4.5), ("link", "hero", 4.5),
-    ("button-text", "button-bg", 4.5), ("on-step", "step", 4.5),
-    ("button-bg", "bg", 3.0), ("button-bg", "hero", 3.0),
-    ("focus", "bg", 3.0), ("focus", "panel", 3.0), ("focus", "hero", 3.0),
+    ("text", "bg", 4.5), ("text", "panel", 4.5),
+    ("muted", "bg", 4.5), ("muted", "panel", 4.5),
+    ("link", "bg", 4.5), ("link", "panel", 4.5),
+    ("on-field", "field", 4.5), ("on-field", "field-deep", 4.5), ("field-muted", "field", 4.5),
+    ("on-command", "command", 4.5),
+    ("focus", "bg", 3.0), ("focus", "panel", 3.0), ("light", "field", 3.0), ("command", "field", 3.0),
+    ("hold", "bg", 3.0), ("hold", "panel", 3.0),
 ]
 
 
@@ -363,12 +362,6 @@ def parse_colour(value):
     return None
 
 
-def over(top, below):
-    """A see-through colour laid over an opaque one."""
-    a = top[3]
-    return tuple(top[i] * a + below[i] * (1 - a) for i in range(3)) + (1.0,)
-
-
 def luminance(rgb):
     lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb[:3]]
     return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
@@ -393,46 +386,23 @@ def themes(css):
     return {"light": base, "dark": {**base, **(custom_properties(dark.group(1)) if dark else {})}}
 
 
-def surfaces(props, name):
-    """Every opaque colour a back surface can show: the bare one, or for a layered surface each mix of its glows."""
-    layers = SURFACES.get(name, (name,))
-    base = parse_colour(props[layers[0]])
-    if base is None or base[3] != 1.0:
-        raise ValueError(f"--{layers[0]} must be an opaque colour")
-    found = []
-    for mask in range(1 << (len(layers) - 1)):
-        colour = base
-        for i, layer in enumerate(layers[1:]):
-            if mask >> i & 1:
-                top = parse_colour(props[layer])
-                if top is None:
-                    raise ValueError(f"--{layer} is not a plain colour")
-                colour = over(top, colour)
-        found.append(colour)
-    return found
-
-
 def check_colours(rel, css):
     """Errors for each pair of PAIRS below its least ratio, in either theme, and the table of all ratios."""
     errors, table = [], []
     for theme, props in themes(css).items():
         for front, back, least in PAIRS:
-            names = [front] + list(SURFACES.get(back, (back,)))
-            missing = [n for n in names if n not in props]
+            missing = [n for n in (front, back) if n not in props]
             if missing:
                 errors.append(f"{rel}: {theme} theme has no --{', --'.join(missing)}")
                 continue
-            try:
-                fg = parse_colour(props[front])
-                if fg is None or fg[3] != 1.0:
-                    raise ValueError(f"--{front} must be an opaque colour")
-                worst = min(ratio(fg, bg) for bg in surfaces(props, back))
-            except ValueError as e:
-                errors.append(f"{rel}: {theme} theme: {e}")
+            fg, bg = parse_colour(props[front]), parse_colour(props[back])
+            if fg is None or bg is None or fg[3] != 1.0 or bg[3] != 1.0:
+                errors.append(f"{rel}: {theme} theme: --{front} and --{back} must be opaque colours")
                 continue
-            table.append(f"{theme:5} {worst:5.2f} (>= {least}) --{front} on {back}")
-            if worst < least:
-                errors.append(f"{rel}: {theme} theme: --{front} on {back} is {worst:.2f}, below {least}")
+            found = ratio(fg, bg)
+            table.append(f"{theme:5} {found:5.2f} (>= {least}) --{front} on {back}")
+            if found < least:
+                errors.append(f"{rel}: {theme} theme: --{front} on {back} is {found:.2f}, below {least}")
     return errors, table
 
 

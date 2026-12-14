@@ -70,6 +70,7 @@ pictures and video; the font files are not shipped in any output, only drawn int
 | `out/icon-loop-dark.gif` | Same | MIT, ours |
 | `out/wakeshot-promo.mp4` | `src/promo/`, the pictures, the sound and the fonts above, the speed numbers of `data/speed.json` | MIT, ours, over the CC0 music and keys and the OFL fonts |
 | `out/wakeshot-promo-poster.png` | A still of the video (frame 420) | MIT, ours |
+| `out/wakeshot-promo-poster.jpg` | The same still as a JPEG, for the page | MIT, ours |
 | `out/state-holding-light.png` | The tray glyph, holding, for the light taskbar: `tray_mask` at 32 px from the art port (`src/art/heldLight.ts`), written by `npm run states` | MIT, ours |
 | `out/state-holding-dark.png` | Same, for the dark taskbar | MIT, ours |
 | `out/state-idle-light.png` | Same, idle, light taskbar | MIT, ours |

@@ -49,6 +49,8 @@ REPO_ONLY = {
     "wakeshot-lockup-dark.svg",
     "fonts/InstrumentSans-Regular.woff2",
 }
+# Microsoft's badge: only the Store blocks show it, so a build without the Store leaves it out.
+STORE_ONLY = {"microsoft-store-badge.svg"}
 FACTS = ("released", "winget", "store")
 BLOCK = re.compile(
     r"^[ \t]*<!--[ \t]*if[ \t]+(not[ \t]+)?([\w-]+)[ \t]*-->[ \t]*\n(.*?)^[ \t]*<!--[ \t]*end if[ \t]*-->[ \t]*\n",
@@ -173,7 +175,7 @@ def build(out, facts):
     written = []
     for path in sorted(p for p in SITE.rglob("*") if p.is_file()):
         rel = path.relative_to(SITE).as_posix()
-        if rel in REPO_ONLY or "__pycache__" in path.parts:
+        if rel in REPO_ONLY or "__pycache__" in path.parts or (rel in STORE_ONLY and not facts["store"]):
             continue
         target = out / rel
         target.parent.mkdir(parents=True, exist_ok=True)

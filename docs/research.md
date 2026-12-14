@@ -4580,10 +4580,17 @@ release.
   `9P150C6R0511` (not live) and a made-up id answer the same redirects, then 302 to
   `/404/product?errorCode=ProductNotFound&...` and 410. HEAD gets 403. After about ten requests in a minute every
   request got 403, curl and Python alike; some minutes later both got 200 again (the exact wait not measured).
-- **The Store badge** (https://apps.microsoft.com/badge, read 2026-11-21): a web component (a script) or a static
-  image and link, both served by Microsoft; its guidelines say "Use the generated code directly. Do not stretch,
-  recolor, or modify the badge graphics". The full guidelines PDF it links was not read. The page has no scripts and
-  loads nothing from other sites, so it shows a plain "Get it from Microsoft Store" link instead.
+- **The Store badge.** https://apps.microsoft.com/badge (read 2026-11-21 and, rendered, 2026-12-14) makes a web component
+  (a script) or a static image and link; both load from Microsoft. Its rules: "Use the generated code directly. Do not
+  stretch, recolor, or modify the badge graphics"; the static image may be scaled if it keeps its aspect ratio. The
+  guidelines PDF in that page's code ("Microsoft Store badge guidelines", October 2017, `download.microsoft.com`, read
+  2026-12-14) gives the artwork out as files for web and print: "Only use the artwork provided here. Never create your own
+  badges or alter artwork in any way"; at least 32 px tall on screen; clear space a quarter of its height, a tenth where
+  space is tight; on the web it must link to the content in the Store; no animation or tilt; and the "Microsoft brand
+  logo" "is not intended for this use". So the page ships its own unchanged copy of the static badge
+  (`site/microsoft-store-badge.svg`), keeps its promise to load nothing from other sites, and never shows the bag alone.
+  Cost: a new badge design does not reach the page by itself. **Not verified:** that Microsoft is fine with a
+  self-hosted copy in so many words; neither text forbids it or names it.
 - **Not verified:** that `Get-Process` shows the `WindowsApps` path of a packaged full-trust process to an unpackaged
   Medium shell (the script's "it runs" check for the Store build relies on it), and that a start through `explorer.exe
   shell:AppsFolder\<family>!App` counts as the first launch that turns on the startup task (seen since: "Store build end
@@ -7155,6 +7162,22 @@ checks' numbers to 0.01 (25 pairs).
   fixes").
 - **Every brand colour is 34.8 or more from Claude's orange `#D97757`** (CIEDE2000): the rim
   `#F7DC7F` is the nearest, the plate and holding greens 46 to 52. **Verified** (script).
+
+### The page as the app icon: contrast and behaviour
+
+Checked 2026-12-14 on the page built by `site/build_page.py`, served from `127.0.0.1`, in headless Edge.
+
+- **The plate's text pairs keep their minimum, plain and colour-blind**: the table in `docs/brand.md`, "Colours"; plain
+  from `check_page.py --colours`, colour-blind from a script that is not kept, by the method of "Brand colours under
+  colour-blind simulation" (its control pairs came within 0.02 of that section's). **Verified.**
+- **No request leaves the page**: the network log shows the page, `style.css`, the SemiBold font, the badge, the app icon
+  and the video's poster, all local. **Verified.**
+- **The install line selects whole**: `user-select: all` on its box, and the selection reads back as the one line, also
+  where a phone wraps it, since the wrap is only drawn. **Verified** for the text by script; a real click and paste was
+  not tried.
+- **Nothing scrolls sideways** at 390, 820, 1100 and 1440 px but the comparison table in its own box; with reduced motion
+  no animation runs; in high contrast the chart is drawn in the system's text colour. **Verified**, light and dark at
+  1440 px, light at the other widths. Not tried: Firefox, Safari, a real phone.
 
 ### Brand screen session: what Windows shows
 

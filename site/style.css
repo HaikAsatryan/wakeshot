@@ -1,4 +1,5 @@
-/* The Moss palette (docs/brand.md, "Colours"): a moss green body and a warm cream light, as on the app icon.
+/* The Moss palette (docs/brand.md, "Colours"). The page is the app icon at full size: the top and the install section
+   are its moss plate ("field"), and the light over the line is the chart of a night.
    check_page.py fails the page when a pair here drops below WCAG AA in either theme. */
 :root {
   color-scheme: light dark;
@@ -8,13 +9,18 @@
   --panel: #f0f4e8;
   --line: #d8e0cc;
   --link: #33701f;
-  --button-bg: #33701f;
-  --button-text: #ffffff;
   --focus: #33701f;
-  --step: #33701f;
-  --on-step: #ffea9c;
-  --glow-core: rgba(255, 234, 156, 0.45);
-  --glow: rgba(98, 140, 43, 0.08);
+  --hold: #3b7a2a;
+  --field: #33701f;
+  --field-deep: #2c5a26;
+  --on-field: #fffbe8;
+  --field-muted: #e4eed6;
+  --light: #ffea9c;
+  --command: #fffbe8;
+  --on-command: #1a1d17;
+  --display: "Instrument Sans", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue",
+    Arial, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -25,15 +31,14 @@
     --panel: #1a2017;
     --line: #2e3829;
     --link: #b6e05a;
-    --button-bg: #b6e05a;
-    --button-text: #121610;
     --focus: #ffea9c;
-    --glow-core: rgba(255, 234, 156, 0.1);
-    --glow: rgba(62, 124, 59, 0.26);
+    --hold: #b6e05a;
+    --field: #2c5a26;
+    --field-deep: #21451c;
   }
 }
 
-/* The wordmark's face, served from this folder like everything else on the page. SIL OFL 1.1: fonts/OFL.txt. */
+/* The brand face, served from this folder like everything else on the page. SIL OFL 1.1: fonts/OFL.txt. */
 @font-face {
   font-family: "Instrument Sans";
   font-style: normal;
@@ -48,6 +53,10 @@
   box-sizing: border-box;
 }
 
+html {
+  scrollbar-color: var(--link) var(--panel);
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -59,34 +68,58 @@ body {
   text-size-adjust: 100%;
 }
 
+::selection {
+  background: var(--light);
+  color: #1a1d17;
+}
+
 .wrap {
-  max-width: 46rem;
+  max-width: 78rem;
   margin: 0 auto;
-  padding: 0 1.25rem;
+  padding: 0 clamp(1.25rem, 4vw, 3rem);
 }
 
 h1,
 h2,
 h3 {
-  font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  font-family: var(--display);
   font-weight: 600;
-  line-height: 1.2;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: clamp(2.5rem, 1.1rem + 5.4vw, 5.25rem);
+  line-height: 1.02;
+  letter-spacing: -0.03em;
+  margin: 0;
 }
 
 h2 {
-  font-size: 1.625rem;
-  margin: 0 0 1rem;
+  font-size: clamp(2rem, 1.5rem + 2vw, 3.25rem);
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+  margin: 0 0 1.25rem;
 }
 
 h3 {
-  font-size: 1.125rem;
-  margin: 0 0 0.5rem;
+  font-size: 1.5rem;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  margin: 0 0 0.75rem;
+}
+
+h3 code,
+.tint h3 code {
+  background: none;
+  border: 0;
+  padding: 0;
 }
 
 p,
 ul,
 ol {
   margin: 0 0 1rem;
+  text-wrap: pretty;
 }
 
 li > ul,
@@ -96,35 +129,28 @@ li > ol {
 
 a {
   color: var(--link);
+  text-decoration-thickness: 1px;
   text-underline-offset: 0.2em;
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
 }
 
 :focus-visible {
   outline: 3px solid var(--focus);
-  outline-offset: 2px;
+  outline-offset: 3px;
 }
 
 code {
-  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 0.9em;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 0.25rem;
   padding: 0.05em 0.3em;
-}
-
-pre {
-  margin: 0 0 1rem;
-  padding: 0.75rem 1rem;
-  overflow-x: auto;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 0.5rem;
-}
-
-pre code {
-  border: 0;
-  padding: 0;
+  /* A flag such as "--" never splits from its command. */
+  white-space: nowrap;
 }
 
 img,
@@ -137,163 +163,555 @@ figure {
   margin: 0;
 }
 
-figcaption {
-  color: var(--muted);
-  font-size: 0.9375rem;
-  margin-top: 0.5rem;
-}
-
-/* Says what is not out yet; build_page.py drops it once it is. */
-.soon {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 0.75rem;
-  padding: 0.75rem 1rem;
-}
-
-/* The held light: the warm light glows round the icon, over a faint moss haze along the top. The glow's centre is the
-   icon's: 4rem padding plus half the icon down, and left of the middle by half the lockup's width less half the icon
-   (6.85rem with the brand face; move it with the lockup). */
-.hero {
-  text-align: center;
-  padding: 4rem 0 2.5rem;
-  background:
-    radial-gradient(circle 12rem at calc(50% - 6.85rem) 6.35rem, var(--glow-core), transparent),
-    radial-gradient(ellipse 60rem 22rem at 50% 0, var(--glow), transparent 70%);
-}
-
-/* The lockup, drawn as wakeshot-lockup-*.svg draws it: the word's cap height is 0.46 of the plate (so the icon is
-   1.712em), and the ink starts 0.26 of the plate after it (0.294em, less the icon's margin and the W's side bearing).
-   With a line height of 1 the brand face's cap height sits centred on the icon. Only the wordmark takes the brand
-   face; if it does not load, the other headings' system face stands in. The lockup is 6.7em wide, so on a phone
-   narrower than 340 px it shrinks to keep the page's side padding. */
-.hero .brand {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.294em;
-  font-family: "Instrument Sans", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue",
-    Arial, sans-serif;
-  font-size: min(2.75rem, calc((100vw - 2.5rem) / 6.8));
-  letter-spacing: -0.01em;
-  line-height: 1;
-  margin: 0 0 1.5rem;
-}
-
-.hero .logo {
-  flex: none;
-  width: 1.712em;
-  height: 1.712em;
-}
-
-.lead {
-  font-size: 1.375rem;
-  line-height: 1.45;
-  max-width: 36rem;
-  margin-left: auto;
-  margin-right: auto;
-  text-wrap: balance;
-}
-
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.75rem;
-  margin: 1.75rem 0 1rem;
-}
-
-.button {
-  display: inline-block;
-  padding: 0.75rem 1.25rem;
-  border: 2px solid var(--button-bg);
-  border-radius: 0.5rem;
-  background: var(--button-bg);
-  color: var(--button-text);
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.button.secondary {
-  background: transparent;
-  color: var(--link);
-}
-
+figcaption,
 .fine {
   color: var(--muted);
   font-size: 0.9375rem;
 }
 
-/* The promo closes the hero: it shows in a glance what the sections below say in words. The ratio holds the box
-   before the poster loads, so nothing below jumps. */
+figcaption {
+  margin-top: 0.75rem;
+}
+
+section {
+  padding: clamp(4rem, 8vw, 7rem) 0;
+}
+
+.tint {
+  background: var(--panel);
+}
+
+.tint code {
+  background: var(--bg);
+}
+
+.intro {
+  max-width: 46rem;
+  margin-bottom: 2.5rem;
+}
+
+.measure {
+  max-width: 46rem;
+}
+
+/* The plate: text, links and focus take their colours for moss. */
+.field {
+  --focus: var(--light);
+  background: var(--field);
+  color: var(--on-field);
+}
+
+.field a {
+  color: var(--on-field);
+}
+
+.field .fine,
+.field figcaption {
+  color: var(--field-muted);
+}
+
+.field code {
+  background: var(--field-deep);
+  border-color: transparent;
+}
+
+/* One click selects the whole line, since the page has no script for a copy button. It wraps on a phone and still
+   copies as one line. */
+.command {
+  margin: 0;
+  padding: 1.125rem 1.25rem;
+  /* Unseen here; high contrast, which drops the background, draws it. */
+  border: 1px solid transparent;
+  border-radius: 0.375rem;
+  background: var(--command);
+  color: var(--on-command);
+  white-space: pre-wrap;
+  word-break: break-all;
+  -webkit-user-select: all;
+  user-select: all;
+}
+
+.field .command code {
+  background: none;
+  border: 0;
+  padding: 0;
+  white-space: inherit;
+  /* The install line is 61 characters: it fills one line from about 34rem of room up. */
+  font-size: clamp(0.875rem, calc((100cqi - 2.5rem) / 37), 1.0625rem);
+}
+
+.get,
+.first > div,
+.ways > div {
+  container-type: inline-size;
+}
+
+.how {
+  margin-bottom: 0.5rem;
+}
+
+/* Says what is not out yet; build_page.py drops it once it is. */
+.soon {
+  background: var(--field-deep);
+  border-radius: 0.375rem;
+  padding: 1rem 1.25rem;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
+  margin: 1rem 0;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 3.5rem;
+  padding: 0.25rem 1.25rem;
+  /* Unseen here; high contrast, which drops the background, draws it. */
+  border: 1px solid transparent;
+  border-radius: 0.375rem;
+  background: var(--command);
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 0.15s;
+}
+
+.field .button {
+  color: var(--on-command);
+}
+
+.field .button:hover {
+  background: var(--light);
+}
+
+/* The two Setups, one look, as tall as the Store badge beside them and at most as wide. */
+.setup-file {
+  flex: 1 1 11rem;
+  max-width: 205px;
+  gap: 0.5rem;
+  padding: 0.25rem 0.625rem;
+  font-size: 1.125rem;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.setup-file small {
+  display: block;
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+
+.setup-file svg {
+  flex: none;
+  fill: none;
+  stroke: var(--field);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Microsoft's badge as Microsoft draws it: never recoloured or stretched, at least 32 px tall, with a quarter of its
+   height clear around it (docs/research.md, "The Store badge"). */
+.store {
+  display: inline-block;
+  border-radius: 0.375rem;
+}
+
+.store img {
+  display: block;
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem 2rem;
+  padding: 1.25rem 0;
+}
+
+/* The lockup without the icon's plate: here the page is the plate. */
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0;
+  font: 600 1.5rem/1 var(--display);
+  letter-spacing: -0.01em;
+}
+
+.brand .mark {
+  width: 2rem;
+  height: auto;
+  fill: #ffffff;
+}
+
+.brand .lit {
+  fill: var(--light);
+}
+
+nav ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.75rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+nav a {
+  display: inline-block;
+  padding: 0.5rem 0;
+  text-decoration: none;
+}
+
+nav a:hover {
+  text-decoration: underline;
+}
+
+.hero {
+  overflow: hidden;
+  padding-bottom: clamp(2.5rem, 5vw, 4rem);
+}
+
+.hero h1 {
+  margin: clamp(1.5rem, 2.5vw, 2.25rem) 0 clamp(1.5rem, 2.5vw, 2.25rem);
+}
+
+.pitch {
+  display: grid;
+  gap: 1.5rem 4rem;
+}
+
+.lead {
+  font-size: clamp(1.25rem, 1.1rem + 0.7vw, 1.625rem);
+  line-height: 1.35;
+  max-width: 26rem;
+}
+
+.get .fine {
+  margin: 0;
+}
+
+/* The night, 22:00 to 07:30, is the full width: 9.5 hours. The agent works to 03:30 and the PC sleeps at 03:35, so the
+   bar is 335 of 570 minutes; without Wakeshot it ends with the lid at 23:30, 90 of 570. The light, the gap under it
+   and the bar keep the app icon's proportions (96, 21 and 16 of 256). */
+.night {
+  --awake: 58.77%;
+  --lid: 15.79%;
+  --size: clamp(3rem, 6.5vw, 5.75rem);
+  margin-top: clamp(3rem, 4vw, 3.5rem);
+}
+
+.track {
+  position: relative;
+  height: calc(var(--size) * 1.385);
+}
+
+.bar,
+.rest {
+  position: absolute;
+  bottom: 0;
+}
+
+.bar {
+  left: 0;
+  width: var(--awake);
+  height: calc(var(--size) / 6);
+  border-radius: 1rem;
+  background: linear-gradient(90deg, #ffffff, #fffbe8);
+}
+
+.rest {
+  left: calc(var(--awake) + 0.5rem);
+  right: 0;
+  height: 2px;
+  bottom: calc(var(--size) / 12 - 1px);
+  background: var(--field-muted);
+}
+
+.light {
+  position: absolute;
+  top: 0;
+  left: calc(var(--awake) / 2 - var(--size) / 2);
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  background: radial-gradient(circle at 39% 36%, #fffbe8 45%, #ffea9c 80%, #f7dc7f);
+}
+
+/* The icon's bloom and glow: three light radii out. */
+.light::before {
+  content: "";
+  position: absolute;
+  inset: -100%;
+  z-index: -1;
+  border-radius: 50%;
+  background: radial-gradient(
+    closest-side,
+    rgba(255, 234, 156, 0.6) 33%,
+    rgba(255, 234, 156, 0.3) 45%,
+    rgba(255, 234, 156, 0.14) 60%,
+    rgba(255, 234, 156, 0.04) 80%,
+    transparent
+  );
+}
+
+.light.out {
+  left: calc(var(--awake) + (100% - var(--awake)) / 2 - var(--size) / 2);
+  background: none;
+  border: 2px solid var(--field-muted);
+}
+
+.light.out::before {
+  content: none;
+}
+
+.hero .wrap {
+  position: relative;
+  z-index: 0;
+}
+
+.say {
+  position: absolute;
+  top: calc(var(--size) / 2);
+  translate: 0 -50%;
+  font: 600 clamp(1.125rem, 1rem + 0.6vw, 1.5rem) / 1 var(--display);
+}
+
+.say.awake {
+  left: calc(var(--awake) / 2 + var(--size) * 0.75);
+}
+
+.say.asleep {
+  left: calc(var(--awake) + (100% - var(--awake)) / 2 + var(--size) * 0.75);
+  color: var(--field-muted);
+}
+
+.marks {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0 0;
+  font-size: 1rem;
+  line-height: 1.45;
+}
+
+.marks li {
+  display: grid;
+  grid-template-columns: 3.75rem 1fr;
+  margin-bottom: 0.375rem;
+}
+
+time {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.without {
+  margin-top: 1.75rem;
+}
+
+.without .track {
+  height: 0.5rem;
+}
+
+.without .bar {
+  width: var(--lid);
+  height: 0.5rem;
+}
+
+.without .rest {
+  left: calc(var(--lid) + 0.5rem);
+  bottom: calc(0.25rem - 1px);
+}
+
+.without p {
+  margin: 0.625rem 0 0;
+  font-size: 1rem;
+}
+
+/* The one moment of motion: the light comes on in place, as in the app's own art, then the night runs along the line. */
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  .light:not(.out) {
+    animation: on 0.6s ease-out 0.25s backwards;
+  }
+
+  .night .bar {
+    animation: run 1.6s cubic-bezier(0.16, 1, 0.3, 1) 0.5s backwards;
+  }
+
+  .without .bar {
+    animation-duration: 0.5s;
+  }
+
+  .light.out,
+  .say.asleep {
+    animation: on 0.6s ease-out 1.5s backwards;
+  }
+}
+
+@keyframes on {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes run {
+  from {
+    clip-path: inset(0 100% 0 0 round 1rem);
+  }
+
+  to {
+    clip-path: inset(0 0 0 0 round 1rem);
+  }
+}
+
+.story {
+  display: grid;
+  gap: 0 4rem;
+}
+
 .video {
-  margin: 2rem 0 0;
+  margin-bottom: 2.5rem;
 }
 
 .video video {
   display: block;
   width: 100%;
+  /* Holds the box before the poster loads, so nothing below jumps. */
   aspect-ratio: 16 / 9;
   background: #000000;
-  border: 1px solid var(--line);
-  border-radius: 0.75rem;
+  border-radius: 0.5rem;
 }
 
-section {
-  padding: 2.5rem 0 1.5rem;
-  border-top: 1px solid var(--line);
-}
-
-.cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
-  gap: 1rem;
-  margin: 0 0 1.25rem;
-}
-
-.cards article {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 0.75rem;
-  padding: 1.25rem;
-}
-
-.cards article p {
+.steps ol {
+  list-style: none;
+  padding: 0;
   margin: 0;
 }
 
-/* The steps of a night: each number is the cream light on a moss disc, a small echo of the icon. */
-.steps {
-  list-style: none;
-  counter-reset: step;
-  padding: 0;
-}
-
 .steps li {
-  counter-increment: step;
-  position: relative;
-  padding-left: 3rem;
-  margin-bottom: 1rem;
+  margin-bottom: 1.5rem;
 }
 
-.steps li::before {
-  content: counter(step);
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 2rem;
-  height: 2rem;
-  border-radius: 50%;
-  background: var(--step);
-  color: var(--on-step);
-  font-weight: 600;
-  line-height: 2rem;
-  text-align: center;
+.steps strong {
+  display: block;
+  font: 600 1.25rem/1.35 var(--display);
+  letter-spacing: -0.005em;
+  margin-bottom: 0.25rem;
+}
+
+.steps p {
+  margin: 0;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+
+.holds article {
+  padding: 1.75rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.holds article:last-child {
+  padding-bottom: 0;
+}
+
+.holds p {
+  max-width: 44rem;
+}
+
+.holds p:last-child {
+  margin-bottom: 0;
+}
+
+.holds .names {
+  font: 600 clamp(1.5rem, 1.1rem + 1.7vw, 2.5rem) / 1.2 var(--display);
+  letter-spacing: -0.02em;
+  max-width: none;
+  color: var(--link);
+  text-wrap: balance;
+}
+
+.see {
+  display: grid;
+  gap: 0 4rem;
+}
+
+.see .intro {
+  margin-bottom: 2rem;
+}
+
+.states {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 2rem;
+}
+
+.states li {
+  display: grid;
+  grid-template-columns: 3rem 1fr;
+  gap: 1.5rem;
+  padding: 1.5rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.states svg {
+  fill: currentColor;
+  margin-top: 0.25rem;
+}
+
+.states .lit {
+  fill: var(--hold);
+}
+
+.ring {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 4;
+}
+
+.states p {
+  margin: 0 0 0.75rem;
+}
+
+/* The words of the real tooltip, in the shape Windows gives it. */
+.states .tip {
+  display: inline-block;
+  margin: 0;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  background: var(--panel);
+  font-size: 0.9375rem;
+}
+
+.shots {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 2rem;
+  margin-bottom: 2rem;
+}
+
+.shots img {
+  display: block;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+
+.more p {
+  max-width: 46rem;
 }
 
 .table {
   overflow-x: auto;
-  margin: 0 0 1.25rem;
+  margin: 0 0 1.5rem;
 }
 
 table {
@@ -305,7 +723,7 @@ th,
 td {
   text-align: left;
   vertical-align: top;
-  padding: 0.5rem 0.75rem;
+  padding: 1rem;
   border-bottom: 1px solid var(--line);
 }
 
@@ -313,62 +731,147 @@ th {
   font-weight: 600;
 }
 
-/* On a wide screen the setting and its value stay on one line; on a phone they wrap so the reason keeps room. */
-@media (min-width: 40rem) {
-  .settings th:nth-child(-n + 2),
-  .settings td:nth-child(-n + 2) {
-    white-space: nowrap;
-  }
+th:first-child,
+td:first-child {
+  padding-left: 0;
 }
 
-/* The tray icons at the tray's own size, 16 px, from 32 px files: sharp on a 200% screen. */
-.states picture,
-.states img {
-  display: block;
-}
-
-.states td:first-child {
-  width: 1px;
-  padding-top: 0.8rem;
-}
-
-.shots {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: flex-start;
-  /* 1rem across, so the menu and the tooltip fit side by side in the text column. */
-  gap: 1.5rem 1rem;
-  margin: 1.5rem 0;
-  text-align: center;
-}
-
-.shots img {
-  display: block;
-  border: 1px solid var(--line);
-  border-radius: 0.5rem;
-}
-
-/* Row labels in plain weight, so the rows only Wakeshot has stand out in bold, as in the README. On a phone the table
-   scrolls sideways inside its box rather than squeezing the cells to a word a line. */
+/* Row labels in plain weight, so the rows only Wakeshot has stand out in bold, as in the README. */
 .compare tbody th {
   font-weight: 400;
-  min-width: 12rem;
+  width: 30%;
 }
 
 .compare tr.only th {
   font-weight: 600;
 }
 
-.compare td {
-  min-width: 7rem;
+.compare th:nth-child(2),
+.compare td:nth-child(2) {
+  background: var(--field);
+  color: var(--on-field);
+  border-color: var(--field-deep);
+  padding-left: 1.25rem;
+  width: 16%;
 }
 
-/* Only where the comparison is wider than the column: a phone hides its scroll bar until a swipe. */
-@media (min-width: 46rem) {
+.compare td:nth-child(2) {
+  font-weight: 600;
+}
+
+.compare thead th:nth-child(2) {
+  border-radius: 0.5rem 0.5rem 0 0;
+}
+
+.compare tr:last-child td:nth-child(2) {
+  border-radius: 0 0 0.5rem 0.5rem;
+}
+
+.compare tr:last-child > * {
+  border-bottom: 0;
+}
+
+/* Yes and no as the tray says on and off: the filled light and its outline. */
+.yes::before,
+.no::before {
+  content: "";
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  margin-right: 0.5em;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+
+.yes::before {
+  border-color: var(--hold);
+  background: var(--hold);
+}
+
+.compare td:nth-child(2).yes::before {
+  border-color: var(--light);
+  background: var(--light);
+}
+
+.no {
+  color: var(--muted);
+}
+
+@media (min-width: 62rem) {
   .scroll-hint {
     display: none;
   }
+}
+
+.changes {
+  display: grid;
+  gap: 0 4rem;
+}
+
+.promises {
+  list-style: none;
+  margin: 1rem 0 0;
+  padding: 2rem;
+  border-radius: 0.5rem;
+  background: var(--panel);
+}
+
+.promises li + li {
+  margin-top: 1.25rem;
+}
+
+.first {
+  display: grid;
+  gap: 1.25rem 3rem;
+}
+
+.first p {
+  margin-bottom: 0;
+}
+
+.first .how {
+  margin-bottom: 0.5rem;
+}
+
+.ways {
+  display: grid;
+  gap: 2.5rem 3rem;
+  margin: 3.5rem 0;
+}
+
+.ways ol,
+.ways ul {
+  padding-left: 1.25rem;
+}
+
+.ways ol {
+  margin: 0;
+}
+
+.ways .command {
+  margin-bottom: 1rem;
+}
+
+/* The Setups' long names: a little smaller, and free to wrap on a phone. */
+.ways li li code {
+  font-size: 0.85em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ways li {
+  margin-bottom: 0.5rem;
+}
+
+.after {
+  display: grid;
+  gap: 1.5rem 3rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--field-muted);
+}
+
+.after p {
+  margin: 0;
 }
 
 .ticks {
@@ -376,14 +879,23 @@ th {
 }
 
 .ticks li {
-  margin-bottom: 0.5rem;
+  margin-bottom: 0.625rem;
+}
+
+.ticks li::marker {
+  color: var(--link);
 }
 
 footer {
-  border-top: 1px solid var(--line);
-  padding: 2rem 0 3rem;
+  background: var(--panel);
+  padding: 2.5rem 0 3rem;
   color: var(--muted);
   font-size: 0.9375rem;
+}
+
+footer .brand {
+  margin-bottom: 1.5rem;
+  color: var(--text);
 }
 
 footer ul {
@@ -391,5 +903,262 @@ footer ul {
   padding: 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem 1.25rem;
+  gap: 0.5rem 1.5rem;
+}
+
+/* privacy.html: one reading column under a short plate. */
+.doc {
+  max-width: 52rem;
+  padding-top: 1rem;
+  padding-bottom: 4rem;
+}
+
+.doc section {
+  padding: 2.5rem 0 0;
+}
+
+.doc h2 {
+  font-size: 1.75rem;
+  letter-spacing: -0.015em;
+  margin-bottom: 1rem;
+}
+
+.paper .wrap {
+  max-width: 52rem;
+}
+
+.paper {
+  padding-bottom: 3rem;
+}
+
+.paper h1 {
+  font-size: clamp(2.5rem, 1.5rem + 4vw, 4rem);
+  margin: 1.5rem 0 1.25rem;
+}
+
+.paper .fine {
+  margin: 0;
+}
+
+.paper .lead {
+  max-width: 38rem;
+}
+
+@media (max-width: 47.99rem) {
+  .extra {
+    display: none;
+  }
+
+  /* No room beside a centred light for its word: each light stands at the start of its stretch instead. */
+  .light {
+    left: 0;
+  }
+
+  .light.out {
+    left: calc(var(--awake) + 0.5rem);
+  }
+
+  .say {
+    font-size: 1rem;
+  }
+
+  .field .command code {
+    font-size: 0.9375rem;
+  }
+
+  .say.awake {
+    left: calc(var(--size) + 0.5rem);
+  }
+
+  .say.asleep {
+    left: calc(var(--awake) + var(--size) + 1rem);
+  }
+
+  .settings th,
+  .settings td {
+    padding: 0.75rem 0.5rem;
+  }
+
+  .settings th:first-child,
+  .settings td:first-child {
+    padding-left: 0;
+  }
+}
+
+/* The comparison scrolls inside its box; the row's name stays in view beside the cell it names. */
+@media (max-width: 61.99rem) {
+  .compare {
+    min-width: 46rem;
+  }
+
+  .compare thead th:nth-child(2) {
+    min-width: 8.5rem;
+  }
+
+  .compare th:first-child {
+    position: sticky;
+    left: 0;
+    min-width: 10rem;
+    background: var(--panel);
+  }
+}
+
+@media (min-width: 48rem) {
+  h1 span {
+    display: block;
+  }
+
+  /* The events sit under their own time on the line. */
+  .marks {
+    display: grid;
+    grid-template-columns: 90fr 240fr 120fr 120fr;
+  }
+
+  .marks li {
+    display: block;
+    position: relative;
+    margin: 0;
+    padding: 0.875rem 1.5rem 0 0;
+    max-width: 17rem;
+  }
+
+  .marks li::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 2px;
+    height: 0.625rem;
+    background: var(--field-muted);
+  }
+
+  .marks li:last-child {
+    justify-self: end;
+    padding-right: 0;
+    text-align: right;
+  }
+
+  .marks li:last-child::before {
+    left: auto;
+    right: 0;
+  }
+
+  .marks time {
+    display: block;
+  }
+
+  .without p {
+    margin-left: calc(var(--lid) + 0.5rem);
+  }
+
+  .holds article {
+    display: grid;
+    grid-template-columns: 4fr 11fr;
+    gap: 2rem;
+  }
+
+  .settings th:nth-child(-n + 2),
+  .settings td:nth-child(-n + 2) {
+    white-space: nowrap;
+  }
+
+  .after {
+    grid-template-columns: 5fr 4fr 3fr;
+  }
+
+  .private {
+    display: grid;
+    grid-template-columns: 4fr 11fr;
+    gap: 2rem;
+  }
+}
+
+@media (min-width: 62rem) {
+  .story {
+    grid-template-columns: 7fr 5fr;
+  }
+
+  .story h2 {
+    grid-column: 1 / -1;
+    margin-bottom: 2.5rem;
+  }
+
+  .video {
+    position: sticky;
+    top: 2rem;
+    align-self: start;
+    margin: 0;
+  }
+
+  .see {
+    grid-template-columns: 1fr 22rem;
+    grid-template-rows: auto auto 1fr;
+  }
+
+  .see .intro {
+    grid-column: 1 / -1;
+  }
+
+  .shots {
+    grid-area: 2 / 2 / span 2 / 2;
+    flex-direction: column;
+    margin: 0;
+  }
+
+  .changes {
+    grid-template-columns: 7fr 5fr;
+  }
+
+  .changes .intro {
+    grid-column: 1 / -1;
+  }
+
+  .promises {
+    align-self: start;
+    margin: 0;
+  }
+
+  .ways {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (min-width: 70rem) {
+  .pitch {
+    grid-template-columns: 5fr 7fr;
+  }
+}
+
+/* Where half the width holds the install line whole. */
+@media (min-width: 78rem) {
+  .first {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+/* High contrast drops backgrounds, and the chart is drawn with them. */
+@media (forced-colors: active) {
+  .bar,
+  .rest,
+  .light,
+  .marks li::before,
+  .yes::before {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+
+  .brand .mark,
+  .brand .lit,
+  .states .lit {
+    fill: CanvasText;
+  }
+
+  .light.out {
+    background: none;
+    border-color: CanvasText;
+  }
+
+  .light::before {
+    content: none;
+  }
 }
